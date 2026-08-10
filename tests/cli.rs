@@ -95,6 +95,28 @@ fn dry_run_reports_savings_without_touching_files() {
 }
 
 #[test]
+fn scanning_explicit_file_paths_succeeds() {
+    // Regression for `probe_all` calling `tempfile::tempfile_in(root)` on a
+    // file root: `scan --dry-run big1.img big2.img` is the most natural
+    // cautious first use of the tool, and it used to fail the capability
+    // probe with ENOTDIR before ever walking a single file. Passing two
+    // explicit file paths (not a directory) is exactly the shape that
+    // reproduced it.
+    let dir = tempfile::tempdir_in(test_root()).unwrap();
+    let data = payload(128 << 10); // above the default 64K --min-match
+    let a = write(dir.path(), "a.bin", &data);
+    let b = write(dir.path(), "b.bin", &data);
+
+    Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--no-progress"])
+        .arg(&a)
+        .arg(&b)
+        .assert()
+        .success();
+}
+
+#[test]
 fn real_run_deduplicates_and_keeps_content_intact() {
     let dir = tempfile::tempdir_in(test_root()).unwrap();
     let data = payload(4 << 20);

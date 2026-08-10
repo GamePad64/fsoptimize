@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
@@ -192,12 +192,30 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Каталог, который стоит пробовать возможностями ФС для данного корня.
+///
+/// `probe` создаёт временный файл через `tempfile_in`, а это требует
+/// каталога. Корень-файл (`fsdedup scan a.bin b.bin`) сам каталогом не
+/// является, поэтому пробуем его родителя. Голое имя файла без явного
+/// каталога (`a.bin`) даёт `parent() == Some("")` — пустой путь, который
+/// `tempfile_in` не примет, поэтому такой случай тоже сводим к текущему
+/// каталогу.
+fn probe_dir(root: &Path) -> PathBuf {
+    if root.is_dir() {
+        return root.to_path_buf();
+    }
+    match root.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 /// Пробует каждый корень и требует, чтобы все они лежали на ФС с дедупом
 /// и одинаковым размером блока.
 fn probe_all(roots: &[PathBuf]) -> anyhow::Result<Capabilities> {
     let mut acc: Option<Capabilities> = None;
     for root in roots {
-        let c = probe(root)
+        let c = probe(&probe_dir(root))
             .with_context(|| format!("capability probe failed for {}", root.display()))?;
         if !c.dedup {
             bail!(
