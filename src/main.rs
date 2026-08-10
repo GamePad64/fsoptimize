@@ -140,8 +140,30 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
     cfg.validate_against_fs(caps.block_size)?;
 
     // Прерывание безопасно в любой момент: файловая система консистентна
-    // после каждого вызова ядра, поэтому достаточно взвести флаг.
+    // после каждого вызова ядра, поэтому достаточно взвести флаг — конвейер
+    // доделывает текущий кусок работы и печатает отчёт. Но если что-то всё
+    // же зависло (например, сам ioctl не возвращается), у пользователя
+    // должен быть выход помимо SIGKILL: второй такой же сигнал обязан
+    // завершить процесс немедленно.
+    //
+    // `register_conditional_shutdown` регистрируется РАНЬШЕ `flag::register`
+    // на тот же сигнал: обработчики одного сигнала выполняются в порядке
+    // регистрации, поэтому на первом сигнале проверка условия видит ещё не
+    // взведённый флаг (процесс не завершается) — и только после неё
+    // `flag::register` взводит его. Начиная со второго сигнала проверка
+    // видит уже `true` и завершает процесс. Порядок регистрации здесь —
+    // часть контракта `register_conditional_shutdown`, а не случайность.
     let stop = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register_conditional_shutdown(
+        signal_hook::consts::SIGINT,
+        130,
+        Arc::clone(&stop),
+    )?;
+    signal_hook::flag::register_conditional_shutdown(
+        signal_hook::consts::SIGTERM,
+        130,
+        Arc::clone(&stop),
+    )?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
 

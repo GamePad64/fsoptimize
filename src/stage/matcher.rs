@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::fs::{read_exact_at, FsBackend};
 use crate::types::{Location, Match};
@@ -32,6 +33,13 @@ pub fn common_suffix(a: &[u8], b: &[u8]) -> usize {
 ///
 /// Возвращает `None`, если якорные блоки на самом деле различаются (хеш
 /// совпал случайно) или если итоговый регион короче `min_match`.
+///
+/// `stop` проверяется на каждой итерации обоих циклов расширения: на паре
+/// многогигабайтных дублей один якорь может дать совпадение на весь файл, и
+/// без этой проверки прерывание ждало бы, пока расширение не упрётся в
+/// границу файла. Остановка на `stop` — не ошибка: расширение просто
+/// прекращается там, где было, и возвращает то, что уже нашло (или `None`,
+/// если это меньше `min_match`), а не сигнализирует сбой.
 #[allow(clippy::too_many_arguments)]
 pub fn extend_match<B: FsBackend>(
     backend: &B,
@@ -42,6 +50,7 @@ pub fn extend_match<B: FsBackend>(
     dst: &Location,
     dst_size: u64,
     params: &MatchParams,
+    stop: &AtomicBool,
 ) -> io::Result<Option<Match>> {
     let bs = params.block_size as u64;
     if src.offset + bs > src_size || dst.offset + bs > dst_size {
@@ -62,9 +71,13 @@ pub fn extend_match<B: FsBackend>(
     let mut ca = vec![0u8; CHUNK];
     let mut cb = vec![0u8; CHUNK];
 
-    // Шаг 2: вправо, до первого расхождения или до EOF любого из файлов.
+    // Шаг 2: вправо, до первого расхождения, до EOF любого из файлов или до
+    // сигнала остановки.
     let mut right = 0u64;
     loop {
+        if stop.load(Relaxed) {
+            break;
+        }
         let pa = src.offset + bs + right;
         let pb = dst.offset + bs + right;
         let avail = (src_size - pa).min(dst_size - pb).min(CHUNK as u64);
@@ -81,9 +94,13 @@ pub fn extend_match<B: FsBackend>(
         }
     }
 
-    // Шаг 3: влево, до первого расхождения или до начала любого из файлов.
+    // Шаг 3: влево, до первого расхождения, до начала любого из файлов или
+    // до сигнала остановки.
     let mut left = 0u64;
     loop {
+        if stop.load(Relaxed) {
+            break;
+        }
         let avail = (src.offset - left).min(dst.offset - left).min(CHUNK as u64);
         if avail == 0 {
             break;
@@ -197,6 +214,7 @@ mod tests {
             },
             sb,
             &params(min_match),
+            &AtomicBool::new(false),
         )
         .unwrap()
     }
@@ -317,6 +335,7 @@ mod tests {
             },
             size,
             &params(BS as u64),
+            &AtomicBool::new(false),
         )
         .unwrap()
         .expect("совпадение");
@@ -327,6 +346,47 @@ mod tests {
             (m.dst.offset, m.src.offset)
         };
         assert!(lo + m.len <= hi, "диапазоны пересекаются: {m:?}");
+    }
+
+    #[test]
+    fn stop_flag_prevents_extension_beyond_the_anchor_block() {
+        // Без стопа расширение нашло бы весь файл целиком, ровно как в
+        // `identical_files_match_entirely` ниже. С флагом, взведённым
+        // заранее (эмулируя SIGINT, случившийся до расширения), оба цикла
+        // обязаны остановиться на первой же итерации — расширение не должно
+        // выйти за пределы уже провалидированного якорного блока.
+        let data = pattern(1, 16 * BS as usize);
+        let e = env(data.clone(), data);
+        let ha = e.be.open_ro(e.a.path.as_ref()).unwrap();
+        let hb = e.be.open_ro(e.b.path.as_ref()).unwrap();
+        let sa = e.be.size(&ha).unwrap();
+        let sb = e.be.size(&hb).unwrap();
+        let stop = AtomicBool::new(true);
+
+        let m = extend_match(
+            &e.be,
+            &ha,
+            &Location {
+                file: e.a.clone(),
+                offset: 8 * BS as u64,
+            },
+            sa,
+            &hb,
+            &Location {
+                file: e.b.clone(),
+                offset: 8 * BS as u64,
+            },
+            sb,
+            &params(BS as u64),
+            &stop,
+        )
+        .unwrap()
+        .expect("якорный блок сам по себе всё ещё совпадает");
+
+        assert_eq!(
+            m.len, BS as u64,
+            "расширение продолжилось несмотря на выставленный стоп"
+        );
     }
 }
 
@@ -377,6 +437,7 @@ mod props {
                 &ha, &Location { file: fa, offset: head_a.len() as u64 }, da.len() as u64,
                 &hb, &Location { file: fb, offset: head_b.len() as u64 }, db.len() as u64,
                 &MatchParams { block_size: BS, min_match: BS as u64 },
+                &AtomicBool::new(false),
             ).unwrap();
 
             let m = res.expect("общий блок длиннее BS, совпадение обязано найтись");

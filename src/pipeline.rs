@@ -158,6 +158,7 @@ fn try_dedup<B: FsBackend, P: Progress>(
         dst,
         dst_size,
         &mp,
+        ctx.stop,
     )?
     else {
         return Ok(());
@@ -219,7 +220,14 @@ fn try_dedup<B: FsBackend, P: Progress>(
         return Ok(());
     }
 
-    let out = dedup::execute(ctx.backend, &src_h, &dst_rw, &p, ctx.caps.block_size)?;
+    let out = dedup::execute(
+        ctx.backend,
+        &src_h,
+        &dst_rw,
+        &p,
+        ctx.caps.block_size,
+        ctx.stop,
+    )?;
 
     // Засчитываем в bytes_saved только то, что ядро расшарило фактически, а
     // не то, что было запрошено.

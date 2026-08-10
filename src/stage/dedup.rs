@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use crate::fs::{DedupOutcome, Extent, FsBackend};
@@ -109,18 +110,28 @@ pub fn already_shared(
 }
 
 /// Выполняет план, разбивая его на куски не длиннее `MAX_DEDUP_CHUNK`.
+///
+/// `stop` проверяется между кусками, а не только между файлами или
+/// якорями: один якорь на паре многогигабайтных дублей может дать план в
+/// тысячи кусков, и без этой проверки прерывание ждало бы, пока весь план
+/// не будет выполнен. Остановка на `stop` — не ошибка: функция просто
+/// возвращает то, что успела сделать, как и при нулевом прогрессе от ядра.
 pub fn execute<B: FsBackend>(
     backend: &B,
     src_h: &B::Handle,
     dst_h: &B::Handle,
     p: &Plan,
     block_size: u32,
+    stop: &AtomicBool,
 ) -> io::Result<ExecOutcome> {
     let bs = block_size as u64;
     let mut out = ExecOutcome::default();
     let mut done = 0u64;
 
     while done < p.len {
+        if stop.load(Relaxed) {
+            break;
+        }
         let want = (p.len - done).min(MAX_DEDUP_CHUNK);
         match backend.dedup(src_h, p.src_off + done, dst_h, p.dst_off + done, want)? {
             DedupOutcome::Deduped(n) => {
@@ -251,6 +262,12 @@ mod tests {
         }
     }
 
+    /// Флаг остановки, который никогда не взводится — для тестов, которым
+    /// прерывание не интересно.
+    fn no_stop() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
     #[test]
     fn aligned_match_passes_through_unchanged() {
         let p = plan(&m(0, 8192, 65536), &params(4096)).unwrap();
@@ -337,7 +354,7 @@ mod tests {
             len,
         };
 
-        let out = execute(&be, &ha, &hb, &p, BS).unwrap();
+        let out = execute(&be, &ha, &hb, &p, BS, &no_stop()).unwrap();
         assert_eq!(out.deduped, len);
         assert!(!out.differs);
 
@@ -365,6 +382,7 @@ mod tests {
                 len: 1 << 20,
             },
             BS,
+            &no_stop(),
         )
         .unwrap();
 
@@ -459,7 +477,7 @@ mod tests {
             len: 3 * BS as u64,
         };
 
-        let out = execute(&be, &(), &(), &p, BS).unwrap();
+        let out = execute(&be, &(), &(), &p, BS, &no_stop()).unwrap();
 
         assert_eq!(out.deduped, BS as u64);
         assert!(!out.differs);
@@ -468,6 +486,86 @@ mod tests {
         // исчерпанный сценарий (панику) вместо аккуратной остановки на двух
         // вызовах.
         assert_eq!(be.call_count(), 2);
+    }
+
+    /// Бэкенд, у которого `dedup()` сам взводит переданный ему `stop` —
+    /// имитирует SIGINT, случившийся прямо во время вызова ядра, и всегда
+    /// сообщает прогресс ровно в один блок, чтобы `execute` был обязан
+    /// сделать несколько кусков для покрытия всего плана.
+    struct StopDuringCall<'a> {
+        stop: &'a AtomicBool,
+        calls: Mutex<u32>,
+    }
+
+    impl FsBackend for StopDuringCall<'_> {
+        type Handle = ();
+
+        fn open_ro(&self, _path: &std::path::Path) -> io::Result<()> {
+            unimplemented!("execute() не вызывает open_ro")
+        }
+
+        fn open_rw(&self, _path: &std::path::Path) -> io::Result<()> {
+            unimplemented!("execute() не вызывает open_rw")
+        }
+
+        fn file_id(&self, _h: &()) -> io::Result<FileId> {
+            unimplemented!("execute() не вызывает file_id")
+        }
+
+        fn size(&self, _h: &()) -> io::Result<u64> {
+            unimplemented!("execute() не вызывает size")
+        }
+
+        fn extents(&self, _h: &()) -> io::Result<Vec<Extent>> {
+            unimplemented!("execute() не вызывает extents")
+        }
+
+        fn read_at(&self, _h: &(), _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
+            unimplemented!("execute() не вызывает read_at")
+        }
+
+        fn dedup(
+            &self,
+            _src: &(),
+            _src_off: u64,
+            _dst: &(),
+            _dst_off: u64,
+            _len: u64,
+        ) -> io::Result<DedupOutcome> {
+            *self.calls.lock().unwrap() += 1;
+            self.stop.store(true, Relaxed);
+            Ok(DedupOutcome::Deduped(BS as u64))
+        }
+    }
+
+    #[test]
+    fn execute_checks_the_stop_flag_between_chunks() {
+        // На паре многогигабайтных дублей один якорь даёт план в тысячи
+        // кусков по MAX_DEDUP_CHUNK; без проверки внутри цикла Ctrl-C
+        // ждал бы, пока весь план не будет выполнен. Здесь план всего в 3
+        // блока, но `StopDuringCall` взводит флаг прямо во время первого
+        // вызова ядра — так же, как настоящий SIGINT мог бы случиться
+        // посреди ioctl — и второго вызова быть не должно.
+        let stop = AtomicBool::new(false);
+        let be = StopDuringCall {
+            stop: &stop,
+            calls: Mutex::new(0),
+        };
+        let p = Plan {
+            src_off: 0,
+            dst_off: 0,
+            len: 3 * BS as u64,
+        };
+
+        let out = execute(&be, &(), &(), &p, BS, &stop).unwrap();
+
+        assert_eq!(out.deduped, BS as u64, "первый кусок остаётся в зачёте");
+        assert!(!out.differs && !out.unsupported, "остановка — не ошибка");
+        assert_eq!(
+            *be.calls.lock().unwrap(),
+            1,
+            "флаг, выставленный во время первого вызова, обязан предотвратить второй"
+        );
     }
 
     #[test]
