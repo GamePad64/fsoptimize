@@ -13,12 +13,14 @@ use crate::fs::{ffi, Capabilities};
 pub fn probe(dir: &Path) -> io::Result<Capabilities> {
     let block_size = ffi::fs_block_size(dir)?;
     // `f_bsize` truncates into u32 in `fs_block_size`; a 0 here would divide
-    // by zero in downstream alignment arithmetic, so reject it right away
-    // instead of letting a bogus statfs answer travel further.
-    if block_size == 0 {
+    // by zero in downstream alignment arithmetic, and a non-power-of-two
+    // value would misalign the very probe request below (and everything
+    // built on `block_size` afterwards), so reject both right away instead
+    // of letting a bogus statfs answer travel further.
+    if block_size == 0 || !block_size.is_power_of_two() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "filesystem reported a block size of 0",
+            format!("filesystem reported an unusable block size: {block_size}"),
         ));
     }
     let bs = (block_size.max(4096)) as usize;
@@ -38,12 +40,13 @@ pub fn probe(dir: &Path) -> io::Result<Capabilities> {
     let dedup = match ffi::dedupe_one(&file, 0, bs as u64, &file, bs as u64) {
         Ok((ffi::FILE_DEDUPE_RANGE_SAME, n)) => n > 0,
         Ok(_) => false,
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) | Some(libc::EINVAL)
-            ) =>
-        {
+        // Только "этого ioctl тут нет" считается отсутствием поддержки.
+        // EINVAL — это malformed-args (кривой размер блока, короткая запись,
+        // пересекающиеся диапазоны в одном файле, не-regular файл), то есть
+        // баг пробы, а не свойство ФС. Проглатывать его в `dedup: false`
+        // тихо превращает весь инструмент в no-op на исправной ФС —
+        // намеренно не добавляем его сюда обратно.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY)) => {
             false
         }
         Err(e) => return Err(e),

@@ -176,28 +176,31 @@ mod tests {
         assert_eq!(buf, &data[4096..8192]);
     }
 
-    /// Умеет ли ФС дедуп. Спрашиваем ядро напрямую, чтобы тест отличал
-    /// незаменённую заглушку бэкенда от честного отсутствия поддержки.
-    fn dedup_supported(dir: &std::path::Path) -> bool {
-        use std::os::unix::fs::FileExt;
-        let f = tempfile::tempfile_in(dir).unwrap();
-        let data = vec![0xA5u8; 4096];
-        f.write_all_at(&data, 0).unwrap();
-        f.write_all_at(&data, 4096).unwrap();
-        f.sync_all().unwrap();
-        matches!(
-            crate::fs::ffi::dedupe_one(&f, 0, 4096, &f, 4096),
-            Ok((crate::fs::ffi::FILE_DEDUPE_RANGE_SAME, n)) if n > 0
-        )
+    /// Разрешает пропустить тесты дедупа, но только явно, через переменную
+    /// окружения — не спрашивая `dedupe_one`. Прежний гейт вызывал именно
+    /// ту функцию, которую эти тесты должны проверять: любая регрессия в
+    /// `dedupe_one` (не в ФС) заставила бы гейт вернуть `false`, и все три
+    /// теста молча и зелёно завершились бы досрочно, не заметив поломку.
+    /// Тестовая ФС здесь — btrfs с рабочим непривилегированным дедупом,
+    /// так что по умолчанию тесты обязаны выполняться и падать по-настоящему,
+    /// если что-то не так.
+    fn skip_if_dedup_not_allowed(test: &str) -> bool {
+        if std::env::var_os("FSDEDUP_ALLOW_NO_DEDUP").is_some() {
+            eprintln!(
+                "skip: {test} (FSDEDUP_ALLOW_NO_DEDUP is set; this filesystem is assumed to lack dedup support)"
+            );
+            true
+        } else {
+            false
+        }
     }
 
     #[test]
     fn identical_files_are_deduped_and_content_survives() {
-        let dir = tempfile::tempdir_in(test_dir()).unwrap();
-        if !dedup_supported(dir.path()) {
-            eprintln!("skip: filesystem has no dedup support");
+        if skip_if_dedup_not_allowed("identical_files_are_deduped_and_content_survives") {
             return;
         }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
 
         let mut data = vec![0u8; 1 << 20];
         for (i, b) in data.iter_mut().enumerate() {
@@ -222,10 +225,10 @@ mod tests {
 
     #[test]
     fn different_content_reports_differs() {
-        let dir = tempfile::tempdir_in(test_dir()).unwrap();
-        if !dedup_supported(dir.path()) {
+        if skip_if_dedup_not_allowed("different_content_reports_differs") {
             return;
         }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
 
         let a = write_file(dir.path(), "a", &vec![1u8; 1 << 20]);
         let b = write_file(dir.path(), "b", &vec![2u8; 1 << 20]);
@@ -244,10 +247,10 @@ mod tests {
 
     #[test]
     fn dedup_makes_physical_addresses_converge() {
-        let dir = tempfile::tempdir_in(test_dir()).unwrap();
-        if !dedup_supported(dir.path()) {
+        if skip_if_dedup_not_allowed("dedup_makes_physical_addresses_converge") {
             return;
         }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
 
         let mut data = vec![0u8; 1 << 20];
         for (i, b) in data.iter_mut().enumerate() {
