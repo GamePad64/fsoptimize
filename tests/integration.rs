@@ -391,7 +391,24 @@ fn dry_run_prediction_matches_the_real_run() {
         .map(|name| (name, extents_of(name)))
         .collect();
 
-    let dry = run(dir.path(), &cfg(dir.path(), true, 65536), &caps);
+    // jobs = 1: same reasoning as `second_run_is_a_no_op` above —
+    // `insert_or_get` resolves races by hash, not by file, so under
+    // multiple threads two identical files can split block ownership and
+    // dedup each other in both directions, double-counting savings. Three
+    // identical files at `jobs: 4` made this assertion a latent flake: it
+    // was pinned to `jobs: 1` everywhere else this race matters (the
+    // pipeline unit tests and `second_run_is_a_no_op`, each with this same
+    // comment) but was missed here.
+    let dry_cfg = Config {
+        jobs: 1,
+        ..cfg(dir.path(), true, 65536)
+    };
+    let wet_cfg = Config {
+        jobs: 1,
+        ..cfg(dir.path(), false, 65536)
+    };
+
+    let dry = run(dir.path(), &dry_cfg, &caps);
     assert_eq!(snapshot(dir.path()), before, "сухой прогон изменил файлы");
 
     for (name, extents_before) in &extents_before {
@@ -406,7 +423,7 @@ fn dry_run_prediction_matches_the_real_run() {
         );
     }
 
-    let wet = run(dir.path(), &cfg(dir.path(), false, 65536), &caps);
+    let wet = run(dir.path(), &wet_cfg, &caps);
     assert_eq!(snapshot(dir.path()), before);
     assert_eq!(
         dry.bytes_saved.load(Relaxed),
