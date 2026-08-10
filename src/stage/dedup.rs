@@ -1,0 +1,345 @@
+use std::collections::HashMap;
+use std::io;
+use std::sync::Mutex;
+
+use crate::fs::{DedupOutcome, Extent, FsBackend};
+use crate::types::{FileId, Match};
+
+/// Потолок длины одного вызова FIDEDUPERANGE. Ядро само режет длинные
+/// запросы, но явное разбиение делает прогресс наблюдаемым и позволяет
+/// проверять флаг остановки между кусками.
+pub const MAX_DEDUP_CHUNK: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub struct DedupParams {
+    pub block_size: u32,
+    pub min_match: u64,
+}
+
+/// Выровненный диапазон, готовый к передаче в ядро.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    pub src_off: u64,
+    pub dst_off: u64,
+    pub len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExecOutcome {
+    pub deduped: u64,
+    pub differs: bool,
+    pub unsupported: bool,
+}
+
+/// Приводит найденное совпадение к требованиям FIDEDUPERANGE.
+pub fn plan(m: &Match, params: &DedupParams) -> Option<Plan> {
+    let bs = params.block_size as u64;
+    let residue = m.src.offset % bs;
+
+    // Оба смещения сдвигаются на одну величину, поэтому выровнять их
+    // одновременно можно только при равных остатках.
+    if residue != m.dst.offset % bs {
+        return None;
+    }
+
+    let head = (bs - residue) % bs;
+    if head >= m.len {
+        return None;
+    }
+    let len = (m.len - head) & !(bs - 1);
+    if len < params.min_match {
+        return None;
+    }
+
+    Some(Plan { src_off: m.src.offset + head, dst_off: m.dst.offset + head, len })
+}
+
+/// Физический адрес, соответствующий логическому смещению.
+fn phys_at(extents: &[Extent], off: u64) -> Option<u64> {
+    extents
+        .iter()
+        .find(|e| off >= e.logical && off < e.logical.saturating_add(e.len))
+        .map(|e| e.physical.saturating_add(off - e.logical))
+}
+
+/// Указывают ли оба диапазона уже на одни и те же физические блоки.
+///
+/// Это единственный дешёвый способ не тратить работу на то, что уже
+/// дедуплицировано: без root обратного маппинга у нас нет, но сравнить
+/// физические адреса из FIEMAP мы можем.
+///
+/// Ограничение: на btrfs сжатый экстент несёт флаг `FIEMAP_EXTENT_ENCODED`,
+/// и его `fe_physical` не означает то же самое, что для обычного экстента —
+/// сравнение физических адресов для таких экстентов ненадёжно. Промах здесь
+/// не опасен: в худшем случае это лишний, но идемпотентный вызов ядра, либо
+/// пропущенная возможность дедупа — не потеря данных.
+pub fn already_shared(
+    src_ex: &[Extent],
+    src_off: u64,
+    dst_ex: &[Extent],
+    dst_off: u64,
+    len: u64,
+    block_size: u32,
+) -> bool {
+    let bs = block_size as u64;
+    let mut off = 0;
+    while off < len {
+        match (phys_at(src_ex, src_off + off), phys_at(dst_ex, dst_off + off)) {
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+        off += bs;
+    }
+    true
+}
+
+/// Выполняет план, разбивая его на куски не длиннее `MAX_DEDUP_CHUNK`.
+pub fn execute<B: FsBackend>(
+    backend: &B,
+    src_h: &B::Handle,
+    dst_h: &B::Handle,
+    p: &Plan,
+    block_size: u32,
+) -> io::Result<ExecOutcome> {
+    let bs = block_size as u64;
+    let mut out = ExecOutcome::default();
+    let mut done = 0u64;
+
+    while done < p.len {
+        let want = (p.len - done).min(MAX_DEDUP_CHUNK);
+        match backend.dedup(src_h, p.src_off + done, dst_h, p.dst_off + done, want)? {
+            DedupOutcome::Deduped(n) => {
+                out.deduped += n;
+                done += n;
+                // Ядро вправе расшарить меньше запрошенного. Если остаток
+                // перестал быть блочно-выровненным, продолжать нельзя —
+                // следующий вызов вернул бы EINVAL.
+                if n == 0 || done % bs != 0 {
+                    break;
+                }
+            }
+            DedupOutcome::Differs => {
+                out.differs = true;
+                break;
+            }
+            DedupOutcome::Unsupported => {
+                out.unsupported = true;
+                break;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Учёт уже запланированных диапазонов для режима `--dry-run`.
+///
+/// Без него оценка экономии завышается: в сухом прогоне ничего реально не
+/// расшаривается, поэтому один и тот же участок файла-цели может стать
+/// кандидатом многократно и быть засчитан несколько раз.
+#[derive(Default)]
+pub struct PlannedRanges {
+    inner: Mutex<HashMap<FileId, Vec<(u64, u64)>>>,
+}
+
+impl PlannedRanges {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Регистрирует диапазон-цель и возвращает, сколько его байт ещё не
+    /// были запланированы раньше.
+    pub fn add(&self, file: FileId, start: u64, len: u64) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        let end = start + len;
+        let mut guard = self.inner.lock().unwrap();
+        let ranges = guard.entry(file).or_default();
+
+        let overlap: u64 = ranges
+            .iter()
+            .map(|&(s, e)| {
+                let lo = s.max(start);
+                let hi = e.min(end);
+                hi.saturating_sub(lo)
+            })
+            .sum();
+
+        ranges.push((start, end));
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for &(s, e) in ranges.iter() {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        *ranges = merged;
+
+        len - overlap
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::fake::FakeBackend;
+    use crate::fs::{ffi, ExtentFlags, FsBackend};
+    use crate::types::{FileId, FileRef, Location, Match};
+
+    const BS: u32 = 4096;
+
+    fn params(min_match: u64) -> DedupParams {
+        DedupParams { block_size: BS, min_match }
+    }
+
+    fn m(src_off: u64, dst_off: u64, len: u64) -> Match {
+        let a = FileId { dev: 1, ino: 1 };
+        let b = FileId { dev: 1, ino: 2 };
+        Match {
+            src: Location { file: FileRef::new(a, "/a"), offset: src_off },
+            dst: Location { file: FileRef::new(b, "/b"), offset: dst_off },
+            len,
+        }
+    }
+
+    fn ext(logical: u64, physical: u64, len: u64) -> Extent {
+        Extent { logical, physical, len, flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST) }
+    }
+
+    #[test]
+    fn aligned_match_passes_through_unchanged() {
+        let p = plan(&m(0, 8192, 65536), &params(4096)).unwrap();
+        assert_eq!(p, Plan { src_off: 0, dst_off: 8192, len: 65536 });
+    }
+
+    #[test]
+    fn unaligned_start_is_trimmed_on_both_sides_equally() {
+        // Оба смещения дают остаток 100, значит сдвиг на 3996 выравнивает оба.
+        let p = plan(&m(100, 4096 + 100, 65536), &params(4096)).unwrap();
+        assert_eq!(p.src_off, 4096);
+        assert_eq!(p.dst_off, 8192);
+        assert_eq!(p.len % 4096, 0);
+        assert_eq!(p.len, 61440);
+    }
+
+    #[test]
+    fn mismatched_residues_are_rejected() {
+        // Такого не должно возникать, но чистая функция обязана защищаться.
+        assert!(plan(&m(100, 200, 1 << 20), &params(4096)).is_none());
+    }
+
+    #[test]
+    fn tail_shorter_than_a_block_is_dropped() {
+        let p = plan(&m(0, 4096, 4096 + 100), &params(4096)).unwrap();
+        assert_eq!(p.len, 4096);
+    }
+
+    #[test]
+    fn result_shorter_than_min_match_is_rejected() {
+        assert!(plan(&m(0, 4096, 8192), &params(65536)).is_none());
+        assert!(plan(&m(100, 4196, 4096), &params(4096)).is_none());
+    }
+
+    #[test]
+    fn already_shared_detects_identical_physical_layout() {
+        let a = vec![ext(0, 1 << 30, 1 << 20)];
+        let b = vec![ext(0, 1 << 30, 1 << 20)];
+        assert!(already_shared(&a, 0, &b, 0, 1 << 20, BS));
+    }
+
+    #[test]
+    fn already_shared_is_false_for_distinct_extents() {
+        let a = vec![ext(0, 1 << 30, 1 << 20)];
+        let b = vec![ext(0, 2 << 30, 1 << 20)];
+        assert!(!already_shared(&a, 0, &b, 0, 1 << 20, BS));
+    }
+
+    #[test]
+    fn already_shared_is_false_when_only_a_prefix_matches() {
+        let a = vec![ext(0, 1 << 30, 1 << 20)];
+        let b = vec![
+            ext(0, 1 << 30, 1 << 19),
+            ext(1 << 19, 3 << 30, 1 << 19),
+        ];
+        assert!(!already_shared(&a, 0, &b, 0, 1 << 20, BS));
+    }
+
+    #[test]
+    fn already_shared_handles_shifted_offsets() {
+        // Один и тот же физический блок, но на разных логических смещениях.
+        let a = vec![ext(0, 1 << 30, 1 << 20)];
+        let b = vec![ext(1 << 20, 1 << 30, 1 << 20)];
+        assert!(already_shared(&a, 0, &b, 1 << 20, 1 << 20, BS));
+    }
+
+    #[test]
+    fn execute_splits_long_ranges_into_chunks() {
+        let be = FakeBackend::new();
+        let len = 40 * 1024 * 1024u64; // 40 МиБ — больше MAX_DEDUP_CHUNK
+        let data = vec![0x5Au8; len as usize];
+        be.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
+        be.add_file("/b", data, FileId { dev: 1, ino: 2 });
+
+        let ha = be.open_ro(std::path::Path::new("/a")).unwrap();
+        let hb = be.open_rw(std::path::Path::new("/b")).unwrap();
+        let p = Plan { src_off: 0, dst_off: 0, len };
+
+        let out = execute(&be, &ha, &hb, &p, BS).unwrap();
+        assert_eq!(out.deduped, len);
+        assert!(!out.differs);
+
+        let ops = be.ops();
+        assert_eq!(ops.len(), 3, "40 МиБ должны лечь в три вызова по <=16 МиБ");
+        assert!(ops.iter().all(|o| o.len <= MAX_DEDUP_CHUNK));
+        assert_eq!(ops.iter().map(|o| o.len).sum::<u64>(), len);
+    }
+
+    #[test]
+    fn execute_stops_on_differs() {
+        let be = FakeBackend::new();
+        be.add_file("/a", vec![1u8; 1 << 20], FileId { dev: 1, ino: 1 });
+        be.add_file("/b", vec![2u8; 1 << 20], FileId { dev: 1, ino: 2 });
+
+        let ha = be.open_ro(std::path::Path::new("/a")).unwrap();
+        let hb = be.open_rw(std::path::Path::new("/b")).unwrap();
+        let out = execute(&be, &ha, &hb, &Plan { src_off: 0, dst_off: 0, len: 1 << 20 }, BS).unwrap();
+
+        assert!(out.differs);
+        assert_eq!(out.deduped, 0);
+        assert!(be.ops().is_empty());
+    }
+
+    #[test]
+    fn planned_ranges_counts_each_byte_once() {
+        let f = FileId { dev: 1, ino: 1 };
+        let pr = PlannedRanges::new();
+        assert_eq!(pr.add(f, 0, 1000), 1000);
+        // Полное повторение не приносит новой экономии.
+        assert_eq!(pr.add(f, 0, 1000), 0);
+        // Частичное пересечение: новыми являются только 500 байт.
+        assert_eq!(pr.add(f, 500, 1000), 500);
+        // Непересекающийся диапазон засчитывается целиком.
+        assert_eq!(pr.add(f, 5000, 100), 100);
+    }
+
+    #[test]
+    fn planned_ranges_merges_adjacent_intervals() {
+        let f = FileId { dev: 1, ino: 1 };
+        let pr = PlannedRanges::new();
+        pr.add(f, 0, 100);
+        pr.add(f, 100, 100);
+        // Диапазон, накрывающий оба слитых интервала, не даёт нового.
+        assert_eq!(pr.add(f, 0, 200), 0);
+    }
+
+    #[test]
+    fn planned_ranges_are_per_file() {
+        let a = FileId { dev: 1, ino: 1 };
+        let b = FileId { dev: 1, ino: 2 };
+        let pr = PlannedRanges::new();
+        assert_eq!(pr.add(a, 0, 1000), 1000);
+        assert_eq!(pr.add(b, 0, 1000), 1000);
+    }
+}
