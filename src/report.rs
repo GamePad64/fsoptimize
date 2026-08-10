@@ -1,0 +1,201 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
+
+/// Причина, по которой файл или совпадение не были обработаны.
+/// Порядок вариантов задаёт порядок строк в отчёте.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkipReason {
+    Permission,
+    ReadOnly,
+    Busy,
+    Unsupported,
+    /// Файл исчез или был подменён между обходом и открытием.
+    Vanished,
+    /// `FileId` не совпал с тем, что видели при обходе.
+    Changed,
+    /// Ядро сообщило, что данные разошлись. Штатный исход, не ошибка.
+    Differs,
+    Io,
+}
+
+impl SkipReason {
+    fn label(self) -> &'static str {
+        match self {
+            SkipReason::Permission => "permission denied",
+            SkipReason::ReadOnly => "read-only target",
+            SkipReason::Busy => "file busy",
+            SkipReason::Unsupported => "dedup unsupported",
+            SkipReason::Vanished => "file vanished",
+            SkipReason::Changed => "file changed during scan",
+            SkipReason::Differs => "data differed at dedup time",
+            SkipReason::Io => "I/O error",
+        }
+    }
+}
+
+/// Счётчики прогона. Все поля публичные и атомарные: конвейер обновляет их
+/// из многих потоков без блокировок.
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub files_scanned: AtomicU64,
+    pub bytes_scanned: AtomicU64,
+    pub anchors: AtomicU64,
+    pub candidates: AtomicU64,
+    pub matches: AtomicU64,
+    pub already_shared: AtomicU64,
+    pub dedups: AtomicU64,
+    pub bytes_saved: AtomicU64,
+    skips: Mutex<BTreeMap<SkipReason, u64>>,
+}
+
+impl Stats {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn skip(&self, reason: SkipReason) {
+        *self.skips.lock().unwrap().entry(reason).or_insert(0) += 1;
+    }
+
+    pub fn had_skips(&self) -> bool {
+        !self.skips.lock().unwrap().is_empty()
+    }
+
+    /// Раскладывает ошибку ввода-вывода по причинам пропуска.
+    pub fn classify(e: &std::io::Error) -> SkipReason {
+        match e.raw_os_error() {
+            Some(libc::EACCES) | Some(libc::EPERM) => SkipReason::Permission,
+            Some(libc::EROFS) => SkipReason::ReadOnly,
+            Some(libc::ETXTBSY) | Some(libc::EBUSY) => SkipReason::Busy,
+            Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => SkipReason::Unsupported,
+            Some(libc::ENOENT) | Some(libc::ESTALE) => SkipReason::Vanished,
+            _ => SkipReason::Io,
+        }
+    }
+
+    pub fn render(&self, dry_run: bool) -> String {
+        let mut s = String::new();
+        if dry_run {
+            s.push_str("=== dry run: nothing was modified ===\n");
+        }
+        let _ = writeln!(s, "files scanned:    {}", self.files_scanned.load(Relaxed));
+        let _ = writeln!(
+            s,
+            "bytes scanned:    {}",
+            format_bytes(self.bytes_scanned.load(Relaxed))
+        );
+        let _ = writeln!(s, "anchors indexed:  {}", self.anchors.load(Relaxed));
+        let _ = writeln!(s, "candidates:       {}", self.candidates.load(Relaxed));
+        let _ = writeln!(s, "matches:          {}", self.matches.load(Relaxed));
+        let _ = writeln!(s, "already shared:   {}", self.already_shared.load(Relaxed));
+        let _ = writeln!(
+            s,
+            "{:<17} {}",
+            if dry_run { "would dedup:" } else { "deduped:" },
+            self.dedups.load(Relaxed)
+        );
+        let _ = writeln!(
+            s,
+            "{:<17} {}",
+            if dry_run { "would free:" } else { "freed:" },
+            format_bytes(self.bytes_saved.load(Relaxed))
+        );
+
+        let skips = self.skips.lock().unwrap();
+        if !skips.is_empty() {
+            s.push_str("skipped:\n");
+            for (reason, count) in skips.iter() {
+                let _ = writeln!(s, "  {}: {}", reason.label(), count);
+            }
+        }
+        s
+    }
+}
+
+/// Приёмник прогресса. Существует, чтобы конвейер не зависел от `indicatif`.
+pub trait Progress: Sync {
+    fn inc(&self, bytes: u64);
+}
+
+impl Progress for () {
+    fn inc(&self, _bytes: u64) {}
+}
+
+pub fn format_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i + 1 < UNITS.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{v:.1} {}", UNITS[i])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn errno_is_classified() {
+        let e = |n| std::io::Error::from_raw_os_error(n);
+        assert_eq!(Stats::classify(&e(libc::EACCES)), SkipReason::Permission);
+        assert_eq!(Stats::classify(&e(libc::EPERM)), SkipReason::Permission);
+        assert_eq!(Stats::classify(&e(libc::EROFS)), SkipReason::ReadOnly);
+        assert_eq!(Stats::classify(&e(libc::ETXTBSY)), SkipReason::Busy);
+        assert_eq!(Stats::classify(&e(libc::EOPNOTSUPP)), SkipReason::Unsupported);
+        assert_eq!(Stats::classify(&e(libc::ENOENT)), SkipReason::Vanished);
+        assert_eq!(Stats::classify(&e(libc::EIO)), SkipReason::Io);
+    }
+
+    #[test]
+    fn skips_are_counted_per_reason() {
+        let s = Stats::new();
+        s.skip(SkipReason::Permission);
+        s.skip(SkipReason::Permission);
+        s.skip(SkipReason::Io);
+        assert!(s.had_skips());
+        let text = s.render(false);
+        assert!(text.contains("permission denied: 2"), "{text}");
+        assert!(text.contains("I/O error: 1"), "{text}");
+    }
+
+    #[test]
+    fn fresh_stats_report_no_skips() {
+        let s = Stats::new();
+        assert!(!s.had_skips());
+    }
+
+    #[test]
+    fn render_shows_counters_and_marks_dry_run() {
+        let s = Stats::new();
+        s.files_scanned.store(10, Relaxed);
+        s.bytes_scanned.store(1024 * 1024, Relaxed);
+        s.dedups.store(3, Relaxed);
+        s.bytes_saved.store(2048, Relaxed);
+
+        let wet = s.render(false);
+        assert!(wet.contains("files scanned:"), "{wet}");
+        assert!(wet.contains("10"), "{wet}");
+        assert!(!wet.to_lowercase().contains("dry run"), "{wet}");
+
+        let dry = s.render(true);
+        assert!(dry.to_lowercase().contains("dry run"), "{dry}");
+    }
+
+    #[test]
+    fn bytes_are_formatted_readably() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+}
