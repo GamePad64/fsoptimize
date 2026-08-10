@@ -175,9 +175,10 @@ mod tests {
         let target = write(dir.path(), "real.bin", 8192);
         std::os::unix::fs::symlink(&target, dir.path().join("link.bin")).unwrap();
 
-        let (got, _) = walk(&[dir.path().to_path_buf()], &params(0, &[]));
+        let (got, stats) = walk(&[dir.path().to_path_buf()], &params(0, &[]));
         assert_eq!(got.len(), 1, "симлинк не должен давать второго кандидата");
         assert_eq!(got[0].path.file_name().unwrap(), "real.bin");
+        assert_eq!(stats.not_regular, 1);
     }
 
     #[test]
