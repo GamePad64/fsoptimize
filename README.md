@@ -82,10 +82,14 @@ than reading `freed` as a `df` delta.
 position, and each hit is then grown to its full extent. Detection probability for
 a duplicate region: ~64% at 128 KiB, ~98% at 512 KiB, ~99.97% at 1 MiB. Lower the
 rate to catch shorter duplicates at the cost of a larger index — each entry is a
-`Location` (40 bytes) plus an 8-byte hash key plus hashbrown's own bookkeeping,
-roughly 56 bytes per entry steady-state and up to double that transiently during a
-rehash. That works out to **~450 MiB of index per TiB of data at the default
-rate**, **~1.8 GiB at `--anchor-rate 8`**, scaling the same way at other rates.
+`Location` (40 bytes) plus an 8-byte hash key plus the bookkeeping of the sharded
+`DashMap` it lives in (hashbrown control bytes, load-factor slack), roughly 56
+bytes per entry steady-state. Growth happens one shard at a time — `DashMap`
+splits the table into roughly `4 * ncpus` independent hashbrown shards — so the
+transient peak during a rehash is a small fraction above steady state, not a
+multiple of it. That works out to **~450 MiB of index per TiB of data at the
+default rate**, **~1.8 GiB at `--anchor-rate 8`**, scaling the same way at other
+rates.
 The index lives entirely in memory, is unbounded, and grows with the amount of
 data scanned — there is no cap and no eviction.
 
