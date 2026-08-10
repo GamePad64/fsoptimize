@@ -83,6 +83,10 @@ fn dry_run_reports_savings_without_touching_files() {
     // unconditionally, even when nothing was matched. Pin down the actual
     // figure — stable for a clean two-file duplicate pair — so a regression
     // that silently finds zero matches can't hide behind the label.
+    // 7.0 MiB, not the naively-expected 4.0 MiB: `payload()` is periodic
+    // with period 251, and gcd(4096, 251) == 1, so 4096-byte blocks recur
+    // *within* each 4 MiB file too — not only across the two identical
+    // files — and those intra-file repeats get deduplicated as well.
     let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
     assert_eq!(report_value(&stdout, "would free:"), "7.0 MiB");
 
