@@ -202,4 +202,29 @@ mod tests {
         assert_eq!(got[0].phys, 4096 * 1000);
         assert_eq!(got[2].phys, 4096 * 1000 + 2 * BS as u64);
     }
+
+    #[test]
+    fn blocks_are_cut_from_file_start_not_extent_start() {
+        // Экстент начинается не на границе блока (логическое смещение 1000,
+        // не кратное 4096). Если бы блоки нарезались от начала экстента, а
+        // не от начала файла, первый якорь оказался бы на смещении 1000.
+        // Правильное поведение — округлить вверх до ближайшей границы блока
+        // от начала файла, то есть до 4096.
+        let (be, file) = setup(pattern(6, 8 * BS as usize));
+        be.set_extents(
+            "/a",
+            vec![Extent {
+                logical: 1000,
+                physical: 1 << 20,
+                len: 8 * BS as u64 - 1000,
+                flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST),
+            }],
+        );
+        let got = run(&be, &file, 0);
+        assert!(!got.is_empty());
+        for a in &got {
+            assert_eq!(a.loc.offset % BS as u64, 0, "смещение якоря должно быть кратно block_size");
+        }
+        assert_eq!(got[0].loc.offset, 4096, "первый блок должен начинаться на границе блока от начала файла");
+    }
 }
