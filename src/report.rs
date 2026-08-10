@@ -17,6 +17,11 @@ pub enum SkipReason {
     Changed,
     /// Ядро сообщило, что данные разошлись. Штатный исход, не ошибка.
     Differs,
+    /// `EINVAL` или `EBADE`: наш код передал ядру невыровненный или иначе
+    /// некорректный запрос. Это не ФС и не диск — это баг в fsdedup.
+    /// Отдельный вариант, а не `Io`, чтобы такая регрессия не выглядела в
+    /// отчёте как обычная ошибка ввода-вывода.
+    Internal,
     Io,
 }
 
@@ -30,6 +35,7 @@ impl SkipReason {
             SkipReason::Vanished => "file vanished",
             SkipReason::Changed => "file changed during scan",
             SkipReason::Differs => "data differed at dedup time",
+            SkipReason::Internal => "internal error (bug in fsdedup, please report)",
             SkipReason::Io => "I/O error",
         }
     }
@@ -71,6 +77,11 @@ impl Stats {
             Some(libc::ETXTBSY) | Some(libc::EBUSY) => SkipReason::Busy,
             Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => SkipReason::Unsupported,
             Some(libc::ENOENT) | Some(libc::ESTALE) => SkipReason::Vanished,
+            // EINVAL — невыровненный или иначе некорректный запрос к ядру.
+            // EBADE FIDEDUPERANGE возвращает, когда длина не выровнена и
+            // диапазон не упирается в конец файла-цели (см. fs/linux.rs).
+            // Оба — баг вызывающего, а не свойство ФС или диска.
+            Some(libc::EINVAL) | Some(libc::EBADE) => SkipReason::Internal,
             _ => SkipReason::Io,
         }
     }
@@ -154,6 +165,8 @@ mod tests {
             SkipReason::Unsupported
         );
         assert_eq!(Stats::classify(&e(libc::ENOENT)), SkipReason::Vanished);
+        assert_eq!(Stats::classify(&e(libc::EINVAL)), SkipReason::Internal);
+        assert_eq!(Stats::classify(&e(libc::EBADE)), SkipReason::Internal);
         assert_eq!(Stats::classify(&e(libc::EIO)), SkipReason::Io);
     }
 
