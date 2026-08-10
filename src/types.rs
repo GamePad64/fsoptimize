@@ -17,7 +17,10 @@ pub struct FileRef {
 
 impl FileRef {
     pub fn new(id: FileId, path: impl Into<PathBuf>) -> Self {
-        Self { id, path: Arc::from(path.into()) }
+        Self {
+            id,
+            path: Arc::from(path.into()),
+        }
     }
 }
 

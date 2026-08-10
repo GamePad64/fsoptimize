@@ -57,7 +57,9 @@ impl FakeBackend {
             len: data.len() as u64,
             flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST),
         }];
-        inner.files.insert(path.into(), FakeFile { data, id, extents });
+        inner
+            .files
+            .insert(path.into(), FakeFile { data, id, extents });
     }
 
     /// Подменяет карту экстентов — для тестов на дыры, преаллокацию и инлайн.
@@ -89,7 +91,9 @@ impl FsBackend for FakeBackend {
     fn open_ro(&self, path: &Path) -> io::Result<FakeHandle> {
         let inner = self.inner.lock().unwrap();
         if inner.files.contains_key(path) {
-            Ok(FakeHandle { path: path.to_path_buf() })
+            Ok(FakeHandle {
+                path: path.to_path_buf(),
+            })
         } else {
             Err(not_found())
         }

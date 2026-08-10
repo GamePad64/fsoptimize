@@ -152,7 +152,10 @@ mod tests {
         c.min_match = 1024;
         assert_eq!(
             c.validate(),
-            Err(ConfigError::MinMatchTooSmall { min_match: 1024, block_size: 4096 })
+            Err(ConfigError::MinMatchTooSmall {
+                min_match: 1024,
+                block_size: 4096
+            })
         );
     }
 

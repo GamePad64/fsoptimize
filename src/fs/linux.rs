@@ -25,7 +25,10 @@ impl FsBackend for LinuxBackend {
 
     fn file_id(&self, h: &File) -> io::Result<FileId> {
         let md = h.metadata()?;
-        Ok(FileId { dev: md.st_dev(), ino: md.st_ino() })
+        Ok(FileId {
+            dev: md.st_dev(),
+            ino: md.st_ino(),
+        })
     }
 
     fn size(&self, h: &File) -> io::Result<u64> {
@@ -62,12 +65,8 @@ impl FsBackend for LinuxBackend {
             Ok((other, _)) => Err(io::Error::other(format!(
                 "FIDEDUPERANGE returned unknown status {other}"
             ))),
-            Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
-                Ok(DedupOutcome::Unsupported)
-            }
-            Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => {
-                Ok(DedupOutcome::Unsupported)
-            }
+            Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => Ok(DedupOutcome::Unsupported),
+            Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => Ok(DedupOutcome::Unsupported),
             // EBADE ядро возвращает, когда длина не выровнена и диапазон не
             // упирается в конец файла-цели. Это баг вызывающего, а не ФС.
             Err(e) => Err(e),
@@ -135,12 +134,19 @@ mod tests {
         let exts = be.extents(&h).unwrap();
 
         let covered: u64 = exts.iter().map(|e| e.len).sum();
-        assert!(exts.len() >= 2, "ожидалось два экстента данных, получено {}", exts.len());
+        assert!(
+            exts.len() >= 2,
+            "ожидалось два экстента данных, получено {}",
+            exts.len()
+        );
         assert!(
             exts.iter().any(|e| e.logical >= 4096 + (1 << 20)),
             "второй экстент данных не найден"
         );
-        assert!(covered <= 16 * 4096, "дыра попала в карту экстентов: покрыто {covered} байт");
+        assert!(
+            covered <= 16 * 4096,
+            "дыра попала в карту экстентов: покрыто {covered} байт"
+        );
     }
 
     #[test]
@@ -269,6 +275,9 @@ mod tests {
 
         let ea = be.extents(&be.open_ro(&a).unwrap()).unwrap();
         let eb = be.extents(&be.open_ro(&b).unwrap()).unwrap();
-        assert_eq!(ea[0].physical, eb[0].physical, "экстенты не сошлись физически");
+        assert_eq!(
+            ea[0].physical, eb[0].physical,
+            "экстенты не сошлись физически"
+        );
     }
 }

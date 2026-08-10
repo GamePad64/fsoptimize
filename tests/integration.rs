@@ -35,7 +35,9 @@ fn caps_or_skip(dir: &Path) -> Option<Capabilities> {
 }
 
 fn payload(seed: u8, len: usize) -> Vec<u8> {
-    (0..len).map(|i| seed.wrapping_add((i % 251) as u8)).collect()
+    (0..len)
+        .map(|i| seed.wrapping_add((i % 251) as u8))
+        .collect()
 }
 
 /// Как `payload`, но без короткого периода.
@@ -97,7 +99,10 @@ fn write(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
 /// Снимок содержимого всех файлов каталога — для проверки главного инварианта.
 fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
-    for e in walkdir::WalkDir::new(dir).into_iter().filter_map(Result::ok) {
+    for e in walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
         if e.file_type().is_file() {
             out.insert(e.path().to_path_buf(), std::fs::read(e.path()).unwrap());
         }
@@ -135,7 +140,9 @@ fn run(dir: &Path, cfg: &Config, caps: &Capabilities) -> Stats {
 #[test]
 fn two_identical_files_are_deduplicated_without_data_loss() {
     let dir = tempfile::tempdir_in(test_root()).unwrap();
-    let Some(caps) = caps_or_skip(dir.path()) else { return };
+    let Some(caps) = caps_or_skip(dir.path()) else {
+        return;
+    };
 
     let data = payload(1, 8 << 20);
     write(dir.path(), "a.bin", &data);
@@ -149,15 +156,21 @@ fn two_identical_files_are_deduplicated_without_data_loss() {
 
     // Физически файлы должны сойтись.
     let be = LinuxBackend;
-    let ea = be.extents(&be.open_ro(&dir.path().join("a.bin")).unwrap()).unwrap();
-    let eb = be.extents(&be.open_ro(&dir.path().join("b.bin")).unwrap()).unwrap();
+    let ea = be
+        .extents(&be.open_ro(&dir.path().join("a.bin")).unwrap())
+        .unwrap();
+    let eb = be
+        .extents(&be.open_ro(&dir.path().join("b.bin")).unwrap())
+        .unwrap();
     assert_eq!(ea[0].physical, eb[0].physical);
 }
 
 #[test]
 fn partial_overlap_is_deduplicated_only_where_it_matches() {
     let dir = tempfile::tempdir_in(test_root()).unwrap();
-    let Some(caps) = caps_or_skip(dir.path()) else { return };
+    let Some(caps) = caps_or_skip(dir.path()) else {
+        return;
+    };
 
     // `unique_payload` for `common`, not `payload`: the bound below assumes
     // `common` has no internal repeats of its own (see the comment on
@@ -186,7 +199,9 @@ fn partial_overlap_is_deduplicated_only_where_it_matches() {
 #[test]
 fn duplicate_shifted_by_whole_blocks_is_found() {
     let dir = tempfile::tempdir_in(test_root()).unwrap();
-    let Some(caps) = caps_or_skip(dir.path()) else { return };
+    let Some(caps) = caps_or_skip(dir.path()) else {
+        return;
+    };
 
     // `unique_payload` for `common`, not `payload`: without it this test
     // cannot fail against the regression it names — `payload`'s internal
@@ -203,7 +218,10 @@ fn duplicate_shifted_by_whole_blocks_is_found() {
     let stats = run(dir.path(), &cfg(dir.path(), false, 65536), &caps);
 
     assert_eq!(snapshot(dir.path()), before);
-    assert!(stats.bytes_saved.load(Relaxed) > 0, "блочный сдвиг не найден");
+    assert!(
+        stats.bytes_saved.load(Relaxed) > 0,
+        "блочный сдвиг не найден"
+    );
 }
 
 #[test]
@@ -211,7 +229,9 @@ fn duplicate_shifted_by_a_partial_block_is_not_found() {
     // Осознанное ограничение схемы с якорями на фиксированных границах.
     // Тест фиксирует его, чтобы изменение поведения было замечено.
     let dir = tempfile::tempdir_in(test_root()).unwrap();
-    let Some(caps) = caps_or_skip(dir.path()) else { return };
+    let Some(caps) = caps_or_skip(dir.path()) else {
+        return;
+    };
 
     // `unique_payload` for `common`, not `payload`: this assertion needs a
     // hard guarantee of zero accidental matches, which `payload`'s 251-byte
@@ -236,7 +256,9 @@ fn duplicate_shifted_by_a_partial_block_is_not_found() {
 #[test]
 fn second_run_is_a_no_op() {
     let dir = tempfile::tempdir_in(test_root()).unwrap();
-    let Some(caps) = caps_or_skip(dir.path()) else { return };
+    let Some(caps) = caps_or_skip(dir.path()) else {
+        return;
+    };
 
     let data = payload(5, 8 << 20);
     write(dir.path(), "a.bin", &data);
@@ -251,7 +273,10 @@ fn second_run_is_a_no_op() {
     // scheduler's doing, not the guard's; jobs = 1 makes the first run
     // deterministically exhaustive so this test actually measures the
     // guard alone.
-    let single_threaded = Config { jobs: 1, ..cfg(dir.path(), false, 65536) };
+    let single_threaded = Config {
+        jobs: 1,
+        ..cfg(dir.path(), false, 65536)
+    };
 
     let first = run(dir.path(), &single_threaded, &caps);
     assert!(first.bytes_saved.load(Relaxed) > 0);
@@ -272,13 +297,16 @@ fn sparse_files_survive_intact() {
     use std::io::Seek;
 
     let dir = tempfile::tempdir_in(test_root()).unwrap();
-    let Some(caps) = caps_or_skip(dir.path()) else { return };
+    let Some(caps) = caps_or_skip(dir.path()) else {
+        return;
+    };
 
     let block = payload(6, 1 << 20);
     for name in ["a.bin", "b.bin"] {
         let mut f = std::fs::File::create(dir.path().join(name)).unwrap();
         f.write_all(&block).unwrap();
-        f.seek(std::io::SeekFrom::Start((1 << 20) + (8 << 20))).unwrap();
+        f.seek(std::io::SeekFrom::Start((1 << 20) + (8 << 20)))
+            .unwrap();
         f.write_all(&block).unwrap();
         f.sync_all().unwrap();
     }
@@ -291,7 +319,9 @@ fn sparse_files_survive_intact() {
 #[test]
 fn files_below_min_match_are_left_alone() {
     let dir = tempfile::tempdir_in(test_root()).unwrap();
-    let Some(caps) = caps_or_skip(dir.path()) else { return };
+    let Some(caps) = caps_or_skip(dir.path()) else {
+        return;
+    };
 
     let data = payload(7, 8192); // меньше min_match = 64K
     write(dir.path(), "a.bin", &data);
@@ -306,7 +336,9 @@ fn files_below_min_match_are_left_alone() {
 #[test]
 fn read_only_file_is_skipped_without_failing_the_run() {
     let dir = tempfile::tempdir_in(test_root()).unwrap();
-    let Some(caps) = caps_or_skip(dir.path()) else { return };
+    let Some(caps) = caps_or_skip(dir.path()) else {
+        return;
+    };
 
     let data = payload(8, 8 << 20);
     write(dir.path(), "a.bin", &data);
@@ -331,7 +363,9 @@ fn read_only_file_is_skipped_without_failing_the_run() {
 #[test]
 fn dry_run_prediction_matches_the_real_run() {
     let dir = tempfile::tempdir_in(test_root()).unwrap();
-    let Some(caps) = caps_or_skip(dir.path()) else { return };
+    let Some(caps) = caps_or_skip(dir.path()) else {
+        return;
+    };
 
     let data = payload(9, 8 << 20);
     write(dir.path(), "a.bin", &data);
@@ -349,7 +383,8 @@ fn dry_run_prediction_matches_the_real_run() {
     // afterwards — not just "some extents exist", the literal map.
     let be = LinuxBackend;
     let extents_of = |name: &str| -> Vec<Extent> {
-        be.extents(&be.open_ro(&dir.path().join(name)).unwrap()).unwrap()
+        be.extents(&be.open_ro(&dir.path().join(name)).unwrap())
+            .unwrap()
     };
     let extents_before: Vec<(&str, Vec<Extent>)> = ["a.bin", "b.bin", "c.bin"]
         .into_iter()
@@ -383,7 +418,9 @@ fn dry_run_prediction_matches_the_real_run() {
 #[test]
 fn duplicates_inside_a_single_file_are_handled() {
     let dir = tempfile::tempdir_in(test_root()).unwrap();
-    let Some(caps) = caps_or_skip(dir.path()) else { return };
+    let Some(caps) = caps_or_skip(dir.path()) else {
+        return;
+    };
 
     let chunk = payload(10, 4 << 20);
     let mut data = chunk.clone();

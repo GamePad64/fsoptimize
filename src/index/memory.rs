@@ -11,11 +11,15 @@ pub struct MemoryIndex {
 
 impl MemoryIndex {
     pub fn new() -> Self {
-        Self { map: DashMap::new() }
+        Self {
+            map: DashMap::new(),
+        }
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
-        Self { map: DashMap::with_capacity(capacity) }
+        Self {
+            map: DashMap::with_capacity(capacity),
+        }
     }
 }
 
@@ -110,7 +114,11 @@ mod tests {
             .iter()
             .filter_map(|r| r.as_ref().map(|l| l.file.id.ino))
             .collect();
-        assert_eq!(winners.len(), 1, "все промахи должны указывать на одну запись");
+        assert_eq!(
+            winners.len(),
+            1,
+            "все промахи должны указывать на одну запись"
+        );
         assert_eq!(idx.len(), 1);
     }
 }

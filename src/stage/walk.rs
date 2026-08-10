@@ -88,14 +88,21 @@ pub fn walk(roots: &[PathBuf], params: &WalkParams) -> (Vec<Candidate>, WalkStat
                 continue;
             }
 
-            let id = FileId { dev: md.st_dev(), ino: md.st_ino() };
+            let id = FileId {
+                dev: md.st_dev(),
+                ino: md.st_ino(),
+            };
             if !seen.insert(id) {
                 // Жёсткая ссылка на уже учтённый инод: данные те же самые.
                 stats.hardlink_dups += 1;
                 continue;
             }
 
-            out.push(Candidate { path: entry.path().to_path_buf(), id, size: md.len() });
+            out.push(Candidate {
+                path: entry.path().to_path_buf(),
+                id,
+                size: md.len(),
+            });
         }
     }
 

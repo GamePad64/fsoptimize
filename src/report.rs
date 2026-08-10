@@ -149,7 +149,10 @@ mod tests {
         assert_eq!(Stats::classify(&e(libc::EPERM)), SkipReason::Permission);
         assert_eq!(Stats::classify(&e(libc::EROFS)), SkipReason::ReadOnly);
         assert_eq!(Stats::classify(&e(libc::ETXTBSY)), SkipReason::Busy);
-        assert_eq!(Stats::classify(&e(libc::EOPNOTSUPP)), SkipReason::Unsupported);
+        assert_eq!(
+            Stats::classify(&e(libc::EOPNOTSUPP)),
+            SkipReason::Unsupported
+        );
         assert_eq!(Stats::classify(&e(libc::ENOENT)), SkipReason::Vanished);
         assert_eq!(Stats::classify(&e(libc::EIO)), SkipReason::Io);
     }

@@ -45,7 +45,10 @@ pub fn anchors<B: FsBackend>(
             if hash & params.anchor_mask == 0 {
                 out.push(Anchor {
                     hash,
-                    loc: Location { file: file.clone(), offset: off },
+                    loc: Location {
+                        file: file.clone(),
+                        offset: off,
+                    },
                     phys: ex.physical.saturating_add(off - ex.logical),
                 });
             }
@@ -66,7 +69,9 @@ mod tests {
     const BS: u32 = 4096;
 
     fn pattern(seed: u8, len: usize) -> Vec<u8> {
-        (0..len).map(|i| seed.wrapping_add((i % 251) as u8)).collect()
+        (0..len)
+            .map(|i| seed.wrapping_add((i % 251) as u8))
+            .collect()
     }
 
     fn setup(data: Vec<u8>) -> (FakeBackend, FileRef) {
@@ -80,8 +85,18 @@ mod tests {
         let h = be.open_ro(file.path.as_ref()).unwrap();
         let exts = be.extents(&h).unwrap();
         let size = be.size(&h).unwrap();
-        anchors(be, &h, file, &exts, size, &HashParams { block_size: BS, anchor_mask: mask })
-            .unwrap()
+        anchors(
+            be,
+            &h,
+            file,
+            &exts,
+            size,
+            &HashParams {
+                block_size: BS,
+                anchor_mask: mask,
+            },
+        )
+        .unwrap()
     }
 
     #[test]
@@ -157,7 +172,11 @@ mod tests {
             ],
         );
         let got = run(&be, &file, 0);
-        assert_eq!(got.len(), 2, "должны остаться только два блока последнего экстента");
+        assert_eq!(
+            got.len(),
+            2,
+            "должны остаться только два блока последнего экстента"
+        );
         assert_eq!(got[0].loc.offset, 6 * BS as u64);
         assert_eq!(got[1].loc.offset, 7 * BS as u64);
     }
@@ -223,8 +242,15 @@ mod tests {
         let got = run(&be, &file, 0);
         assert!(!got.is_empty());
         for a in &got {
-            assert_eq!(a.loc.offset % BS as u64, 0, "смещение якоря должно быть кратно block_size");
+            assert_eq!(
+                a.loc.offset % BS as u64,
+                0,
+                "смещение якоря должно быть кратно block_size"
+            );
         }
-        assert_eq!(got[0].loc.offset, 4096, "первый блок должен начинаться на границе блока от начала файла");
+        assert_eq!(
+            got[0].loc.offset, 4096,
+            "первый блок должен начинаться на границе блока от начала файла"
+        );
     }
 }

@@ -46,7 +46,12 @@ pub fn probe(dir: &Path) -> io::Result<Capabilities> {
         // баг пробы, а не свойство ФС. Проглатывать его в `dedup: false`
         // тихо превращает весь инструмент в no-op на исправной ФС —
         // намеренно не добавляем его сюда обратно.
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY)) => {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY)
+            ) =>
+        {
             false
         }
         Err(e) => return Err(e),
@@ -79,10 +84,9 @@ mod tests {
 
     #[test]
     fn probe_does_not_leave_files_behind() {
-        let dir = tempfile::tempdir_in(
-            std::env::var("FSDEDUP_TEST_DIR").unwrap_or_else(|_| ".".into()),
-        )
-        .unwrap();
+        let dir =
+            tempfile::tempdir_in(std::env::var("FSDEDUP_TEST_DIR").unwrap_or_else(|_| ".".into()))
+                .unwrap();
         let _ = probe(dir.path()).unwrap();
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(left.is_empty(), "проба оставила мусор: {left:?}");

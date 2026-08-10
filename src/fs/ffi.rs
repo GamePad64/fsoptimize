@@ -83,12 +83,7 @@ const _: () = assert!(std::mem::size_of::<FileDedupeRangeHeader>() == 24);
 const _: () = assert!(std::mem::size_of::<FileDedupeRangeInfo>() == 32);
 
 /// Один вызов ioctl: до `count` экстентов, начиная с `start`.
-fn fiemap_range(
-    file: &File,
-    start: u64,
-    length: u64,
-    count: u32,
-) -> io::Result<Vec<FiemapExtent>> {
+fn fiemap_range(file: &File, start: u64, length: u64, count: u32) -> io::Result<Vec<FiemapExtent>> {
     let hdr_size = std::mem::size_of::<FiemapHeader>();
     let ext_size = std::mem::size_of::<FiemapExtent>();
     let total = hdr_size + count as usize * ext_size;
@@ -126,7 +121,11 @@ fn fiemap_range(
     unsafe {
         let hdr = std::ptr::read(buf.as_ptr().cast::<FiemapHeader>());
         let n = (hdr.fm_mapped_extents as usize).min(count as usize);
-        let first = buf.as_ptr().cast::<u8>().add(hdr_size).cast::<FiemapExtent>();
+        let first = buf
+            .as_ptr()
+            .cast::<u8>()
+            .add(hdr_size)
+            .cast::<FiemapExtent>();
         Ok(std::slice::from_raw_parts(first, n).to_vec())
     }
 }
@@ -139,7 +138,9 @@ pub fn fiemap_all(file: &File) -> io::Result<Vec<FiemapExtent>> {
 
     loop {
         let batch = fiemap_range(file, start, u64::MAX - start, BATCH)?;
-        let Some(last) = batch.last().copied() else { break };
+        let Some(last) = batch.last().copied() else {
+            break;
+        };
         let done = last.fe_flags & FIEMAP_EXTENT_LAST != 0;
         let next = last.fe_logical.saturating_add(last.fe_length);
         out.extend_from_slice(&batch);

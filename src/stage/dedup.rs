@@ -38,7 +38,10 @@ pub fn plan(m: &Match, params: &DedupParams) -> Option<Plan> {
     // корректно только для степени двойки. У всех реальных ФС размер блока
     // ею является, а `probe` отвергает файловые системы, для которых это не
     // так, но здесь предположение стоит зафиксировать явно.
-    debug_assert!(bs.is_power_of_two(), "block_size обязан быть степенью двойки");
+    debug_assert!(
+        bs.is_power_of_two(),
+        "block_size обязан быть степенью двойки"
+    );
     let residue = m.src.offset % bs;
 
     // Оба смещения сдвигаются на одну величину, поэтому выровнять их
@@ -56,7 +59,11 @@ pub fn plan(m: &Match, params: &DedupParams) -> Option<Plan> {
         return None;
     }
 
-    Some(Plan { src_off: m.src.offset + head, dst_off: m.dst.offset + head, len })
+    Some(Plan {
+        src_off: m.src.offset + head,
+        dst_off: m.dst.offset + head,
+        len,
+    })
 }
 
 /// Физический адрес, соответствующий логическому смещению.
@@ -89,7 +96,10 @@ pub fn already_shared(
     let bs = block_size as u64;
     let mut off = 0;
     while off < len {
-        match (phys_at(src_ex, src_off + off), phys_at(dst_ex, dst_off + off)) {
+        match (
+            phys_at(src_ex, src_off + off),
+            phys_at(dst_ex, dst_off + off),
+        ) {
             (Some(a), Some(b)) if a == b => {}
             _ => return false,
         }
@@ -210,27 +220,48 @@ mod tests {
     const BS: u32 = 4096;
 
     fn params(min_match: u64) -> DedupParams {
-        DedupParams { block_size: BS, min_match }
+        DedupParams {
+            block_size: BS,
+            min_match,
+        }
     }
 
     fn m(src_off: u64, dst_off: u64, len: u64) -> Match {
         let a = FileId { dev: 1, ino: 1 };
         let b = FileId { dev: 1, ino: 2 };
         Match {
-            src: Location { file: FileRef::new(a, "/a"), offset: src_off },
-            dst: Location { file: FileRef::new(b, "/b"), offset: dst_off },
+            src: Location {
+                file: FileRef::new(a, "/a"),
+                offset: src_off,
+            },
+            dst: Location {
+                file: FileRef::new(b, "/b"),
+                offset: dst_off,
+            },
             len,
         }
     }
 
     fn ext(logical: u64, physical: u64, len: u64) -> Extent {
-        Extent { logical, physical, len, flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST) }
+        Extent {
+            logical,
+            physical,
+            len,
+            flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST),
+        }
     }
 
     #[test]
     fn aligned_match_passes_through_unchanged() {
         let p = plan(&m(0, 8192, 65536), &params(4096)).unwrap();
-        assert_eq!(p, Plan { src_off: 0, dst_off: 8192, len: 65536 });
+        assert_eq!(
+            p,
+            Plan {
+                src_off: 0,
+                dst_off: 8192,
+                len: 65536
+            }
+        );
     }
 
     #[test]
@@ -278,10 +309,7 @@ mod tests {
     #[test]
     fn already_shared_is_false_when_only_a_prefix_matches() {
         let a = vec![ext(0, 1 << 30, 1 << 20)];
-        let b = vec![
-            ext(0, 1 << 30, 1 << 19),
-            ext(1 << 19, 3 << 30, 1 << 19),
-        ];
+        let b = vec![ext(0, 1 << 30, 1 << 19), ext(1 << 19, 3 << 30, 1 << 19)];
         assert!(!already_shared(&a, 0, &b, 0, 1 << 20, BS));
     }
 
@@ -303,7 +331,11 @@ mod tests {
 
         let ha = be.open_ro(std::path::Path::new("/a")).unwrap();
         let hb = be.open_rw(std::path::Path::new("/b")).unwrap();
-        let p = Plan { src_off: 0, dst_off: 0, len };
+        let p = Plan {
+            src_off: 0,
+            dst_off: 0,
+            len,
+        };
 
         let out = execute(&be, &ha, &hb, &p, BS).unwrap();
         assert_eq!(out.deduped, len);
@@ -323,7 +355,18 @@ mod tests {
 
         let ha = be.open_ro(std::path::Path::new("/a")).unwrap();
         let hb = be.open_rw(std::path::Path::new("/b")).unwrap();
-        let out = execute(&be, &ha, &hb, &Plan { src_off: 0, dst_off: 0, len: 1 << 20 }, BS).unwrap();
+        let out = execute(
+            &be,
+            &ha,
+            &hb,
+            &Plan {
+                src_off: 0,
+                dst_off: 0,
+                len: 1 << 20,
+            },
+            BS,
+        )
+        .unwrap();
 
         assert!(out.differs);
         assert_eq!(out.deduped, 0);
@@ -344,7 +387,10 @@ mod tests {
 
     impl ScriptedBackend {
         fn new(outcomes: Vec<DedupOutcome>) -> Self {
-            Self { outcomes: Mutex::new(outcomes.into()), calls: Mutex::new(0) }
+            Self {
+                outcomes: Mutex::new(outcomes.into()),
+                calls: Mutex::new(0),
+            }
         }
 
         fn call_count(&self) -> u32 {
@@ -388,7 +434,12 @@ mod tests {
             _len: u64,
         ) -> io::Result<DedupOutcome> {
             *self.calls.lock().unwrap() += 1;
-            Ok(self.outcomes.lock().unwrap().pop_front().expect("сценарий исчерпан"))
+            Ok(self
+                .outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("сценарий исчерпан"))
         }
     }
 
@@ -402,7 +453,11 @@ mod tests {
             DedupOutcome::Deduped(BS as u64),
             DedupOutcome::Deduped(0),
         ]);
-        let p = Plan { src_off: 0, dst_off: 0, len: 3 * BS as u64 };
+        let p = Plan {
+            src_off: 0,
+            dst_off: 0,
+            len: 3 * BS as u64,
+        };
 
         let out = execute(&be, &(), &(), &p, BS).unwrap();
 

@@ -21,7 +21,11 @@ pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 
 /// Длина общего суффикса двух срезов равной длины.
 pub fn common_suffix(a: &[u8], b: &[u8]) -> usize {
-    a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count()
+    a.iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
 }
 
 /// Расширяет совпадение якорных блоков до максимального совпадающего региона.
@@ -120,8 +124,14 @@ pub fn extend_match<B: FsBackend>(
     }
 
     Ok(Some(Match {
-        src: Location { file: src.file.clone(), offset: start_src },
-        dst: Location { file: dst.file.clone(), offset: start_dst },
+        src: Location {
+            file: src.file.clone(),
+            offset: start_src,
+        },
+        dst: Location {
+            file: dst.file.clone(),
+            offset: start_dst,
+        },
         len,
     }))
 }
@@ -136,11 +146,16 @@ mod tests {
     const BS: u32 = 4096;
 
     fn params(min_match: u64) -> MatchParams {
-        MatchParams { block_size: BS, min_match }
+        MatchParams {
+            block_size: BS,
+            min_match,
+        }
     }
 
     fn pattern(seed: u8, len: usize) -> Vec<u8> {
-        (0..len).map(|i| seed.wrapping_add((i % 251) as u8)).collect()
+        (0..len)
+            .map(|i| seed.wrapping_add((i % 251) as u8))
+            .collect()
     }
 
     struct Env {
@@ -155,7 +170,11 @@ mod tests {
         let ib = FileId { dev: 1, ino: 2 };
         be.add_file("/a", da, ia);
         be.add_file("/b", db, ib);
-        Env { be, a: FileRef::new(ia, "/a"), b: FileRef::new(ib, "/b") }
+        Env {
+            be,
+            a: FileRef::new(ia, "/a"),
+            b: FileRef::new(ib, "/b"),
+        }
     }
 
     fn run(e: &Env, off_a: u64, off_b: u64, min_match: u64) -> Option<crate::types::Match> {
@@ -166,10 +185,16 @@ mod tests {
         extend_match(
             &e.be,
             &ha,
-            &Location { file: e.a.clone(), offset: off_a },
+            &Location {
+                file: e.a.clone(),
+                offset: off_a,
+            },
             sa,
             &hb,
-            &Location { file: e.b.clone(), offset: off_b },
+            &Location {
+                file: e.b.clone(),
+                offset: off_b,
+            },
             sb,
             &params(min_match),
         )
@@ -280,10 +305,16 @@ mod tests {
         let m = extend_match(
             &be,
             &h,
-            &Location { file: f.clone(), offset: 0 },
+            &Location {
+                file: f.clone(),
+                offset: 0,
+            },
             size,
             &h,
-            &Location { file: f.clone(), offset: BS as u64 },
+            &Location {
+                file: f.clone(),
+                offset: BS as u64,
+            },
             size,
             &params(BS as u64),
         )

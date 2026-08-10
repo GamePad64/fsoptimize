@@ -76,10 +76,7 @@ struct Ctx<'a, B: FsBackend, P: Progress> {
     planned: &'a PlannedRanges,
 }
 
-fn process_file<B: FsBackend, P: Progress>(
-    ctx: &Ctx<'_, B, P>,
-    c: &Candidate,
-) -> io::Result<()> {
+fn process_file<B: FsBackend, P: Progress>(ctx: &Ctx<'_, B, P>, c: &Candidate) -> io::Result<()> {
     let h = ctx.backend.open_ro(&c.path)?;
 
     // Между обходом и открытием файл могли переименовать или подменить.
@@ -153,7 +150,14 @@ fn try_dedup<B: FsBackend, P: Progress>(
         min_match: ctx.cfg.min_match,
     };
     let Some(m) = matcher::extend_match(
-        ctx.backend, &src_h, src, src_size, dst_h, dst, dst_size, &mp,
+        ctx.backend,
+        &src_h,
+        src,
+        src_size,
+        dst_h,
+        dst,
+        dst_size,
+        &mp,
     )?
     else {
         return Ok(());
@@ -259,7 +263,10 @@ mod tests {
     const BS: u32 = 4096;
 
     fn caps() -> Capabilities {
-        Capabilities { dedup: true, block_size: BS }
+        Capabilities {
+            dedup: true,
+            block_size: BS,
+        }
     }
 
     fn cfg(dry_run: bool) -> Config {
@@ -285,11 +292,16 @@ mod tests {
     }
 
     fn cfg_with_jobs(dry_run: bool, jobs: usize) -> Config {
-        Config { jobs, ..cfg(dry_run) }
+        Config {
+            jobs,
+            ..cfg(dry_run)
+        }
     }
 
     fn pattern(seed: u8, len: usize) -> Vec<u8> {
-        (0..len).map(|i| seed.wrapping_add((i % 251) as u8)).collect()
+        (0..len)
+            .map(|i| seed.wrapping_add((i % 251) as u8))
+            .collect()
     }
 
     fn candidates(be: &FakeBackend, paths: &[(&str, u64)]) -> Vec<Candidate> {
@@ -320,7 +332,11 @@ mod tests {
 
         let ops = be.ops();
         assert!(!ops.is_empty(), "дедуп не выполнен");
-        assert_eq!(ops.len(), 1, "лишние якоря того же региона должны быть отсеяны без вызова ядра");
+        assert_eq!(
+            ops.len(),
+            1,
+            "лишние якоря того же региона должны быть отсеяны без вызова ядра"
+        );
         assert_eq!(ops.iter().map(|o| o.len).sum::<u64>(), data.len() as u64);
         assert_eq!(stats.bytes_saved.load(Relaxed), data.len() as u64);
         // Содержимое не изменилось.
@@ -331,8 +347,16 @@ mod tests {
     #[test]
     fn distinct_files_produce_no_operations() {
         let be = FakeBackend::new();
-        be.add_file("/a", pattern(1, 32 * BS as usize), FileId { dev: 1, ino: 1 });
-        be.add_file("/b", pattern(200, 32 * BS as usize), FileId { dev: 1, ino: 2 });
+        be.add_file(
+            "/a",
+            pattern(1, 32 * BS as usize),
+            FileId { dev: 1, ino: 1 },
+        );
+        be.add_file(
+            "/b",
+            pattern(200, 32 * BS as usize),
+            FileId { dev: 1, ino: 2 },
+        );
 
         let stats = Stats::new();
         let stop = AtomicBool::new(false);
@@ -366,7 +390,14 @@ mod tests {
         let data = pattern(1, 32 * BS as usize);
         let be = FakeBackend::new();
         for (i, p) in ["/a", "/b", "/c"].iter().enumerate() {
-            be.add_file(*p, data.clone(), FileId { dev: 1, ino: i as u64 + 1 });
+            be.add_file(
+                *p,
+                data.clone(),
+                FileId {
+                    dev: 1,
+                    ino: i as u64 + 1,
+                },
+            );
         }
 
         let stats = Stats::new();
@@ -436,13 +467,29 @@ mod tests {
         let data = pattern(1, 32 * BS as usize);
         let be = FakeBackend::new();
         for (i, p) in ["/a", "/b", "/c"].iter().enumerate() {
-            be.add_file(*p, data.clone(), FileId { dev: 1, ino: i as u64 + 1 });
+            be.add_file(
+                *p,
+                data.clone(),
+                FileId {
+                    dev: 1,
+                    ino: i as u64 + 1,
+                },
+            );
         }
 
         let stats = Stats::new();
         let stop = AtomicBool::new(false);
         let cands = candidates(&be, &[("/a", 1), ("/b", 2), ("/c", 3)]);
-        run(&be, &cfg_with_jobs(true, 2), &caps(), &cands, &stats, &stop, &()).unwrap();
+        run(
+            &be,
+            &cfg_with_jobs(true, 2),
+            &caps(),
+            &cands,
+            &stats,
+            &stop,
+            &(),
+        )
+        .unwrap();
 
         assert!(
             stats.bytes_saved.load(Relaxed) <= 2 * data.len() as u64,
