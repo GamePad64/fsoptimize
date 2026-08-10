@@ -21,6 +21,18 @@ fn payload(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
 }
 
+/// Extracts the value following a width-formatted report label, e.g. for
+/// `"freed:            7.0 MiB"` and `label = "freed:"` returns `"7.0 MiB"`.
+/// `Stats::render` pads the label to a fixed column, so this trims that
+/// padding instead of asserting on it.
+fn report_value<'a>(stdout: &'a str, label: &str) -> &'a str {
+    stdout
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(label))
+        .unwrap_or_else(|| panic!("no {label:?} line in report:\n{stdout}"))
+        .trim()
+}
+
 #[test]
 fn help_lists_the_scan_subcommand() {
     Command::cargo_bin("fsdedup")
@@ -59,13 +71,20 @@ fn dry_run_reports_savings_without_touching_files() {
     let a = write(dir.path(), "a.bin", &data);
     let b = write(dir.path(), "b.bin", &data);
 
-    Command::cargo_bin("fsdedup")
+    let assert = Command::cargo_bin("fsdedup")
         .unwrap()
         .args(["scan", "--dry-run"])
         .arg(dir.path())
         .assert()
         .success()
         .stdout(contains("dry run").and(contains("would free")));
+
+    // The label alone proves nothing: `Stats::render` prints it
+    // unconditionally, even when nothing was matched. Pin down the actual
+    // figure — stable for a clean two-file duplicate pair — so a regression
+    // that silently finds zero matches can't hide behind the label.
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
+    assert_eq!(report_value(&stdout, "would free:"), "7.0 MiB");
 
     assert_eq!(std::fs::read(&a).unwrap(), data);
     assert_eq!(std::fs::read(&b).unwrap(), data);
@@ -78,13 +97,18 @@ fn real_run_deduplicates_and_keeps_content_intact() {
     let a = write(dir.path(), "a.bin", &data);
     let b = write(dir.path(), "b.bin", &data);
 
-    Command::cargo_bin("fsdedup")
+    let assert = Command::cargo_bin("fsdedup")
         .unwrap()
         .arg("scan")
         .arg(dir.path())
         .assert()
         .success()
         .stdout(contains("freed:"));
+
+    // Same reasoning as the dry-run test above: pin the actual figure, not
+    // just the label, so a silent zero-matches regression can't pass.
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
+    assert_eq!(report_value(&stdout, "freed:"), "7.0 MiB");
 
     assert_eq!(std::fs::read(&a).unwrap(), data);
     assert_eq!(std::fs::read(&b).unwrap(), data);

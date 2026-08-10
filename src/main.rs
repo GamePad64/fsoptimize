@@ -198,8 +198,7 @@ fn probe_all(roots: &[PathBuf]) -> anyhow::Result<Capabilities> {
             .with_context(|| format!("capability probe failed for {}", root.display()))?;
         if !c.dedup {
             bail!(
-                "{} is on a filesystem that does not support FIDEDUPERANGE, \
-                 or the kernel refused the request",
+                "{} is on a filesystem that does not support FIDEDUPERANGE",
                 root.display()
             );
         }
