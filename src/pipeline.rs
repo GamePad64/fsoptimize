@@ -1,0 +1,397 @@
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use rayon::prelude::*;
+
+use crate::config::Config;
+use crate::fs::{Capabilities, Extent, FsBackend};
+use crate::index::memory::MemoryIndex;
+use crate::index::Index;
+use crate::report::{Progress, SkipReason, Stats};
+use crate::stage::dedup::{self, DedupParams, PlannedRanges};
+use crate::stage::hash::{self, HashParams};
+use crate::stage::matcher::{self, MatchParams};
+use crate::stage::walk::Candidate;
+use crate::types::{FileRef, Location};
+
+/// Вариант A: параллелизм по файлам, дедуп выполняется на месте.
+///
+/// Стадии в `crate::stage` ничего не знают об этом модуле — вся оркестрация
+/// сосредоточена здесь, чтобы переход на акторный конвейер потребовал
+/// переписать только этот файл.
+pub fn run<B: FsBackend, P: Progress>(
+    backend: &B,
+    cfg: &Config,
+    caps: &Capabilities,
+    candidates: &[Candidate],
+    stats: &Stats,
+    stop: &AtomicBool,
+    progress: &P,
+) -> anyhow::Result<()> {
+    // Дедуп между устройствами невозможен, поэтому индекс — свой на каждое.
+    let devs: HashSet<u64> = candidates.iter().map(|c| c.id.dev).collect();
+    let indices: HashMap<u64, MemoryIndex> =
+        devs.into_iter().map(|d| (d, MemoryIndex::new())).collect();
+    let planned = PlannedRanges::new();
+
+    let ctx = Ctx {
+        backend,
+        cfg,
+        caps,
+        stats,
+        stop,
+        progress,
+        indices: &indices,
+        planned: &planned,
+    };
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.jobs.max(1))
+        .build()?;
+
+    pool.install(|| {
+        candidates.par_iter().for_each(|c| {
+            if ctx.stop.load(Relaxed) {
+                return;
+            }
+            if let Err(e) = process_file(&ctx, c) {
+                tracing::debug!(path = %c.path.display(), error = %e, "file skipped");
+                ctx.stats.skip(Stats::classify(&e));
+            }
+        });
+    });
+
+    Ok(())
+}
+
+struct Ctx<'a, B: FsBackend, P: Progress> {
+    backend: &'a B,
+    cfg: &'a Config,
+    caps: &'a Capabilities,
+    stats: &'a Stats,
+    stop: &'a AtomicBool,
+    progress: &'a P,
+    indices: &'a HashMap<u64, MemoryIndex>,
+    planned: &'a PlannedRanges,
+}
+
+fn process_file<B: FsBackend, P: Progress>(
+    ctx: &Ctx<'_, B, P>,
+    c: &Candidate,
+) -> io::Result<()> {
+    let h = ctx.backend.open_ro(&c.path)?;
+
+    // Между обходом и открытием файл могли переименовать или подменить.
+    // Путь ненадёжен, идентичность проверяем по dev/ino.
+    if ctx.backend.file_id(&h)? != c.id {
+        ctx.stats.skip(SkipReason::Changed);
+        return Ok(());
+    }
+
+    let size = ctx.backend.size(&h)?;
+    let extents = ctx.backend.extents(&h)?;
+    let file = FileRef::new(c.id, c.path.clone());
+
+    let hp = HashParams {
+        block_size: ctx.cfg.block_size,
+        anchor_mask: ctx.cfg.anchor_mask(),
+    };
+    let found = hash::anchors(ctx.backend, &h, &file, &extents, size, &hp)?;
+
+    ctx.stats.files_scanned.fetch_add(1, Relaxed);
+    ctx.stats.bytes_scanned.fetch_add(size, Relaxed);
+    ctx.stats.anchors.fetch_add(found.len() as u64, Relaxed);
+    ctx.progress.inc(size);
+
+    let index = &ctx.indices[&c.id.dev];
+
+    for anchor in found {
+        if ctx.stop.load(Relaxed) {
+            break;
+        }
+        let Some(prev) = index.insert_or_get(anchor.hash, anchor.loc.clone()) else {
+            continue;
+        };
+        ctx.stats.candidates.fetch_add(1, Relaxed);
+
+        // Источник — тот, кто попал в индекс первым; цель — текущий файл.
+        if let Err(e) = try_dedup(ctx, &prev, &anchor.loc, &h, size, &extents) {
+            tracing::debug!(error = %e, "dedup attempt failed");
+            ctx.stats.skip(Stats::classify(&e));
+        }
+    }
+
+    Ok(())
+}
+
+fn try_dedup<B: FsBackend, P: Progress>(
+    ctx: &Ctx<'_, B, P>,
+    src: &Location,
+    dst: &Location,
+    dst_h: &B::Handle,
+    dst_size: u64,
+    dst_extents: &[Extent],
+) -> io::Result<()> {
+    // При плотной анкеровке множество якорей может лечь внутри одного и
+    // того же продублированного региона; каждый из них независимо
+    // расширился бы до всего региона. Проверяем это первым делом, чтобы
+    // отбросить такой якорь без единого системного вызова.
+    if ctx.planned.covers(dst.file.id, dst.offset) {
+        return Ok(());
+    }
+
+    let src_h = ctx.backend.open_ro(&src.file.path)?;
+    if ctx.backend.file_id(&src_h)? != src.file.id {
+        ctx.stats.skip(SkipReason::Changed);
+        return Ok(());
+    }
+    let src_size = ctx.backend.size(&src_h)?;
+
+    let mp = MatchParams {
+        block_size: ctx.cfg.block_size,
+        min_match: ctx.cfg.min_match,
+    };
+    let Some(m) = matcher::extend_match(
+        ctx.backend, &src_h, src, src_size, dst_h, dst, dst_size, &mp,
+    )?
+    else {
+        return Ok(());
+    };
+
+    let dp = DedupParams {
+        block_size: ctx.caps.block_size,
+        min_match: ctx.cfg.min_match,
+    };
+    let Some(p) = dedup::plan(&m, &dp) else {
+        return Ok(());
+    };
+
+    // Две независимые защиты от повторной работы, каждая на своём уровне.
+    // `ctx.planned` (проверен выше) не даёт повторно обработать один и тот
+    // же участок в рамках текущего прогона — это внутрипроцессное состояние,
+    // которое обнуляется при следующем запуске программы. `already_shared`
+    // ниже сравнивает физические адреса по FIEMAP и поэтому переживает
+    // перезапуск: именно она делает повторный прогон по уже
+    // дедуплицированным файлам холостым. Карта экстентов цели снята до
+    // начала прогона и может устареть после предыдущих дедупов этого же
+    // файла. Это безопасно: устаревшая карта даёт ложное «не расшарено», и
+    // мы просто выполним идемпотентную операцию — от которой теперь
+    // дополнительно защищает `ctx.planned`.
+    let src_extents = ctx.backend.extents(&src_h)?;
+    if dedup::already_shared(
+        &src_extents,
+        p.src_off,
+        dst_extents,
+        p.dst_off,
+        p.len,
+        ctx.caps.block_size,
+    ) {
+        ctx.stats.already_shared.fetch_add(1, Relaxed);
+        return Ok(());
+    }
+
+    ctx.stats.matches.fetch_add(1, Relaxed);
+
+    if ctx.cfg.dry_run {
+        let fresh = ctx.planned.add(m.dst.file.id, p.dst_off, p.len);
+        if fresh > 0 {
+            ctx.stats.dedups.fetch_add(1, Relaxed);
+            ctx.stats.bytes_saved.fetch_add(fresh, Relaxed);
+        }
+        return Ok(());
+    }
+
+    // Цель открываем на запись: непривилегированный FIDEDUPERANGE требует
+    // либо владения файлом, либо дескриптора, открытого на запись.
+    let dst_rw = ctx.backend.open_rw(&m.dst.file.path)?;
+    if ctx.backend.file_id(&dst_rw)? != m.dst.file.id {
+        ctx.stats.skip(SkipReason::Changed);
+        return Ok(());
+    }
+
+    let out = dedup::execute(ctx.backend, &src_h, &dst_rw, &p, ctx.caps.block_size)?;
+    if out.differs {
+        ctx.stats.skip(SkipReason::Differs);
+    }
+    if out.unsupported {
+        ctx.stats.skip(SkipReason::Unsupported);
+    }
+    // Засчитываем то, что ядро расшарило фактически, а не то, что было
+    // запрошено: если оно сделало меньше, остаток остаётся непокрытым, и
+    // более поздний якорь всё ещё сможет его закрыть.
+    let fresh = ctx.planned.add(m.dst.file.id, p.dst_off, out.deduped);
+    if fresh > 0 {
+        ctx.stats.dedups.fetch_add(1, Relaxed);
+        ctx.stats.bytes_saved.fetch_add(fresh, Relaxed);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::fs::fake::FakeBackend;
+    use crate::fs::{ffi, Capabilities, Extent, ExtentFlags};
+    use crate::stage::walk::Candidate;
+    use crate::types::FileId;
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    const BS: u32 = 4096;
+
+    fn caps() -> Capabilities {
+        Capabilities { dedup: true, block_size: BS }
+    }
+
+    fn cfg(dry_run: bool) -> Config {
+        Config {
+            roots: vec![PathBuf::from("/")],
+            dry_run,
+            jobs: 2,
+            block_size: BS,
+            // anchor_rate = 1 индексирует каждый блок: тестам нужен
+            // детерминизм, а не экономия памяти.
+            anchor_rate: 1,
+            min_match: BS as u64,
+            excludes: vec![],
+            one_file_system: false,
+            strict: false,
+        }
+    }
+
+    fn pattern(seed: u8, len: usize) -> Vec<u8> {
+        (0..len).map(|i| seed.wrapping_add((i % 251) as u8)).collect()
+    }
+
+    fn candidates(be: &FakeBackend, paths: &[(&str, u64)]) -> Vec<Candidate> {
+        paths
+            .iter()
+            .map(|(p, ino)| {
+                let h = be.open_ro(std::path::Path::new(p)).unwrap();
+                Candidate {
+                    path: PathBuf::from(p),
+                    id: FileId { dev: 1, ino: *ino },
+                    size: crate::fs::FsBackend::size(be, &h).unwrap(),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn identical_files_are_deduplicated() {
+        let data = pattern(1, 32 * BS as usize);
+        let be = FakeBackend::new();
+        be.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
+        be.add_file("/b", data.clone(), FileId { dev: 1, ino: 2 });
+
+        let stats = Stats::new();
+        let stop = AtomicBool::new(false);
+        let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
+        run(&be, &cfg(false), &caps(), &cands, &stats, &stop, &()).unwrap();
+
+        let ops = be.ops();
+        assert!(!ops.is_empty(), "дедуп не выполнен");
+        assert_eq!(ops.len(), 1, "лишние якоря того же региона должны быть отсеяны без вызова ядра");
+        assert_eq!(ops.iter().map(|o| o.len).sum::<u64>(), data.len() as u64);
+        assert_eq!(stats.bytes_saved.load(Relaxed), data.len() as u64);
+        // Содержимое не изменилось.
+        assert_eq!(be.content("/a"), data);
+        assert_eq!(be.content("/b"), data);
+    }
+
+    #[test]
+    fn distinct_files_produce_no_operations() {
+        let be = FakeBackend::new();
+        be.add_file("/a", pattern(1, 32 * BS as usize), FileId { dev: 1, ino: 1 });
+        be.add_file("/b", pattern(200, 32 * BS as usize), FileId { dev: 1, ino: 2 });
+
+        let stats = Stats::new();
+        let stop = AtomicBool::new(false);
+        let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
+        run(&be, &cfg(false), &caps(), &cands, &stats, &stop, &()).unwrap();
+
+        assert!(be.ops().is_empty());
+        assert_eq!(stats.bytes_saved.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn dry_run_changes_nothing_but_reports_savings() {
+        let data = pattern(1, 32 * BS as usize);
+        let be = FakeBackend::new();
+        be.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
+        be.add_file("/b", data.clone(), FileId { dev: 1, ino: 2 });
+
+        let stats = Stats::new();
+        let stop = AtomicBool::new(false);
+        let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
+        run(&be, &cfg(true), &caps(), &cands, &stats, &stop, &()).unwrap();
+
+        assert!(be.ops().is_empty(), "сухой прогон не должен ничего менять");
+        assert_eq!(stats.bytes_saved.load(Relaxed), data.len() as u64);
+    }
+
+    #[test]
+    fn dry_run_does_not_double_count_the_same_region() {
+        // Три одинаковых файла: второй и третий оба «сэкономят» относительно
+        // первого, но каждый байт цели должен быть засчитан ровно один раз.
+        let data = pattern(1, 32 * BS as usize);
+        let be = FakeBackend::new();
+        for (i, p) in ["/a", "/b", "/c"].iter().enumerate() {
+            be.add_file(*p, data.clone(), FileId { dev: 1, ino: i as u64 + 1 });
+        }
+
+        let stats = Stats::new();
+        let stop = AtomicBool::new(false);
+        let cands = candidates(&be, &[("/a", 1), ("/b", 2), ("/c", 3)]);
+        run(&be, &cfg(true), &caps(), &cands, &stats, &stop, &()).unwrap();
+
+        // Ровно два файла по размеру данных (b и c относительно a): учёт
+        // покрытых диапазонов детерминирует итог независимо от того, в
+        // каком порядке потоки обработали кандидатов.
+        assert_eq!(stats.bytes_saved.load(Relaxed), 2 * data.len() as u64);
+    }
+
+    #[test]
+    fn already_shared_regions_are_skipped() {
+        let data = pattern(1, 32 * BS as usize);
+        let be = FakeBackend::new();
+        be.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
+        be.add_file("/b", data.clone(), FileId { dev: 1, ino: 2 });
+        // Делаем вид, что оба файла уже указывают на одни физические блоки.
+        let shared = vec![Extent {
+            logical: 0,
+            physical: 1 << 40,
+            len: data.len() as u64,
+            flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST),
+        }];
+        be.set_extents("/a", shared.clone());
+        be.set_extents("/b", shared);
+
+        let stats = Stats::new();
+        let stop = AtomicBool::new(false);
+        let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
+        run(&be, &cfg(false), &caps(), &cands, &stats, &stop, &()).unwrap();
+
+        assert!(be.ops().is_empty(), "повторный дедуп уже расшаренного");
+        assert!(stats.already_shared.load(Relaxed) > 0);
+    }
+
+    #[test]
+    fn stop_flag_aborts_the_run() {
+        let data = pattern(1, 32 * BS as usize);
+        let be = FakeBackend::new();
+        be.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
+        be.add_file("/b", data, FileId { dev: 1, ino: 2 });
+
+        let stats = Stats::new();
+        let stop = AtomicBool::new(true); // остановлено ещё до старта
+        let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
+        run(&be, &cfg(false), &caps(), &cands, &stats, &stop, &()).unwrap();
+
+        assert!(be.ops().is_empty());
+        assert_eq!(stats.files_scanned.load(Relaxed), 0);
+    }
+}
