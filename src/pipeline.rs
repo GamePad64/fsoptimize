@@ -221,29 +221,33 @@ fn try_dedup<B: FsBackend, P: Progress>(
 
     let out = dedup::execute(ctx.backend, &src_h, &dst_rw, &p, ctx.caps.block_size)?;
 
-    // Засчитываем то, что ядро расшарило фактически, а не то, что было
-    // запрошено: если оно сделало меньше, остаток остаётся непокрытым, и
-    // более поздний якорь всё ещё сможет его закрыть. Делаем это до того,
-    // как ниже, возможно, пометим весь регион покрытым целиком — иначе уже
-    // сэкономленный префикс потерял бы кредит в bytes_saved.
+    // Засчитываем в bytes_saved только то, что ядро расшарило фактически, а
+    // не то, что было запрошено.
     let fresh = ctx.planned.add(m.dst.file.id, p.dst_off, out.deduped);
     if fresh > 0 {
         ctx.stats.dedups.fetch_add(1, Relaxed);
         ctx.stats.bytes_saved.fetch_add(fresh, Relaxed);
     }
 
+    // Покрытие региона, однако, не должно зависеть от того, чем именно цикл
+    // в `execute` остановился. Он мог оборваться и без Differs/Unsupported —
+    // например, ядро сообщило нулевой или невыровненный частичный прогресс
+    // без явной ошибки (это законный исход, см. доккомментарий
+    // `FsBackend::dedup`). Не пометив регион покрытым в этом случае, мы
+    // оставляем его открытым — тот же квадратичный взрыв, ради устранения
+    // которого `execute` был приучен останавливаться на нулевом прогрессе в
+    // задаче 10: там никто не спросил, что вызывающий код делает с этим
+    // результатом. Помечаем целиком, не начисляя лишнего кредита — он уже
+    // начислен выше, и только за фактически расшаренное.
+    if out.deduped < p.len {
+        ctx.planned.add(m.dst.file.id, p.dst_off, p.len);
+    }
+
     if out.differs {
         ctx.stats.skip(SkipReason::Differs);
-        // Данные разошлись прямо сейчас; долбить тот же регион другими
-        // якорями того же файла не поможет — отмечаем его покрытым целиком
-        // (без кредита), чтобы не повторяться.
-        ctx.planned.add(m.dst.file.id, p.dst_off, p.len);
     }
     if out.unsupported {
         ctx.stats.skip(SkipReason::Unsupported);
-        // Цель вообще не поддерживает дедуп — повтор на каждом якоре того
-        // же региона гарантированно провалится тем же способом.
-        ctx.planned.add(m.dst.file.id, p.dst_off, p.len);
     }
 
     Ok(())
@@ -253,12 +257,12 @@ fn try_dedup<B: FsBackend, P: Progress>(
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::fs::fake::FakeBackend;
-    use crate::fs::{ffi, Capabilities, Extent, ExtentFlags};
+    use crate::fs::fake::{FakeBackend, FakeHandle};
+    use crate::fs::{ffi, Capabilities, DedupOutcome, Extent, ExtentFlags};
     use crate::stage::walk::Candidate;
     use crate::types::FileId;
-    use std::path::PathBuf;
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
     const BS: u32 = 4096;
 
@@ -304,7 +308,7 @@ mod tests {
             .collect()
     }
 
-    fn candidates(be: &FakeBackend, paths: &[(&str, u64)]) -> Vec<Candidate> {
+    fn candidates<B: FsBackend>(be: &B, paths: &[(&str, u64)]) -> Vec<Candidate> {
         paths
             .iter()
             .map(|(p, ino)| {
@@ -312,10 +316,72 @@ mod tests {
                 Candidate {
                     path: PathBuf::from(p),
                     id: FileId { dev: 1, ino: *ino },
-                    size: crate::fs::FsBackend::size(be, &h).unwrap(),
+                    size: be.size(&h).unwrap(),
                 }
             })
             .collect()
+    }
+
+    /// Бэкенд-дублёр вокруг `FakeBackend`, у которого `dedup()` всегда
+    /// сообщает нулевой прогресс (`Deduped(0)`) без `Differs`/`Unsupported` —
+    /// именно ту "тихую" комбинацию, которую `dedup::execute` пропускает без
+    /// ошибки (см. `execute_stops_when_kernel_reports_zero_progress` в
+    /// `stage::dedup`). Нужен, чтобы обнажить баг #2 финального ревью:
+    /// `try_dedup` обязан пометить регион покрытым даже тогда, когда
+    /// фактически расшарено 0 байт, иначе каждый следующий якорь того же
+    /// региона повторяет дорогие `extend_match` + FIEMAP заново.
+    struct ZeroProgressBackend {
+        inner: FakeBackend,
+        dedup_calls: AtomicU32,
+    }
+
+    impl ZeroProgressBackend {
+        fn new(inner: FakeBackend) -> Self {
+            Self {
+                inner,
+                dedup_calls: AtomicU32::new(0),
+            }
+        }
+    }
+
+    impl FsBackend for ZeroProgressBackend {
+        type Handle = FakeHandle;
+
+        fn open_ro(&self, path: &Path) -> io::Result<FakeHandle> {
+            self.inner.open_ro(path)
+        }
+
+        fn open_rw(&self, path: &Path) -> io::Result<FakeHandle> {
+            self.inner.open_rw(path)
+        }
+
+        fn file_id(&self, h: &FakeHandle) -> io::Result<FileId> {
+            self.inner.file_id(h)
+        }
+
+        fn size(&self, h: &FakeHandle) -> io::Result<u64> {
+            self.inner.size(h)
+        }
+
+        fn extents(&self, h: &FakeHandle) -> io::Result<Vec<Extent>> {
+            self.inner.extents(h)
+        }
+
+        fn read_at(&self, h: &FakeHandle, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            self.inner.read_at(h, buf, offset)
+        }
+
+        fn dedup(
+            &self,
+            _src: &FakeHandle,
+            _src_off: u64,
+            _dst: &FakeHandle,
+            _dst_off: u64,
+            _len: u64,
+        ) -> io::Result<DedupOutcome> {
+            self.dedup_calls.fetch_add(1, Relaxed);
+            Ok(DedupOutcome::Deduped(0))
+        }
     }
 
     #[test]
@@ -437,6 +503,38 @@ mod tests {
         // попадания должно отсеять оставшиеся 31 якорь без повторной дорогой
         // проверки (расширение совпадения + FIEMAP).
         assert_eq!(stats.already_shared.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn zero_progress_dedup_still_marks_the_region_covered() {
+        // `ZeroProgressBackend::dedup` всегда возвращает `Deduped(0)` без
+        // Differs/Unsupported — до фикса `try_dedup` вызывал
+        // `planned.add(.., 0)`, который для нулевой длины возвращается сразу
+        // же, ничего не помечая (см. `PlannedRanges::add`). Регион оставался
+        // непокрытым, и все 32 якоря, приходящиеся на одно и то же
+        // 32-блочное совпадение (anchor_rate = 1 в `cfg()`), заново вызывали
+        // extend_match + FIEMAP + dedup(). После фикса регион помечается
+        // целиком независимо от того, сколько байт реально расшарено, и
+        // dedup() должен позваться ровно один раз.
+        let data = pattern(1, 32 * BS as usize);
+        let inner = FakeBackend::new();
+        inner.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
+        inner.add_file("/b", data, FileId { dev: 1, ino: 2 });
+        let be = ZeroProgressBackend::new(inner);
+
+        let stats = Stats::new();
+        let stop = AtomicBool::new(false);
+        let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
+        run(&be, &cfg(false), &caps(), &cands, &stats, &stop, &()).unwrap();
+
+        // Ничего фактически не расшарено — кредит только за реальную работу.
+        assert_eq!(stats.bytes_saved.load(Relaxed), 0);
+        assert_eq!(
+            be.dedup_calls.load(Relaxed),
+            1,
+            "непокрытый регион после нулевого прогресса заставил повторные \
+             якоря того же региона снова звать dedup()"
+        );
     }
 
     #[test]
