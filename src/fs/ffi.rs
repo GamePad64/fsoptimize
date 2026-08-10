@@ -74,6 +74,14 @@ pub struct FileDedupeRangeHeader {
     pub reserved2: u32,
 }
 
+// Ioctl-номера кодируют размер соответствующей структуры (`_IOWR` зашивает
+// его в номер), а FiemapExtent — нет: расхождение с UAPI-заголовками там не
+// даст ошибки от ядра, а тихо собьёт шаг чтения слотов экстентов.
+const _: () = assert!(std::mem::size_of::<FiemapHeader>() == 32);
+const _: () = assert!(std::mem::size_of::<FiemapExtent>() == 56);
+const _: () = assert!(std::mem::size_of::<FileDedupeRangeHeader>() == 24);
+const _: () = assert!(std::mem::size_of::<FileDedupeRangeInfo>() == 32);
+
 /// Один вызов ioctl: до `count` экстентов, начиная с `start`.
 fn fiemap_range(
     file: &File,
@@ -150,6 +158,8 @@ pub fn fiemap_all(file: &File) -> io::Result<Vec<FiemapExtent>> {
 pub fn fs_block_size(path: &Path) -> io::Result<u32> {
     let c = CString::new(path.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: libc::statfs — POD-структура из одних целочисленных полей;
+    // нулевой битовый паттерн — валидное значение для каждого из них.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` — валидная NUL-терминированная строка, живущая до конца
     // вызова; `st` — корректно выровненная область под statfs.

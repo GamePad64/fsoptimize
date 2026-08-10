@@ -121,10 +121,12 @@ mod tests {
         let exts = be.extents(&h).unwrap();
 
         let covered: u64 = exts.iter().map(|e| e.len).sum();
+        assert!(exts.len() >= 2, "ожидалось два экстента данных, получено {}", exts.len());
         assert!(
-            covered < (1 << 20),
-            "дыра попала в карту экстентов: покрыто {covered} байт"
+            exts.iter().any(|e| e.logical >= 4096 + (1 << 20)),
+            "второй экстент данных не найден"
         );
+        assert!(covered <= 16 * 4096, "дыра попала в карту экстентов: покрыто {covered} байт");
     }
 
     #[test]
