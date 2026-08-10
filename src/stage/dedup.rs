@@ -34,6 +34,11 @@ pub struct ExecOutcome {
 /// Приводит найденное совпадение к требованиям FIDEDUPERANGE.
 pub fn plan(m: &Match, params: &DedupParams) -> Option<Plan> {
     let bs = params.block_size as u64;
+    // Округление длины ниже (`& !(bs - 1)`) — это маскирование битов и
+    // корректно только для степени двойки. У всех реальных ФС размер блока
+    // ею является, а `probe` отвергает файловые системы, для которых это не
+    // так, но здесь предположение стоит зафиксировать явно.
+    debug_assert!(bs.is_power_of_two(), "block_size обязан быть степенью двойки");
     let residue = m.src.offset % bs;
 
     // Оба смещения сдвигаются на одну величину, поэтому выровнять их
@@ -309,6 +314,91 @@ mod tests {
         assert!(out.differs);
         assert_eq!(out.deduped, 0);
         assert!(be.ops().is_empty());
+    }
+
+    /// Бэкенд-дублёр, отвечающий заранее заданной последовательностью
+    /// исходов `dedup`. `FakeBackend` не может смоделировать частичный или
+    /// нулевой прогресс — она либо расшаривает весь запрошенный диапазон
+    /// (байты совпали), либо целиком возвращает `Differs`. А именно нулевой
+    /// прогресс без ошибки — риск, отмеченный в доккомментарии
+    /// `FsBackend::dedup`: `execute` обязана воспринять `n == 0` как сигнал
+    /// остановиться, а не как повод повторить попытку.
+    struct ScriptedBackend {
+        outcomes: Mutex<std::collections::VecDeque<DedupOutcome>>,
+        calls: Mutex<u32>,
+    }
+
+    impl ScriptedBackend {
+        fn new(outcomes: Vec<DedupOutcome>) -> Self {
+            Self { outcomes: Mutex::new(outcomes.into()), calls: Mutex::new(0) }
+        }
+
+        fn call_count(&self) -> u32 {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    impl FsBackend for ScriptedBackend {
+        type Handle = ();
+
+        fn open_ro(&self, _path: &std::path::Path) -> io::Result<()> {
+            unimplemented!("execute() не вызывает open_ro")
+        }
+
+        fn open_rw(&self, _path: &std::path::Path) -> io::Result<()> {
+            unimplemented!("execute() не вызывает open_rw")
+        }
+
+        fn file_id(&self, _h: &()) -> io::Result<FileId> {
+            unimplemented!("execute() не вызывает file_id")
+        }
+
+        fn size(&self, _h: &()) -> io::Result<u64> {
+            unimplemented!("execute() не вызывает size")
+        }
+
+        fn extents(&self, _h: &()) -> io::Result<Vec<Extent>> {
+            unimplemented!("execute() не вызывает extents")
+        }
+
+        fn read_at(&self, _h: &(), _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
+            unimplemented!("execute() не вызывает read_at")
+        }
+
+        fn dedup(
+            &self,
+            _src: &(),
+            _src_off: u64,
+            _dst: &(),
+            _dst_off: u64,
+            _len: u64,
+        ) -> io::Result<DedupOutcome> {
+            *self.calls.lock().unwrap() += 1;
+            Ok(self.outcomes.lock().unwrap().pop_front().expect("сценарий исчерпан"))
+        }
+    }
+
+    #[test]
+    fn execute_stops_when_kernel_reports_zero_progress() {
+        // Первый вызов — частичный, но блочно-выровненный прогресс: цикл
+        // обязан продолжить со второго куска. Второй вызов — нулевой
+        // прогресс: цикл обязан остановиться, а не повторять попытку (иначе
+        // — зависание) и не считать это дополнительным прогрессом.
+        let be = ScriptedBackend::new(vec![
+            DedupOutcome::Deduped(BS as u64),
+            DedupOutcome::Deduped(0),
+        ]);
+        let p = Plan { src_off: 0, dst_off: 0, len: 3 * BS as u64 };
+
+        let out = execute(&be, &(), &(), &p, BS).unwrap();
+
+        assert_eq!(out.deduped, BS as u64);
+        assert!(!out.differs);
+        assert!(!out.unsupported);
+        // Если бы `n == 0` не останавливал цикл, третий вызов упёрся бы в
+        // исчерпанный сценарий (панику) вместо аккуратной остановки на двух
+        // вызовах.
+        assert_eq!(be.call_count(), 2);
     }
 
     #[test]
