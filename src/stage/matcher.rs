@@ -108,6 +108,13 @@ pub fn extend_match<B: FsBackend>(
         }
     }
 
+    // Клэмп внутри одного файла может выродить регион в нулевую длину
+    // (якори совпадают): инвариант "не отдаём пустой Match" должен
+    // держаться сам по себе, а не только потому, что `min_match` больше 0.
+    if len == 0 {
+        return Ok(None);
+    }
+
     if len < params.min_match {
         return Ok(None);
     }
@@ -225,12 +232,25 @@ mod tests {
     }
 
     #[test]
-    fn anchor_at_file_start_does_not_underflow() {
+    fn anchor_at_file_start_extends_right_only() {
         let data = pattern(7, 4 * BS as usize);
         let e = env(data.clone(), data);
         let m = run(&e, 0, 0, BS as u64).expect("совпадение");
         assert_eq!(m.src.offset, 0);
         assert_eq!(m.len, 4 * BS as u64);
+    }
+
+    #[test]
+    fn extension_spans_multiple_chunks() {
+        // Файл больше 2*CHUNK: обе стороны расширения обязаны пройти через
+        // цикл больше одного раза, иначе продвижение курсора внутри цикла
+        // (`+ right` / `- left`) никогда не проверяется.
+        let data = pattern(1, 3 * CHUNK);
+        let e = env(data.clone(), data.clone());
+        let anchor = (data.len() / 2) as u64;
+        let m = run(&e, anchor, anchor, BS as u64).expect("совпадение");
+        assert_eq!(m.src.offset, 0);
+        assert_eq!(m.len, data.len() as u64);
     }
 
     #[test]
