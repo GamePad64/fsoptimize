@@ -1,5 +1,6 @@
 pub mod ffi;
 pub mod linux;
+pub mod probe;
 
 use std::io;
 use std::path::Path;

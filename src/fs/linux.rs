@@ -50,14 +50,28 @@ impl FsBackend for LinuxBackend {
 
     fn dedup(
         &self,
-        _src: &File,
-        _src_off: u64,
-        _dst: &File,
-        _dst_off: u64,
-        _len: u64,
+        src: &File,
+        src_off: u64,
+        dst: &File,
+        dst_off: u64,
+        len: u64,
     ) -> io::Result<DedupOutcome> {
-        // Реализуется в Task 4.
-        Ok(DedupOutcome::Unsupported)
+        match ffi::dedupe_one(src, src_off, len, dst, dst_off) {
+            Ok((ffi::FILE_DEDUPE_RANGE_SAME, n)) => Ok(DedupOutcome::Deduped(n)),
+            Ok((ffi::FILE_DEDUPE_RANGE_DIFFERS, _)) => Ok(DedupOutcome::Differs),
+            Ok((other, _)) => Err(io::Error::other(format!(
+                "FIDEDUPERANGE returned unknown status {other}"
+            ))),
+            Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                Ok(DedupOutcome::Unsupported)
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => {
+                Ok(DedupOutcome::Unsupported)
+            }
+            // EBADE ядро возвращает, когда длина не выровнена и диапазон не
+            // упирается в конец файла-цели. Это баг вызывающего, а не ФС.
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -160,5 +174,98 @@ mod tests {
         let mut buf = vec![0u8; 4096];
         crate::fs::read_exact_at(&be, &h, &mut buf, 4096).unwrap();
         assert_eq!(buf, &data[4096..8192]);
+    }
+
+    /// Умеет ли ФС дедуп. Спрашиваем ядро напрямую, чтобы тест отличал
+    /// незаменённую заглушку бэкенда от честного отсутствия поддержки.
+    fn dedup_supported(dir: &std::path::Path) -> bool {
+        use std::os::unix::fs::FileExt;
+        let f = tempfile::tempfile_in(dir).unwrap();
+        let data = vec![0xA5u8; 4096];
+        f.write_all_at(&data, 0).unwrap();
+        f.write_all_at(&data, 4096).unwrap();
+        f.sync_all().unwrap();
+        matches!(
+            crate::fs::ffi::dedupe_one(&f, 0, 4096, &f, 4096),
+            Ok((crate::fs::ffi::FILE_DEDUPE_RANGE_SAME, n)) if n > 0
+        )
+    }
+
+    #[test]
+    fn identical_files_are_deduped_and_content_survives() {
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        if !dedup_supported(dir.path()) {
+            eprintln!("skip: filesystem has no dedup support");
+            return;
+        }
+
+        let mut data = vec![0u8; 1 << 20];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let a = write_file(dir.path(), "a", &data);
+        let b = write_file(dir.path(), "b", &data);
+
+        let be = LinuxBackend;
+        let src = be.open_ro(&a).unwrap();
+        let dst = be.open_rw(&b).unwrap();
+
+        match be.dedup(&src, 0, &dst, 0, 1 << 20).unwrap() {
+            DedupOutcome::Deduped(n) => assert!(n > 0, "ядро расшарило 0 байт"),
+            other => panic!("ожидался Deduped, получено {other:?}"),
+        }
+
+        // Главный инвариант: данные не изменились.
+        assert_eq!(std::fs::read(&a).unwrap(), data);
+        assert_eq!(std::fs::read(&b).unwrap(), data);
+    }
+
+    #[test]
+    fn different_content_reports_differs() {
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        if !dedup_supported(dir.path()) {
+            return;
+        }
+
+        let a = write_file(dir.path(), "a", &vec![1u8; 1 << 20]);
+        let b = write_file(dir.path(), "b", &vec![2u8; 1 << 20]);
+
+        let be = LinuxBackend;
+        let src = be.open_ro(&a).unwrap();
+        let dst = be.open_rw(&b).unwrap();
+
+        match be.dedup(&src, 0, &dst, 0, 1 << 20).unwrap() {
+            DedupOutcome::Differs => {}
+            other => panic!("разное содержимое дало {other:?}"),
+        }
+        assert_eq!(std::fs::read(&a).unwrap(), vec![1u8; 1 << 20]);
+        assert_eq!(std::fs::read(&b).unwrap(), vec![2u8; 1 << 20]);
+    }
+
+    #[test]
+    fn dedup_makes_physical_addresses_converge() {
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        if !dedup_supported(dir.path()) {
+            return;
+        }
+
+        let mut data = vec![0u8; 1 << 20];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i % 241) as u8;
+        }
+        let a = write_file(dir.path(), "a", &data);
+        let b = write_file(dir.path(), "b", &data);
+
+        let be = LinuxBackend;
+        let src = be.open_ro(&a).unwrap();
+        let dst = be.open_rw(&b).unwrap();
+        match be.dedup(&src, 0, &dst, 0, 1 << 20).unwrap() {
+            DedupOutcome::Deduped(_) => {}
+            other => panic!("ожидался Deduped, получено {other:?}"),
+        }
+
+        let ea = be.extents(&be.open_ro(&a).unwrap()).unwrap();
+        let eb = be.extents(&be.open_ro(&b).unwrap()).unwrap();
+        assert_eq!(ea[0].physical, eb[0].physical, "экстенты не сошлись физически");
     }
 }

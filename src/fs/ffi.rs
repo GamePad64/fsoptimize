@@ -154,6 +154,57 @@ pub fn fiemap_all(file: &File) -> io::Result<Vec<FiemapExtent>> {
     Ok(out)
 }
 
+/// Один вызов FIDEDUPERANGE с единственным получателем.
+/// Возвращает `(status, bytes_deduped)`; `status` — одна из констант
+/// `FILE_DEDUPE_RANGE_*`.
+pub fn dedupe_one(
+    src: &File,
+    src_off: u64,
+    len: u64,
+    dst: &File,
+    dst_off: u64,
+) -> io::Result<(i32, u64)> {
+    // Заголовок и один info-слот подряд, как того требует ioctl.
+    // Размеры: 24 + 32 == 56 байт, padding отсутствует (24 кратно 8).
+    #[repr(C)]
+    struct Arg {
+        hdr: FileDedupeRangeHeader,
+        info: FileDedupeRangeInfo,
+    }
+
+    const _: () = assert!(std::mem::size_of::<Arg>() == 56);
+
+    let mut arg = Arg {
+        hdr: FileDedupeRangeHeader {
+            src_offset: src_off,
+            src_length: len,
+            dest_count: 1,
+            reserved1: 0,
+            reserved2: 0,
+        },
+        info: FileDedupeRangeInfo {
+            dest_fd: i64::from(dst.as_raw_fd()),
+            dest_offset: dst_off,
+            bytes_deduped: 0,
+            status: 0,
+            reserved: 0,
+        },
+    };
+
+    // SAFETY: оба fd валидны, пока живы `src` и `dst`; `arg` имеет ровно тот
+    // layout, который ждёт ioctl — заголовок с dest_count == 1 и один слот.
+    let rc = unsafe { libc::ioctl(src.as_raw_fd(), FIDEDUPERANGE, std::ptr::addr_of_mut!(arg)) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // Отрицательный status — это errno конкретного получателя.
+    if arg.info.status < 0 {
+        return Err(io::Error::from_raw_os_error(-arg.info.status));
+    }
+    Ok((arg.info.status, arg.info.bytes_deduped))
+}
+
 /// Размер блока файловой системы, на которой лежит `path`.
 pub fn fs_block_size(path: &Path) -> io::Result<u32> {
     let c = CString::new(path.as_os_str().as_bytes())
