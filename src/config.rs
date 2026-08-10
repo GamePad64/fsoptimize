@@ -74,6 +74,25 @@ impl Config {
     }
 }
 
+/// Разбирает размер вида `4096`, `4K`, `64K`, `1M`, `1G`.
+/// Суффиксы двоичные (1K == 1024), регистр не важен.
+pub fn parse_size(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let last = t.chars().last().ok_or_else(|| "empty size".to_string())?;
+    let (digits, mult) = match last.to_ascii_uppercase() {
+        'K' => (&t[..t.len() - 1], 1024u64),
+        'M' => (&t[..t.len() - 1], 1024 * 1024),
+        'G' => (&t[..t.len() - 1], 1024 * 1024 * 1024),
+        _ => (t, 1),
+    };
+    digits
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| format!("invalid size {s:?}: {e}"))?
+        .checked_mul(mult)
+        .ok_or_else(|| format!("size {s:?} overflows"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +184,28 @@ mod tests {
         assert!(c.is_anchor(0));
         assert!(c.is_anchor(64));
         assert!(!c.is_anchor(1));
+    }
+
+    #[test]
+    fn plain_numbers_parse_as_bytes() {
+        assert_eq!(parse_size("4096"), Ok(4096));
+        assert_eq!(parse_size(" 512 "), Ok(512));
+    }
+
+    #[test]
+    fn suffixes_are_binary_and_case_insensitive() {
+        assert_eq!(parse_size("4K"), Ok(4096));
+        assert_eq!(parse_size("4k"), Ok(4096));
+        assert_eq!(parse_size("64K"), Ok(65536));
+        assert_eq!(parse_size("1M"), Ok(1024 * 1024));
+        assert_eq!(parse_size("1G"), Ok(1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn garbage_is_rejected() {
+        assert!(parse_size("").is_err());
+        assert!(parse_size("abc").is_err());
+        assert!(parse_size("4X").is_err());
+        assert!(parse_size("-1").is_err());
     }
 }
