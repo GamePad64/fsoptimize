@@ -95,6 +95,28 @@ fn dry_run_reports_savings_without_touching_files() {
 }
 
 #[test]
+fn nonexistent_root_fails_the_run() {
+    // Regression: `probe_dir` falls back to a non-directory root's parent so
+    // that explicit file paths work (see the test below). That fallback also
+    // kicked in for a root that does not exist at all — the probe then
+    // succeeded against the parent, and the missing root just showed up as a
+    // walk error while the process exited 0. For a tool people put in
+    // scripts (`fsdedup scan /backups && echo ok`), a typo'd path silently
+    // reading as success is exactly the failure mode this test guards
+    // against.
+    let dir = tempfile::tempdir_in(test_root()).unwrap();
+    let missing = dir.path().join("does-not-exist.bin");
+
+    Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--no-progress"])
+        .arg(&missing)
+        .assert()
+        .failure()
+        .stderr(contains(missing.display().to_string()));
+}
+
+#[test]
 fn scanning_explicit_file_paths_succeeds() {
     // Regression for `probe_all` calling `tempfile::tempfile_in(root)` on a
     // file root: `scan --dry-run big1.img big2.img` is the most natural

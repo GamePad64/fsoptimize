@@ -237,6 +237,15 @@ fn probe_dir(root: &Path) -> PathBuf {
 fn probe_all(roots: &[PathBuf]) -> anyhow::Result<Capabilities> {
     let mut acc: Option<Capabilities> = None;
     for root in roots {
+        // `probe_dir` treats "not a directory" as "must be a file" and falls
+        // back to the parent — which also succeeds for a root that does not
+        // exist at all, since a missing path isn't a directory either. Reject
+        // that case up front, before `probe_dir` gets a chance to paper over
+        // it against the parent. `symlink_metadata` rather than `metadata` so
+        // a dangling symlink is caught here too, instead of silently
+        // resolving to "does not exist" deeper in the walk.
+        std::fs::symlink_metadata(root)
+            .with_context(|| format!("cannot access {}", root.display()))?;
         let c = probe(&probe_dir(root))
             .with_context(|| format!("capability probe failed for {}", root.display()))?;
         if !c.dedup {
