@@ -64,7 +64,7 @@ impl Config {
 
     /// Проверка, выполнимая только после пробы возможностей ФС.
     pub fn validate_against_fs(&self, fs_block_size: u32) -> Result<(), ConfigError> {
-        if fs_block_size == 0 || self.block_size % fs_block_size != 0 {
+        if fs_block_size == 0 || !self.block_size.is_multiple_of(fs_block_size) {
             return Err(ConfigError::BlockSizeNotMultipleOfFsBlock {
                 block_size: self.block_size,
                 fs_block_size,

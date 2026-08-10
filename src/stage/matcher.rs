@@ -293,7 +293,7 @@ mod tests {
         // Один и тот же блок повторён 8 раз: наивное расширение выдало бы
         // пересекающиеся диапазоны, которые ядро отвергнет с EINVAL.
         let block = pattern(11, BS as usize);
-        let data: Vec<u8> = std::iter::repeat(block).take(8).flatten().collect();
+        let data: Vec<u8> = std::iter::repeat_n(block, 8).flatten().collect();
 
         let be = FakeBackend::new();
         let id = FileId { dev: 1, ino: 1 };
@@ -353,7 +353,7 @@ mod props {
             // блочно-выровненным в обоих файлах — так же, как это делает
             // стадия хеширования.
             let pad = |mut v: Vec<u8>| {
-                while v.len() % BS as usize != 0 { v.push(0xAA); }
+                while !v.len().is_multiple_of(BS as usize) { v.push(0xAA); }
                 v
             };
             let head_a = pad(head_a);
