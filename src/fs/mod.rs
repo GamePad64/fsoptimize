@@ -1,3 +1,4 @@
+pub mod fake;
 pub mod ffi;
 pub mod linux;
 pub mod probe;
