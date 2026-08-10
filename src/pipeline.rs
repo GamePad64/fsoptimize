@@ -56,7 +56,7 @@ pub fn run<B: FsBackend, P: Progress>(
                 return;
             }
             if let Err(e) = process_file(&ctx, c) {
-                tracing::debug!(path = %c.path.display(), error = %e, "file skipped");
+                tracing::warn!(path = %c.path.display(), error = %e, "file skipped");
                 ctx.stats.skip(Stats::classify(&e));
             }
         });
@@ -117,7 +117,7 @@ fn process_file<B: FsBackend, P: Progress>(
 
         // Источник — тот, кто попал в индекс первым; цель — текущий файл.
         if let Err(e) = try_dedup(ctx, &prev, &anchor.loc, &h, size, &extents) {
-            tracing::debug!(error = %e, "dedup attempt failed");
+            tracing::warn!(error = %e, "dedup attempt failed");
             ctx.stats.skip(Stats::classify(&e));
         }
     }
@@ -188,6 +188,11 @@ fn try_dedup<B: FsBackend, P: Progress>(
         ctx.caps.block_size,
     ) {
         ctx.stats.already_shared.fetch_add(1, Relaxed);
+        // Регион уже физически расшарен — экономить нечего, но следующий
+        // якорь того же региона не должен повторять эту же дорогую проверку
+        // (полное расширение совпадения плюс FIEMAP), поэтому отмечаем
+        // покрытие, не считая его сбережённым.
+        ctx.planned.add(m.dst.file.id, p.dst_off, p.len);
         return Ok(());
     }
 
@@ -211,19 +216,30 @@ fn try_dedup<B: FsBackend, P: Progress>(
     }
 
     let out = dedup::execute(ctx.backend, &src_h, &dst_rw, &p, ctx.caps.block_size)?;
-    if out.differs {
-        ctx.stats.skip(SkipReason::Differs);
-    }
-    if out.unsupported {
-        ctx.stats.skip(SkipReason::Unsupported);
-    }
+
     // Засчитываем то, что ядро расшарило фактически, а не то, что было
     // запрошено: если оно сделало меньше, остаток остаётся непокрытым, и
-    // более поздний якорь всё ещё сможет его закрыть.
+    // более поздний якорь всё ещё сможет его закрыть. Делаем это до того,
+    // как ниже, возможно, пометим весь регион покрытым целиком — иначе уже
+    // сэкономленный префикс потерял бы кредит в bytes_saved.
     let fresh = ctx.planned.add(m.dst.file.id, p.dst_off, out.deduped);
     if fresh > 0 {
         ctx.stats.dedups.fetch_add(1, Relaxed);
         ctx.stats.bytes_saved.fetch_add(fresh, Relaxed);
+    }
+
+    if out.differs {
+        ctx.stats.skip(SkipReason::Differs);
+        // Данные разошлись прямо сейчас; долбить тот же регион другими
+        // якорями того же файла не поможет — отмечаем его покрытым целиком
+        // (без кредита), чтобы не повторяться.
+        ctx.planned.add(m.dst.file.id, p.dst_off, p.len);
+    }
+    if out.unsupported {
+        ctx.stats.skip(SkipReason::Unsupported);
+        // Цель вообще не поддерживает дедуп — повтор на каждом якоре того
+        // же региона гарантированно провалится тем же способом.
+        ctx.planned.add(m.dst.file.id, p.dst_off, p.len);
     }
 
     Ok(())
@@ -250,7 +266,13 @@ mod tests {
         Config {
             roots: vec![PathBuf::from("/")],
             dry_run,
-            jobs: 2,
+            // jobs = 1: большинство тестов проверяют точные, детерминированные
+            // счётчики, а `insert_or_get` резолвит гонки по хешу, а не по
+            // файлу — при нескольких потоках два идентичных файла могут
+            // расщепить владение блоками и продедупить друг друга в обе
+            // стороны (см. `dedup_race_with_multiple_jobs_stays_bounded`
+            // ниже, которая намеренно гоняет jobs = 2).
+            jobs: 1,
             block_size: BS,
             // anchor_rate = 1 индексирует каждый блок: тестам нужен
             // детерминизм, а не экономия памяти.
@@ -260,6 +282,10 @@ mod tests {
             one_file_system: false,
             strict: false,
         }
+    }
+
+    fn cfg_with_jobs(dry_run: bool, jobs: usize) -> Config {
+        Config { jobs, ..cfg(dry_run) }
     }
 
     fn pattern(seed: u8, len: usize) -> Vec<u8> {
@@ -376,7 +402,10 @@ mod tests {
         run(&be, &cfg(false), &caps(), &cands, &stats, &stop, &()).unwrap();
 
         assert!(be.ops().is_empty(), "повторный дедуп уже расшаренного");
-        assert!(stats.already_shared.load(Relaxed) > 0);
+        // Ровно одно срабатывание: покрытие региона после первого же
+        // попадания должно отсеять оставшиеся 31 якорь без повторной дорогой
+        // проверки (расширение совпадения + FIEMAP).
+        assert_eq!(stats.already_shared.load(Relaxed), 1);
     }
 
     #[test]
@@ -393,5 +422,32 @@ mod tests {
 
         assert!(be.ops().is_empty());
         assert_eq!(stats.files_scanned.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn dedup_race_with_multiple_jobs_stays_bounded() {
+        // `insert_or_get` резолвит гонки по хешу, а не по файлу: с несколькими
+        // потоками два идентичных файла могут расщепить владение блоками
+        // между собой и продедупить друг друга в обе стороны — `PlannedRanges`
+        // это не предотвращает, поскольку для каждого из файлов это законное
+        // первое попадание в роли цели. Здесь нет точного детерминированного
+        // числа, но какой бы ни была раскладка гонки, итог не может превысить
+        // экономию по объёму двух файлов относительно третьего.
+        let data = pattern(1, 32 * BS as usize);
+        let be = FakeBackend::new();
+        for (i, p) in ["/a", "/b", "/c"].iter().enumerate() {
+            be.add_file(*p, data.clone(), FileId { dev: 1, ino: i as u64 + 1 });
+        }
+
+        let stats = Stats::new();
+        let stop = AtomicBool::new(false);
+        let cands = candidates(&be, &[("/a", 1), ("/b", 2), ("/c", 3)]);
+        run(&be, &cfg_with_jobs(true, 2), &caps(), &cands, &stats, &stop, &()).unwrap();
+
+        assert!(
+            stats.bytes_saved.load(Relaxed) <= 2 * data.len() as u64,
+            "экономия завышена: {}",
+            stats.bytes_saved.load(Relaxed)
+        );
     }
 }
