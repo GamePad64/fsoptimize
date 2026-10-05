@@ -245,7 +245,7 @@ mod tests {
 
         let mut st = WalkStream::new(&[dir.path().to_path_buf()], &params(0, &[]));
         let got: Vec<WalkEntry> = st.by_ref().collect();
-        assert_eq!(got.len(), 1, "симлинк не должен давать второго кандидата");
+        assert_eq!(got.len(), 1, "a symlink must not yield a second candidate");
         assert_eq!(got[0].path.file_name().unwrap(), "real.bin");
         assert_eq!(st.stats().not_regular, 1);
     }
@@ -258,7 +258,7 @@ mod tests {
 
         let mut st = WalkStream::new(&[dir.path().to_path_buf()], &params(0, &[]));
         let got: Vec<WalkEntry> = st.by_ref().collect();
-        assert_eq!(got.len(), 1, "жёсткая ссылка — тот же инод, не второй файл");
+        assert_eq!(got.len(), 1, "a hard link is the same inode, not a second file");
         assert_eq!(st.stats().hardlink_dups, 1);
     }
 

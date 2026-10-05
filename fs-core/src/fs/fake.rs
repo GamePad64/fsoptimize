@@ -1,4 +1,4 @@
-//! Бэкенд поверх `Vec<u8>` для юнит-тестов стадий.
+//! A backend over `Vec<u8>` for unit-testing the stages.
 
 use std::collections::HashMap;
 use std::io;
@@ -45,8 +45,8 @@ impl FakeBackend {
         Self::default()
     }
 
-    /// Добавляет файл с одним сплошным экстентом, физический адрес выдаётся
-    /// синтетически и не пересекается с другими файлами.
+    /// Adds a file with a single solid extent; the physical address is
+    /// issued synthetically and never overlaps other files.
     pub fn add_file(&self, path: impl Into<PathBuf>, data: Vec<u8>, id: FileId) {
         let mut inner = self.inner.lock().unwrap();
         let physical = inner.next_phys;
@@ -62,13 +62,13 @@ impl FakeBackend {
             .insert(path.into(), FakeFile { data, id, extents });
     }
 
-    /// Подменяет карту экстентов — для тестов на дыры, преаллокацию и инлайн.
+    /// Replaces the extent map — for hole, preallocation, and inline tests.
     pub fn set_extents(&self, path: impl AsRef<Path>, extents: Vec<Extent>) {
         let mut inner = self.inner.lock().unwrap();
         inner
             .files
             .get_mut(path.as_ref())
-            .expect("set_extents для несуществующего файла")
+            .expect("set_extents on a nonexistent file")
             .extents = extents;
     }
 
@@ -151,8 +151,8 @@ impl FsBackend for FakeBackend {
         if s + l > a.len() || d + l > b.len() {
             return Err(io::Error::from(rustix::io::Errno::INVAL));
         }
-        // Повторяем поведение ядра: сверяем байты, и только при совпадении
-        // объявляем операцию выполненной.
+        // Mirrors the kernel's behavior: compare the bytes, and only on a
+        // match declare the operation performed.
         if a[s..s + l] != b[d..d + l] {
             return Ok(DedupOutcome::Differs);
         }

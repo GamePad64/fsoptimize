@@ -9,8 +9,9 @@ use rustix::io::Errno;
 use crate::fs::{ffi, DedupOutcome, Extent, ExtentFlags, FsBackend};
 use crate::id::FileId;
 
-/// Бэкенд поверх Linux VFS: FIEMAP для карты экстентов, FIDEDUPERANGE
-/// для дедупа. Работает на любой ФС, где эти ioctl поддержаны.
+/// A backend on top of the Linux VFS: FIEMAP for the extent map,
+/// FIDEDUPERANGE for dedup. Works on any filesystem where these ioctls
+/// are supported.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LinuxBackend;
 
@@ -69,8 +70,9 @@ impl FsBackend for LinuxBackend {
             ))),
             Err(e) if ffi::errno_of(&e) == Some(Errno::OPNOTSUPP) => Ok(DedupOutcome::Unsupported),
             Err(e) if ffi::errno_of(&e) == Some(Errno::NOTTY) => Ok(DedupOutcome::Unsupported),
-            // EBADE ядро возвращает, когда длина не выровнена и диапазон не
-            // упирается в конец файла-цели. Это баг вызывающего, а не ФС.
+            // The kernel returns EBADE when the length is unaligned and the
+            // range does not reach the end of the target file. That is a
+            // caller bug, not a filesystem problem.
             Err(e) => Err(e),
         }
     }
@@ -81,9 +83,9 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// Каталог для временных файлов. По умолчанию — текущий (репозиторий
-    /// лежит на btrfs); переопределяется переменной окружения, если тесты
-    /// гоняют на машине, где cwd не на reflink-ФС.
+    /// Directory for temporary files. Defaults to the current one (the
+    /// repository lives on btrfs); overridden via an environment variable
+    /// when the tests run on a machine whose cwd is not on a reflink fs.
     fn test_dir() -> std::path::PathBuf {
         std::env::var("FSDEDUP_TEST_DIR")
             .map(std::path::PathBuf::from)
@@ -101,19 +103,19 @@ mod tests {
     #[test]
     fn extents_cover_a_plain_file() {
         let dir = tempfile::tempdir_in(test_dir()).unwrap();
-        let data = vec![7u8; 1 << 20]; // 1 МиБ
+        let data = vec![7u8; 1 << 20]; // 1 MiB
         let path = write_file(dir.path(), "plain", &data);
 
         let be = LinuxBackend;
         let h = be.open_ro(&path).unwrap();
         let exts = be.extents(&h).unwrap();
 
-        assert!(!exts.is_empty(), "FIEMAP не вернул ни одного экстента");
+        assert!(!exts.is_empty(), "FIEMAP returned no extents");
         assert_eq!(exts[0].logical, 0);
         let covered: u64 = exts.iter().map(|e| e.len).sum();
         assert!(
             covered >= data.len() as u64,
-            "экстенты покрывают {covered} байт при размере файла {}",
+            "extents cover {covered} bytes for a file of size {}",
             data.len()
         );
     }
@@ -126,7 +128,7 @@ mod tests {
         let path = dir.path().join("sparse");
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(&[1u8; 4096]).unwrap();
-        // Дыра на 1 МиБ, затем ещё блок данных.
+        // A 1 MiB hole, then another data block.
         f.seek(std::io::SeekFrom::Start(4096 + (1 << 20))).unwrap();
         f.write_all(&[2u8; 4096]).unwrap();
         f.sync_all().unwrap();
@@ -138,16 +140,16 @@ mod tests {
         let covered: u64 = exts.iter().map(|e| e.len).sum();
         assert!(
             exts.len() >= 2,
-            "ожидалось два экстента данных, получено {}",
+            "expected two data extents, got {}",
             exts.len()
         );
         assert!(
             exts.iter().any(|e| e.logical >= 4096 + (1 << 20)),
-            "второй экстент данных не найден"
+            "the second data extent was not found"
         );
         assert!(
             covered <= 16 * 4096,
-            "дыра попала в карту экстентов: покрыто {covered} байт"
+            "the hole leaked into the extent map: {covered} bytes covered"
         );
     }
 
@@ -184,14 +186,14 @@ mod tests {
         assert_eq!(buf, &data[4096..8192]);
     }
 
-    /// Разрешает пропустить тесты дедупа, но только явно, через переменную
-    /// окружения — не спрашивая `dedupe_one`. Прежний гейт вызывал именно
-    /// ту функцию, которую эти тесты должны проверять: любая регрессия в
-    /// `dedupe_one` (не в ФС) заставила бы гейт вернуть `false`, и все три
-    /// теста молча и зелёно завершились бы досрочно, не заметив поломку.
-    /// Тестовая ФС здесь — btrfs с рабочим непривилегированным дедупом,
-    /// так что по умолчанию тесты обязаны выполняться и падать по-настоящему,
-    /// если что-то не так.
+    /// Allows skipping the dedup tests, but only explicitly, via an
+    /// environment variable — not by asking `dedupe_one`. The previous gate
+    /// called the very function these tests are supposed to check: any
+    /// regression in `dedupe_one` (not in the fs) would make the gate
+    /// return `false`, and all three tests would silently and greenly
+    /// finish early, never noticing the breakage. The test filesystem here
+    /// is btrfs with working unprivileged dedup, so by default the tests
+    /// must run and fail for real if something is wrong.
     fn skip_if_dedup_not_allowed(test: &str) -> bool {
         if std::env::var_os("FSDEDUP_ALLOW_NO_DEDUP").is_some() {
             eprintln!(
@@ -222,11 +224,11 @@ mod tests {
         let dst = be.open_rw(&b).unwrap();
 
         match be.dedup(&src, 0, &dst, 0, 1 << 20).unwrap() {
-            DedupOutcome::Deduped(n) => assert!(n > 0, "ядро расшарило 0 байт"),
-            other => panic!("ожидался Deduped, получено {other:?}"),
+            DedupOutcome::Deduped(n) => assert!(n > 0, "the kernel shared 0 bytes"),
+            other => panic!("expected Deduped, got {other:?}"),
         }
 
-        // Главный инвариант: данные не изменились.
+        // The main invariant: the data is unchanged.
         assert_eq!(std::fs::read(&a).unwrap(), data);
         assert_eq!(std::fs::read(&b).unwrap(), data);
     }
@@ -247,7 +249,7 @@ mod tests {
 
         match be.dedup(&src, 0, &dst, 0, 1 << 20).unwrap() {
             DedupOutcome::Differs => {}
-            other => panic!("разное содержимое дало {other:?}"),
+            other => panic!("different content produced {other:?}"),
         }
         assert_eq!(std::fs::read(&a).unwrap(), vec![1u8; 1 << 20]);
         assert_eq!(std::fs::read(&b).unwrap(), vec![2u8; 1 << 20]);
@@ -272,14 +274,14 @@ mod tests {
         let dst = be.open_rw(&b).unwrap();
         match be.dedup(&src, 0, &dst, 0, 1 << 20).unwrap() {
             DedupOutcome::Deduped(_) => {}
-            other => panic!("ожидался Deduped, получено {other:?}"),
+            other => panic!("expected Deduped, got {other:?}"),
         }
 
         let ea = be.extents(&be.open_ro(&a).unwrap()).unwrap();
         let eb = be.extents(&be.open_ro(&b).unwrap()).unwrap();
         assert_eq!(
             ea[0].physical, eb[0].physical,
-            "экстенты не сошлись физически"
+            "the extents did not converge physically"
         );
     }
 }

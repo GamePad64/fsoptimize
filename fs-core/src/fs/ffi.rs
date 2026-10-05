@@ -1,6 +1,6 @@
-//! Единственный модуль проекта, где разрешён `unsafe`.
+//! The only module in the project where `unsafe` is allowed.
 //!
-//! Определения соответствуют `include/uapi/linux/fiemap.h` и
+//! The definitions follow `include/uapi/linux/fiemap.h` and
 //! `include/uapi/linux/fs.h`.
 
 use std::fs::File;
@@ -84,9 +84,10 @@ pub struct FileDedupeRangeHeader {
     pub reserved2: u32,
 }
 
-// Ioctl-номера кодируют размер соответствующей структуры (`_IOWR` зашивает
-// его в номер), а FiemapExtent — нет: расхождение с UAPI-заголовками там не
-// даст ошибки от ядра, а тихо собьёт шаг чтения слотов экстентов.
+// Ioctl numbers encode the size of the corresponding structure (`_IOWR`
+// bakes it into the number), but FiemapExtent does not: a mismatch with the
+// UAPI headers there would not produce an error from the kernel, and would
+// instead silently corrupt the extent slot read stride.
 const _: () = assert!(std::mem::size_of::<FiemapHeader>() == 32);
 const _: () = assert!(std::mem::size_of::<FiemapExtent>() == 56);
 const _: () = assert!(std::mem::size_of::<FileDedupeRangeHeader>() == 24);
@@ -103,7 +104,7 @@ struct FiemapBuf {
 }
 const _: () = assert!(std::mem::size_of::<FiemapBuf>() == 32 + FIEMAP_BATCH * 56);
 
-/// Один вызов ioctl: до `count` экстентов, начиная с `start`.
+/// One ioctl call: up to `count` extents, starting at `start`.
 fn fiemap_range(file: &File, start: u64, length: u64, count: u32) -> io::Result<Vec<FiemapExtent>> {
     // The kernel writes up to fm_extent_count extent slots, so the fixed
     // buffer must hold them all; the only caller passes exactly FIEMAP_BATCH.
@@ -116,8 +117,8 @@ fn fiemap_range(file: &File, start: u64, length: u64, count: u32) -> io::Result<
         hdr: FiemapHeader {
             fm_start: start,
             fm_length: length,
-            // SYNC заставляет ядро сбросить отложенные записи, иначе карта
-            // экстентов только что записанного файла будет неполной.
+            // SYNC makes the kernel flush delayed writes; otherwise the
+            // extent map of a freshly written file will be incomplete.
             fm_flags: FIEMAP_FLAG_SYNC,
             fm_mapped_extents: 0,
             fm_extent_count: count,
@@ -132,13 +133,14 @@ fn fiemap_range(file: &File, start: u64, length: u64, count: u32) -> io::Result<
     // Updater passes the kernel a pointer to the whole buffer.
     unsafe { ioctl::ioctl(file, Updater::<{ FS_IOC_FIEMAP }, _>::new(&mut buf))? };
 
-    // ioctl вернул успех, значит ядро заполнило заголовок и ровно
-    // fm_mapped_extents слотов; их число не превышает запрошенный count.
+    // The ioctl returned success, so the kernel filled in the header and
+    // exactly fm_mapped_extents slots; their number does not exceed the
+    // requested count.
     let n = (buf.hdr.fm_mapped_extents as usize).min(count as usize);
     Ok(buf.exts[..n].to_vec())
 }
 
-/// Полная карта экстентов файла. Вызывает ioctl столько раз, сколько нужно.
+/// The full extent map of a file. Issues the ioctl as many times as needed.
 pub fn fiemap_all(file: &File) -> io::Result<Vec<FiemapExtent>> {
     // The `fiemap_range` buffer is sized for this same batch.
     let batch = FIEMAP_BATCH as u32;
@@ -153,8 +155,9 @@ pub fn fiemap_all(file: &File) -> io::Result<Vec<FiemapExtent>> {
         let done = last.fe_flags & FIEMAP_EXTENT_LAST != 0;
         let next = last.fe_logical.saturating_add(last.fe_length);
         out.extend_from_slice(&batch);
-        // `next <= start` защищает от зацикливания, если ядро вернуло что-то
-        // неожиданное: без этой проверки цикл был бы бесконечным.
+        // `next <= start` guards against looping forever if the kernel
+        // returned something unexpected: without this check the loop would
+        // be infinite.
         if done || next <= start {
             break;
         }
@@ -164,9 +167,9 @@ pub fn fiemap_all(file: &File) -> io::Result<Vec<FiemapExtent>> {
     Ok(out)
 }
 
-/// Один вызов FIDEDUPERANGE с единственным получателем.
-/// Возвращает `(status, bytes_deduped)`; `status` — одна из констант
-/// `FILE_DEDUPE_RANGE_*`.
+/// A single FIDEDUPERANGE call with a single destination.
+/// Returns `(status, bytes_deduped)`; `status` is one of the
+/// `FILE_DEDUPE_RANGE_*` constants.
 pub fn dedupe_one(
     src: &File,
     src_off: u64,
@@ -174,8 +177,8 @@ pub fn dedupe_one(
     dst: &File,
     dst_off: u64,
 ) -> io::Result<(i32, u64)> {
-    // Заголовок и один info-слот подряд, как того требует ioctl.
-    // Размеры: 24 + 32 == 56 байт, padding отсутствует (24 кратно 8).
+    // A header followed by one info slot, as the ioctl requires.
+    // Sizes: 24 + 32 == 56 bytes, no padding (24 is a multiple of 8).
     #[repr(C)]
     struct Arg {
         hdr: FileDedupeRangeHeader,
@@ -201,13 +204,14 @@ pub fn dedupe_one(
         },
     };
 
-    // SAFETY: оба fd валидны, пока живы `src` и `dst`; `arg` имеет ровно тот
-    // layout, который ждёт ioctl — заголовок с dest_count == 1 и один слот.
+    // SAFETY: both fds are valid while `src` and `dst` live; `arg` has
+    // exactly the layout the ioctl expects — a header with dest_count == 1
+    // and a single slot.
     // The kernel writes the outcome (status, bytes_deduped) back into the
     // same slot, so this call needs the mutating Updater as well.
     unsafe { ioctl::ioctl(src, Updater::<{ FIDEDUPERANGE }, _>::new(&mut arg))? };
 
-    // Отрицательный status — это errno конкретного получателя.
+    // A negative status is the errno of the specific destination.
     if arg.info.status < 0 {
         return Err(io::Error::from_raw_os_error(-arg.info.status));
     }
@@ -219,7 +223,7 @@ pub fn errno_of(e: &io::Error) -> Option<rustix::io::Errno> {
     rustix::io::Errno::from_io_error(e)
 }
 
-/// Размер блока файловой системы, на которой лежит `path`.
+/// The block size of the filesystem that holds `path`.
 pub fn fs_block_size(path: &Path) -> io::Result<u32> {
     // statx carries the filesystem block size in `stx_blksize`, the same
     // value statfs(2) reported in `f_bsize`.

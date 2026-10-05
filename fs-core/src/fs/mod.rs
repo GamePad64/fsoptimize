@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::id::FileId;
 
-/// Флаги экстента из FIEMAP.
+/// Extent flags as reported by FIEMAP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ExtentFlags(pub u32);
 
@@ -17,11 +17,11 @@ impl ExtentFlags {
         self.0 & bit != 0
     }
 
-    /// Годится ли экстент для хеширования и дедупа.
+    /// Whether the extent is usable for hashing and dedup.
     ///
-    /// Отсекаем: незаписанные преаллокации (данных нет), инлайн-данные
-    /// (лежат в метаданных, расшаривать нечего), неизвестное расположение,
-    /// отложенную запись, зашифрованные и невыровненные экстенты.
+    /// We exclude: unwritten preallocations (no data there), inline data
+    /// (it lives in metadata, there is nothing to share), unknown location,
+    /// delayed writes, and encrypted or unaligned extents.
     pub fn is_dedupable(self) -> bool {
         const REJECT: u32 = ffi::FIEMAP_EXTENT_UNWRITTEN
             | ffi::FIEMAP_EXTENT_DATA_INLINE
@@ -49,21 +49,21 @@ pub struct Capabilities {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DedupOutcome {
-    /// Ядро расшарило указанное число байт.
+    /// The kernel shared the given number of bytes.
     Deduped(u64),
-    /// Диапазоны разошлись — штатный исход, не ошибка.
+    /// The ranges differ — a normal outcome, not an error.
     Differs,
-    /// Файловая система не умеет дедуп.
+    /// The filesystem does not support dedup.
     Unsupported,
 }
 
-/// Доступ к файловой системе. Единственная точка, через которую стадии
-/// трогают внешний мир.
+/// Filesystem access. The single point through which the stages touch the
+/// outside world.
 pub trait FsBackend: Send + Sync {
     type Handle: Send + Sync;
 
     fn open_ro(&self, path: &Path) -> io::Result<Self::Handle>;
-    /// Открывает файл на запись. Нужно только для файла-цели дедупа.
+    /// Opens the file for writing. Only needed for the dedup target file.
     fn open_rw(&self, path: &Path) -> io::Result<Self::Handle>;
 
     fn file_id(&self, h: &Self::Handle) -> io::Result<FileId>;
@@ -71,14 +71,14 @@ pub trait FsBackend: Send + Sync {
     fn extents(&self, h: &Self::Handle) -> io::Result<Vec<Extent>>;
     fn read_at(&self, h: &Self::Handle, buf: &mut [u8], offset: u64) -> io::Result<usize>;
 
-    /// Один вызов `FIDEDUPERANGE`. Разбиением длинных диапазонов на куски
-    /// занимается вызывающий, не бэкенд.
+    /// A single `FIDEDUPERANGE` call. Splitting long ranges into chunks is
+    /// the caller's job, not the backend's.
     ///
-    /// `DedupOutcome::Deduped(0)` — законный исход: нулевая длина запроса
-    /// даёт от ядра `status == SAME` с `bytes_deduped == 0`, это не ложь и
-    /// не ошибка. Вызывающий код, который крутит цикл по кускам диапазона
-    /// (`remaining -= n`), обязан воспринимать `n == 0` как сигнал
-    /// остановиться, а не повторить попытку — иначе цикл зависнет.
+    /// `DedupOutcome::Deduped(0)` is a legitimate outcome: a zero-length
+    /// request gets `status == SAME` with `bytes_deduped == 0` from the
+    /// kernel; this is neither a lie nor an error. The calling code that
+    /// loops over range chunks (`remaining -= n`) must treat `n == 0` as a
+    /// signal to stop rather than to retry — otherwise the loop hangs.
     fn dedup(
         &self,
         src: &Self::Handle,
@@ -89,8 +89,8 @@ pub trait FsBackend: Send + Sync {
     ) -> io::Result<DedupOutcome>;
 }
 
-/// Читает ровно `buf.len()` байт или возвращает `UnexpectedEof`.
-/// Нужна, потому что `read_at` вправе вернуть меньше запрошенного.
+/// Reads exactly `buf.len()` bytes or returns `UnexpectedEof`.
+/// Needed because `read_at` is allowed to return less than requested.
 pub fn read_exact_at<B: FsBackend>(
     backend: &B,
     h: &B::Handle,

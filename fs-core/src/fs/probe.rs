@@ -4,12 +4,13 @@ use std::path::Path;
 
 use crate::fs::{ffi, Capabilities};
 
-/// Проверяет возможности файловой системы опытным путём, а не по её типу.
+/// Probes filesystem capabilities empirically rather than by the fs type.
 ///
-/// Создаёт безымянный временный файл в `dir`, записывает два одинаковых
-/// блока и пробует расшарить их между собой. Так мы разом закрываем вопросы
-/// «поддерживает ли эта ФС FIDEDUPERANGE», «достаточно ли у нас прав» и
-/// «не слишком ли старое ядро» — без предположений и без списка ФС в коде.
+/// Creates an unnamed temporary file in `dir`, writes two identical blocks,
+/// and tries to share them with each other. This settles, in one stroke,
+/// whether the fs supports FIDEDUPERANGE, whether our privileges suffice,
+/// and whether the kernel is too old — with no assumptions and no
+/// filesystem list in the code.
 pub fn probe(dir: &Path) -> io::Result<Capabilities> {
     let block_size = ffi::fs_block_size(dir)?;
     // A 0 in `stx_blksize` would divide by zero in downstream alignment
@@ -25,8 +26,9 @@ pub fn probe(dir: &Path) -> io::Result<Capabilities> {
     }
     let bs = (block_size.max(4096)) as usize;
 
-    // Файл безымянный: tempfile_in удаляет запись в каталоге сразу,
-    // поэтому после возврата из функции ничего не остаётся даже при панике.
+    // The file is unnamed: tempfile_in removes the directory entry right
+    // away, so nothing is left behind after the function returns, even on
+    // a panic.
     let file = tempfile::tempfile_in(dir)?;
 
     let mut data = vec![0u8; bs];
@@ -40,12 +42,12 @@ pub fn probe(dir: &Path) -> io::Result<Capabilities> {
     let dedup = match ffi::dedupe_one(&file, 0, bs as u64, &file, bs as u64) {
         Ok((ffi::FILE_DEDUPE_RANGE_SAME, n)) => n > 0,
         Ok(_) => false,
-        // Только "этого ioctl тут нет" считается отсутствием поддержки.
-        // EINVAL — это malformed-args (кривой размер блока, короткая запись,
-        // пересекающиеся диапазоны в одном файле, не-regular файл), то есть
-        // баг пробы, а не свойство ФС. Проглатывать его в `dedup: false`
-        // тихо превращает весь инструмент в no-op на исправной ФС —
-        // намеренно не добавляем его сюда обратно.
+        // Only "this ioctl is not available here" counts as missing support.
+        // EINVAL is malformed args (a bogus block size, a short write,
+        // overlapping ranges within one file, a non-regular file), that is,
+        // a probe bug, not a filesystem property. Swallowing it into
+        // `dedup: false` would quietly turn the whole tool into a no-op on
+        // a healthy fs — we deliberately do not add it back here.
         Err(e)
             if matches!(
                 ffi::errno_of(&e),
@@ -69,16 +71,17 @@ mod tests {
         let dir = std::env::var("FSDEDUP_TEST_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let caps = probe(&dir).expect("проба не должна возвращать ошибку");
+        let caps = probe(&dir).expect("the probe must not return an error");
 
         assert!(caps.block_size > 0);
         assert!(
             caps.block_size.is_power_of_two(),
-            "block_size {} не степень двойки",
+            "block_size {} is not a power of two",
             caps.block_size
         );
-        // На btrfs/XFS/bcachefs дедуп обязан быть доступен непривилегированно.
-        // На других ФС тест просто фиксирует, что проба отработала без паники.
+        // On btrfs/XFS/bcachefs dedup must be available unprivileged.
+        // On other filesystems the test merely records that the probe ran
+        // without panicking.
         eprintln!("dedup supported: {}", caps.dedup);
     }
 
@@ -89,6 +92,6 @@ mod tests {
                 .unwrap();
         let _ = probe(dir.path()).unwrap();
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-        assert!(left.is_empty(), "проба оставила мусор: {left:?}");
+        assert!(left.is_empty(), "the probe left debris behind: {left:?}");
     }
 }
