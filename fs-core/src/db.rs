@@ -282,7 +282,9 @@ pub enum Write {
 
 /// Write intents allowed to sit in the channel before `send` blocks. The
 /// bound is the backpressure: producers stall instead of growing RAM.
-const WRITER_CHANNEL_CAP: usize = 65_536;
+/// Public so fsdedup's channel-pressure regression test can fill the
+/// channel to exactly this depth.
+pub const WRITER_CHANNEL_CAP: usize = 65_536;
 /// Write intents per transaction: amortizes fsync and statement setup.
 const WRITER_BATCH: usize = 4096;
 /// How long an idle writer waits before re-checking the channel. A pure

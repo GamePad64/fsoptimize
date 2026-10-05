@@ -20,7 +20,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
@@ -31,6 +31,14 @@ use fs_core::id::FileId;
 
 use crate::index::Index;
 use crate::types::{FileRef, Location};
+
+/// How long a concurrent claimant may wait for a pending claim's row to be
+/// queued before declaring the claim's holder dead. A live holder reaches
+/// its send within one channel enqueue; the ceiling only has to cover a
+/// send parked on a full channel, which the writer actively drains — the
+/// same order of time as the writer's own flush acknowledgement (30 s
+/// there).
+const CLAIM_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Read-only connections, one per worker thread, opened on first use and
 /// kept for the thread's lifetime.
@@ -152,19 +160,44 @@ impl SqliteIndex {
 
 impl Index for SqliteIndex {
     fn insert_or_get(&self, hash: u64, loc: Location) -> Option<Location> {
+        let deadline = Instant::now() + CLAIM_SEND_TIMEOUT;
         loop {
             match self.pending.entry(hash) {
                 Entry::Occupied(e) => {
-                    if !e.get().sent {
+                    let claim = e.get();
+                    if !claim.sent {
                         // The claim's row is not queued yet: queueing ours
                         // first would hand the loser's row the lower rowid
                         // and move committed ownership. The claim's send is
                         // one channel enqueue away — step aside (no lock
-                        // held while yielding) and look again.
+                        // held while yielding) and look again. The wait is
+                        // bounded: a claim that is never sent means its
+                        // holder died mid-insert, and spinning forever would
+                        // hang the whole run while hiding the failure from
+                        // the panic that caused it.
+                        if Instant::now() >= deadline {
+                            panic!(
+                                "sqlite index: the pending claim for hash {hash} was never \
+                                 queued to the writer; its claimant died mid-insert"
+                            );
+                        }
                         drop(e);
                         std::thread::yield_now();
                         continue;
                     }
+                    let claim_loc = claim.loc.clone();
+                    // Everything below this drop runs WITHOUT the shard
+                    // lock: this call can park on a full writer channel, and
+                    // the writer's `on_commit` eviction takes the same
+                    // shards — holding the entry guard across the send would
+                    // deadlock the writer exactly when duplicate-heavy
+                    // hashing fills the channel (pinned by
+                    // a_full_writer_channel_cannot_deadlock_the_occupied_path).
+                    // The `sent` observation happened-before under the lock,
+                    // so the ordering guarantee (the claim's rowid is already
+                    // queued first) survives the early drop; nothing below
+                    // reads the entry again.
+                    drop(e);
                     // Prefer the committed owner when one is visible: a
                     // pending entry can be transient — a claim that lost (or
                     // will lose) the committed-row race and is about to be
@@ -173,8 +206,7 @@ impl Index for SqliteIndex {
                     // committed row). Only when no committed row exists do
                     // we fall back to the pending claim, which every
                     // concurrent loser then sees identically.
-                    let owner =
-                        self.lookup_committed(hash).unwrap_or_else(|| e.get().loc.clone());
+                    let owner = self.lookup_committed(hash).unwrap_or(claim_loc);
                     // Every claim is recorded, on every path — not only the
                     // owner's and not only the ones that raced a commit:
                     // dedupe-only pairs later occurrences against the first
@@ -183,7 +215,7 @@ impl Index for SqliteIndex {
                     // later run finds the files warm and never re-hashes
                     // them). The writer's INSERT OR IGNORE keys by (hash,
                     // file_id, offset), so a re-hash stays idempotent, and
-                    // `sent` above keeps the owner's rowid first, so
+                    // the `sent` gate keeps the owner's rowid first, so
                     // ownership does not move.
                     self.writer.send(Write::Anchor {
                         hash,
@@ -478,6 +510,128 @@ mod tests {
             "every occurrence is registered in claim order, not only the \
              ones that raced a commit"
         );
+    }
+
+    #[test]
+    fn a_full_writer_channel_cannot_deadlock_the_occupied_path() {
+        // Regression (review round 1): the Occupied path used to hold the
+        // pending entry's shard write lock across its blocking writer send.
+        // Under channel pressure — exactly when duplicate-heavy hashing
+        // fills the 65_536-slot channel — the sender parked in `send` with
+        // the shard lock held, and the writer's `on_commit` eviction (which
+        // takes the same shards) stalled behind it: the writer could not
+        // drain, so the sender could never complete. A permanent cycle.
+        //
+        // Reproduction: the writer is parked inside its first `on_commit`
+        // while the channel is filled to exactly `WRITER_CHANNEL_CAP`, so
+        // the occupied-path send below provably parks (the channel is full
+        // the whole time). Then the writer is released and must drain —
+        // taking hash 42's shard in its very first `on_commit` — before the
+        // parked send can complete. With the lock held across the send this
+        // never terminates; the `recv_timeout` turns that into a test
+        // failure instead of a hung suite.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&dir.path().join("h.db")).unwrap());
+        for ino in 1..=8u64 {
+            db.upsert_file(FileId { dev: 1, ino }, &format!("/f{ino}"), 0, 0, 0)
+                .unwrap();
+        }
+        let pending: Arc<DashMap<u64, PendingClaim>> = Arc::new(DashMap::new());
+        let for_writer = Arc::clone(&pending);
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let release_for_writer = Arc::clone(&release);
+        let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let parked_for_writer = Arc::clone(&parked);
+        let writer = DbWriter::spawn(
+            Arc::clone(&db),
+            Box::new(move |batch: &[Write]| {
+                // Hold the writer after its first commit, before any
+                // eviction: the channel then stays at exactly full capacity
+                // while the occupied-path send is attempted.
+                if !parked_for_writer.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = started_tx.send(());
+                    release_for_writer.wait();
+                }
+                for msg in batch {
+                    if let Write::Anchor { hash, .. } = msg {
+                        for_writer.remove(hash);
+                    }
+                }
+            }),
+        );
+        let ix = SqliteIndex::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&pending))
+            .unwrap();
+        // The claim whose row is already queued: the Occupied path's premise.
+        pending.insert(
+            42,
+            PendingClaim { loc: loc(1, 2, 8192), sent: true },
+        );
+
+        // Park the writer on its first commit.
+        writer.send(Write::Anchor {
+            hash: 42,
+            id: FileId { dev: 1, ino: 3 },
+            path: "/f3".to_string(),
+            offset: 0,
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer never reached its first on_commit");
+
+        // Fill the channel to exactly capacity; the writer is parked, so
+        // none of these can block.
+        for _ in 0..fs_core::db::WRITER_CHANNEL_CAP {
+            writer.send(Write::Anchor {
+                hash: 42,
+                id: FileId { dev: 1, ino: 3 },
+                path: "/f3".to_string(),
+                offset: 0,
+            });
+        }
+
+        // Release the writer only after the occupied-path send has had the
+        // chance to park: the sleep bounds how long the sender may take to
+        // get there, and the full channel makes that a single instruction
+        // away.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            release.wait();
+        });
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Option<Location>>();
+        let worker = std::thread::spawn(move || {
+            let got = ix.insert_or_get(42, loc(1, 2, 16384));
+            let _ = done_tx.send(got);
+        });
+
+        let got = done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the occupied-path send deadlocked on the full channel");
+        // The first filler committed before the writer parked, so it is the
+        // visible committed owner — the "prefer committed" branch, not the
+        // claim fallback.
+        assert_eq!(
+            got.map(|l| (l.file.id.ino, l.offset)),
+            Some((3, 0)),
+            "the visible committed owner wins over the pending claim"
+        );
+
+        writer.flush();
+        releaser.join().unwrap();
+        worker.join().unwrap();
+
+        // The occurrence row landed and committed behind the owner's rows.
+        let conn = db.pub_conn();
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM anchors WHERE hash = 42",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        assert_eq!(rows, 2, "filler row + the occurrence row");
     }
 
     #[test]

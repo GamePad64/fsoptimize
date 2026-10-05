@@ -179,7 +179,7 @@ fn real_run_deduplicates_and_keeps_content_intact() {
 
     let assert = Command::cargo_bin("fsdedup")
         .unwrap()
-        .args(["scan", "--jobs", "1"])
+        .args(["scan", "--jobs", "1", "--dedup-jobs", "1"])
         .arg(dir.path())
         .assert()
         .success()
@@ -187,10 +187,12 @@ fn real_run_deduplicates_and_keeps_content_intact() {
 
     // Same reasoning as the dry-run test above: pin the actual figure, not
     // just the label, so a silent zero-matches regression can't pass.
-    // jobs = 1 for the same reason as there: the exact figure is only
-    // deterministic when one worker claims hashes in walk order — with
-    // parallel hashing, two identical files can split ownership and dedup
-    // each other in both directions, double-counting per-file coverage.
+    // jobs = 1 and --dedup-jobs = 1 for the same reason as there: the exact
+    // figure is only deterministic when one worker claims hashes in walk
+    // order — with parallel hashing, two identical files can split ownership
+    // and dedup each other in both directions, double-counting per-file
+    // coverage (and since --dedup-jobs, the dedup width defaults to the CPU
+    // count, so pinning only --jobs would leave half the scheduler loose).
     let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
     assert_eq!(report_value(&stdout, "freed:"), "7.0 MiB");
 
@@ -201,7 +203,7 @@ fn real_run_deduplicates_and_keeps_content_intact() {
 #[test]
 fn second_run_with_hashfile_is_fully_warm() {
     let dir = tempfile::tempdir_in(test_root()).unwrap();
-    let data = payload(1 << 20); // 1 МиБ
+    let data = payload(1 << 20); // 1 MiB
     write(dir.path(), "a.bin", &data);
     write(dir.path(), "b.bin", &data);
     let (_hf_dir, hf) = hashfile();
@@ -263,7 +265,14 @@ fn scan_only_then_dedupe_only_equals_fused() {
     // totals must be directly comparable.
     let fused = Command::cargo_bin("fsdedup")
         .unwrap()
-        .args(["scan", "--no-progress", "--jobs", "1"])
+        .args([
+            "scan",
+            "--no-progress",
+            "--jobs",
+            "1",
+            "--dedup-jobs",
+            "1",
+        ])
         .arg("--hashfile")
         .arg(&fused_hf)
         .arg(fused_dir.path())
