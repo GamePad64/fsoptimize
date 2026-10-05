@@ -265,14 +265,7 @@ fn scan_only_then_dedupe_only_equals_fused() {
     // totals must be directly comparable.
     let fused = Command::cargo_bin("fsdedup")
         .unwrap()
-        .args([
-            "scan",
-            "--no-progress",
-            "--jobs",
-            "1",
-            "--dedup-jobs",
-            "1",
-        ])
+        .args(["scan", "--no-progress", "--jobs", "1", "--dedup-jobs", "1"])
         .arg("--hashfile")
         .arg(&fused_hf)
         .arg(fused_dir.path())

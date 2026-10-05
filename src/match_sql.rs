@@ -94,14 +94,23 @@ pub(crate) fn pairs_from_db_until(
             let mut src: Option<(i64, Location)> = None;
             for (hash, offset, dev, ino, path) in rows {
                 let loc = Location {
-                    file: FileRef::new(FileId { dev: dev as u64, ino: ino as u64 }, path),
+                    file: FileRef::new(
+                        FileId {
+                            dev: dev as u64,
+                            ino: ino as u64,
+                        },
+                        path,
+                    ),
                     offset: offset as u64,
                 };
                 let prev = src.take();
                 match prev {
                     Some((h, s)) if h == hash => {
                         n += 1;
-                        sink(Pair { src: s.clone(), dst: loc });
+                        sink(Pair {
+                            src: s.clone(),
+                            dst: loc,
+                        });
                         src = Some((h, s));
                     }
                     _ => src = Some((hash, loc)),
@@ -136,7 +145,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Db::open(&dir.path().join("h.db")).unwrap());
         let writer = DbWriter::spawn(Arc::clone(&db), Box::new(|_| {}));
-        Mx { _dir: dir, db, writer }
+        Mx {
+            _dir: dir,
+            db,
+            writer,
+        }
     }
 
     /// Seeds one anchor for (ino, hash) in files-rowid order: f1, f2, f3, f4.
@@ -153,7 +166,8 @@ mod tests {
     fn matcher_pairs_every_later_anchor_against_the_first() {
         let m = mx();
         for ino in 1..=4u64 {
-            m.db.upsert_file(FileId { dev: 1, ino }, &format!("/f{ino}"), 0, 0, 1).unwrap();
+            m.db.upsert_file(FileId { dev: 1, ino }, &format!("/f{ino}"), 0, 0, 1)
+                .unwrap();
         }
         anchor(&m, 1, 100, 0);
         anchor(&m, 2, 100, 0);
@@ -164,23 +178,33 @@ mod tests {
         let mut got: Vec<(u64, u64)> = Vec::new(); // (dst_ino, src_ino)
         let n = pairs_from_db(&m.db, &mut |p| {
             got.push((p.dst.file.id.ino, p.src.file.id.ino));
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(n, 2);
-        assert_eq!(got, vec![(2, 1), (3, 1)], "later anchors pair against the first owner");
+        assert_eq!(
+            got,
+            vec![(2, 1), (3, 1)],
+            "later anchors pair against the first owner"
+        );
     }
 
     #[test]
     fn pagination_covers_more_than_one_batch() {
         let m = mx();
-        m.db.upsert_file(FileId { dev: 1, ino: 1 }, "/f1", 0, 0, 1).unwrap();
-        m.db.upsert_file(FileId { dev: 1, ino: 2 }, "/f2", 0, 0, 1).unwrap();
+        m.db.upsert_file(FileId { dev: 1, ino: 1 }, "/f1", 0, 0, 1)
+            .unwrap();
+        m.db.upsert_file(FileId { dev: 1, ino: 2 }, "/f2", 0, 0, 1)
+            .unwrap();
         for h in 0..2_500u64 {
             anchor(&m, 1, h * 10, 0);
             anchor(&m, 2, h * 10, 0);
         }
         m.writer.flush();
         let mut n = 0usize;
-        pairs_from_db(&m.db, &mut |_| { n += 1; }).unwrap();
+        pairs_from_db(&m.db, &mut |_| {
+            n += 1;
+        })
+        .unwrap();
         assert_eq!(n, 2_500, "one pair per duplicated hash across all pages");
     }
 
@@ -191,15 +215,18 @@ mod tests {
         // 2 < 9 — rowid order (claim order) decides, exactly like the
         // streaming path's first-wins.
         let m = mx();
-        m.db.upsert_file(FileId { dev: 1, ino: 9 }, "/f9", 0, 0, 1).unwrap();
-        m.db.upsert_file(FileId { dev: 1, ino: 2 }, "/f2", 0, 0, 1).unwrap();
+        m.db.upsert_file(FileId { dev: 1, ino: 9 }, "/f9", 0, 0, 1)
+            .unwrap();
+        m.db.upsert_file(FileId { dev: 1, ino: 2 }, "/f2", 0, 0, 1)
+            .unwrap();
         anchor(&m, 9, 55, 0);
         anchor(&m, 2, 55, 0);
         m.writer.flush();
         let mut got: Vec<(u64, u64)> = Vec::new();
         pairs_from_db(&m.db, &mut |p| {
             got.push((p.dst.file.id.ino, p.src.file.id.ino));
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(got, vec![(2, 9)]);
     }
 
@@ -209,13 +236,18 @@ mod tests {
         // /f1 and /f9 are registered in files but do not exist on disk; the
         // matcher only reports pairs — the dedup worker turns the stale path
         // into SkipReason::Changed (asserted end-to-end in Task 9).
-        m.db.upsert_file(FileId { dev: 1, ino: 1 }, "/gone/f1", 0, 0, 1).unwrap();
-        m.db.upsert_file(FileId { dev: 1, ino: 9 }, "/gone/f9", 0, 0, 1).unwrap();
+        m.db.upsert_file(FileId { dev: 1, ino: 1 }, "/gone/f1", 0, 0, 1)
+            .unwrap();
+        m.db.upsert_file(FileId { dev: 1, ino: 9 }, "/gone/f9", 0, 0, 1)
+            .unwrap();
         anchor(&m, 1, 300, 0);
         anchor(&m, 9, 300, 0);
         m.writer.flush();
         let mut n = 0usize;
-        pairs_from_db(&m.db, &mut |_| { n += 1; }).unwrap();
+        pairs_from_db(&m.db, &mut |_| {
+            n += 1;
+        })
+        .unwrap();
         assert_eq!(n, 1);
     }
 }

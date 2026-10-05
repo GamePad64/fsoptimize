@@ -2,8 +2,8 @@ use std::io;
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use fs_core::fs::{read_exact_at, Extent, FsBackend};
 use crate::types::{Anchor, FileRef, Location};
+use fs_core::fs::{read_exact_at, Extent, FsBackend};
 
 #[derive(Debug, Clone, Copy)]
 pub struct HashParams {
@@ -62,9 +62,9 @@ pub fn anchors<B: FsBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{FileId, FileRef};
     use fs_core::fs::fake::FakeBackend;
     use fs_core::fs::{ffi, Extent, ExtentFlags, FsBackend};
-    use crate::types::{FileId, FileRef};
 
     const BS: u32 = 4096;
 

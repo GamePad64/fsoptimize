@@ -202,7 +202,9 @@ pub fn run<B: FsBackend, P: Progress>(
                 Ok(_) => Ok(()),
                 // Spec §8: SQLite failures are fatal — a broken hashfile must
                 // take the run down, never silently shorten the pair list.
-                Err(e) => Err(anyhow::anyhow!("cannot derive pairs from the hashfile: {e}")),
+                Err(e) => Err(anyhow::anyhow!(
+                    "cannot derive pairs from the hashfile: {e}"
+                )),
             }
         } else {
             let (to_hash_tx, to_hash_rx) = mpsc::sync_channel::<WalkEntry>(1024);
@@ -1117,7 +1119,14 @@ mod tests {
             let data = pattern(1, data_len);
             let be = FakeBackend::new();
             for (i, p) in ["/a", "/b", "/c"].iter().enumerate() {
-                be.add_file(*p, data.clone(), FileId { dev: 1, ino: i as u64 + 1 });
+                be.add_file(
+                    *p,
+                    data.clone(),
+                    FileId {
+                        dev: 1,
+                        ino: i as u64 + 1,
+                    },
+                );
             }
             be
         };
@@ -1135,8 +1144,21 @@ mod tests {
             )
             .unwrap();
             let cands = candidates(&be, &[("/a", 1), ("/b", 2), ("/c", 3)]);
-            drive(&be, &r, &cfg(false), &Modes::default(), &ix, cands, &stats, &stop);
-            (be.ops().len(), stats.dedups.load(Relaxed), stats.bytes_saved.load(Relaxed))
+            drive(
+                &be,
+                &r,
+                &cfg(false),
+                &Modes::default(),
+                &ix,
+                cands,
+                &stats,
+                &stop,
+            );
+            (
+                be.ops().len(),
+                stats.dedups.load(Relaxed),
+                stats.bytes_saved.load(Relaxed),
+            )
         };
         assert_eq!(fused.0, 2, "fused: one op per non-owner file");
         assert_eq!(fused.2, 2 * data_len as u64, "fused savings");
@@ -1183,10 +1205,17 @@ mod tests {
                 &stats,
                 &stop,
             );
-            (be.ops().len(), stats.dedups.load(Relaxed), stats.bytes_saved.load(Relaxed))
+            (
+                be.ops().len(),
+                stats.dedups.load(Relaxed),
+                stats.bytes_saved.load(Relaxed),
+            )
         };
 
-        assert_eq!(fused, phased, "scan-only + dedupe-only must equal one fused run");
+        assert_eq!(
+            fused, phased,
+            "scan-only + dedupe-only must equal one fused run"
+        );
     }
 
     /// Backend double: the very first `read_at` arms the stop flag,

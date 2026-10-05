@@ -8,11 +8,15 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-use rustix::ioctl::{self, Direction, Updater, opcode};
+use rustix::ioctl::{self, opcode, Direction, Updater};
 
 // _IOWR('f', 11, struct fiemap), sizeof(struct fiemap) == 32
-pub const FS_IOC_FIEMAP: ioctl::Opcode =
-    opcode::from_components(Direction::ReadWrite, b'f', 11, std::mem::size_of::<FiemapHeader>());
+pub const FS_IOC_FIEMAP: ioctl::Opcode = opcode::from_components(
+    Direction::ReadWrite,
+    b'f',
+    11,
+    std::mem::size_of::<FiemapHeader>(),
+);
 // _IOWR(0x94, 54, struct file_dedupe_range), sizeof == 24
 pub const FIDEDUPERANGE: ioctl::Opcode = opcode::from_components(
     Direction::ReadWrite,
@@ -243,7 +247,10 @@ mod tests {
     #[test]
     fn errno_of_maps_os_errors_and_ignores_others() {
         use rustix::io::Errno;
-        assert_eq!(errno_of(&io::Error::from_raw_os_error(1)), Some(Errno::PERM));
+        assert_eq!(
+            errno_of(&io::Error::from_raw_os_error(1)),
+            Some(Errno::PERM)
+        );
         assert_eq!(errno_of(&io::Error::other("no errno")), None);
     }
 }

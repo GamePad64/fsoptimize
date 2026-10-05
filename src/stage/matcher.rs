@@ -1,8 +1,8 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use fs_core::fs::{read_exact_at, FsBackend};
 use crate::types::{Location, Match};
+use fs_core::fs::{read_exact_at, FsBackend};
 
 /// Размер порции при побайтовом сравнении. Читать по одному байту было бы
 /// катастрофически медленно, читать всё целиком — расточительно по памяти.
@@ -156,9 +156,9 @@ pub fn extend_match<B: FsBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{FileId, FileRef, Location};
     use fs_core::fs::fake::FakeBackend;
     use fs_core::fs::FsBackend;
-    use crate::types::{FileId, FileRef, Location};
 
     const BS: u32 = 4096;
 
@@ -393,9 +393,9 @@ mod tests {
 #[cfg(test)]
 mod props {
     use super::*;
+    use crate::types::{FileId, FileRef, Location};
     use fs_core::fs::fake::FakeBackend;
     use fs_core::fs::FsBackend;
-    use crate::types::{FileId, FileRef, Location};
     use proptest::prelude::*;
 
     const BS: u32 = 64;

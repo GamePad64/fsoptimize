@@ -154,8 +154,7 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
     let (_keep, db_path): (Option<tempfile::NamedTempFile>, PathBuf) = match &args.hashfile {
         Some(p) => (None, p.clone()),
         None => {
-            let f =
-                tempfile::NamedTempFile::new().context("cannot create a temporary hashfile")?;
+            let f = tempfile::NamedTempFile::new().context("cannot create a temporary hashfile")?;
             let p = f.path().to_path_buf();
             (Some(f), p)
         }
@@ -178,9 +177,10 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
         dedupe_only: args.dedupe_only,
     };
 
-    let db = Arc::new(Db::open(&db_path).with_context(|| {
-        format!("cannot open the hashfile database {}", db_path.display())
-    })?);
+    let db = Arc::new(
+        Db::open(&db_path)
+            .with_context(|| format!("cannot open the hashfile database {}", db_path.display()))?,
+    );
 
     // Dedupe-only takes its inventory from the database, not the command
     // line: populate the roots before validation, so an empty set there can

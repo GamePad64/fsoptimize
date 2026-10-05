@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
+use dashmap::DashMap;
 use rusqlite::{Connection, OpenFlags};
 
 use fs_core::db::{Db, DbWriter, Write};
@@ -48,7 +48,9 @@ struct ReaderPool {
 
 impl ReaderPool {
     fn new(path: &Path) -> Self {
-        Self { path: path.to_path_buf() }
+        Self {
+            path: path.to_path_buf(),
+        }
     }
 
     fn open(&self) -> rusqlite::Result<Connection> {
@@ -226,7 +228,10 @@ impl Index for SqliteIndex {
                     return Some(owner);
                 }
                 Entry::Vacant(e) => {
-                    e.insert(PendingClaim { loc: loc.clone(), sent: false });
+                    e.insert(PendingClaim {
+                        loc: loc.clone(),
+                        sent: false,
+                    });
                     // `VacantEntry::insert` moves the shard lock into the
                     // returned `RefMut`, which drops here: like every send
                     // below, ours runs WITHOUT the shard lock — the writer's
@@ -274,9 +279,7 @@ impl Index for SqliteIndex {
         let committed = self
             .readers
             .with_reader(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM anchors", [], |r| {
-                    r.get::<_, i64>(0)
-                })
+                conn.query_row("SELECT COUNT(*) FROM anchors", [], |r| r.get::<_, i64>(0))
             })
             .unwrap_or_else(|e| panic!("sqlite index: anchor count failed: {e}"));
         self.pending.len() + committed as usize
@@ -302,13 +305,16 @@ mod tests {
         pending: &Arc<DashMap<u64, PendingClaim>>,
     ) -> Arc<DbWriter> {
         let pending = Arc::clone(pending);
-        DbWriter::spawn(Arc::clone(db), Box::new(move |batch: &[Write]| {
-            for msg in batch {
-                if let Write::Anchor { hash, .. } = msg {
-                    pending.remove(hash);
+        DbWriter::spawn(
+            Arc::clone(db),
+            Box::new(move |batch: &[Write]| {
+                for msg in batch {
+                    if let Write::Anchor { hash, .. } = msg {
+                        pending.remove(hash);
+                    }
                 }
-            }
-        }))
+            }),
+        )
     }
 
     struct V2 {
@@ -332,7 +338,10 @@ mod tests {
     }
 
     fn loc(dev: u64, ino: u64, off: u64) -> Location {
-        Location { file: FileRef::new(FileId { dev, ino }, format!("/f{ino}")), offset: off }
+        Location {
+            file: FileRef::new(FileId { dev, ino }, format!("/f{ino}")),
+            offset: off,
+        }
     }
 
     #[test]
@@ -350,7 +359,8 @@ mod tests {
         let path = dir.path().join("h.db");
         {
             let db = Arc::new(Db::open(&path).unwrap());
-            db.upsert_file(FileId { dev: 1, ino: 1 }, "/f1", 0, 0, 0).unwrap();
+            db.upsert_file(FileId { dev: 1, ino: 1 }, "/f1", 0, 0, 0)
+                .unwrap();
             let pending: Arc<DashMap<u64, PendingClaim>> = Arc::new(DashMap::new());
             let w = writer_with_eviction(&db, &pending);
             let ix = SqliteIndex::new(Arc::clone(&db), Arc::clone(&w), pending).unwrap();
@@ -359,7 +369,8 @@ mod tests {
             w.flush();
         }
         let db = Arc::new(Db::open(&path).unwrap());
-        db.upsert_file(FileId { dev: 1, ino: 9 }, "/f9", 0, 0, 0).unwrap();
+        db.upsert_file(FileId { dev: 1, ino: 9 }, "/f9", 0, 0, 0)
+            .unwrap();
         let pending: Arc<DashMap<u64, PendingClaim>> = Arc::new(DashMap::new());
         let w = writer_with_eviction(&db, &pending);
         let ix = SqliteIndex::new(Arc::clone(&db), Arc::clone(&w), pending).unwrap();
@@ -380,8 +391,10 @@ mod tests {
             .collect();
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(results.iter().filter(|r| r.is_none()).count(), 1);
-        let winners: std::collections::HashSet<u64> =
-            results.iter().filter_map(|r| r.as_ref().map(|l| l.file.id.ino)).collect();
+        let winners: std::collections::HashSet<u64> = results
+            .iter()
+            .filter_map(|r| r.as_ref().map(|l| l.file.id.ino))
+            .collect();
         assert_eq!(winners.len(), 1);
         v.w.flush();
     }
@@ -391,14 +404,20 @@ mod tests {
         let (_d, db, v) = idx_v2();
         assert!(v.ix.insert_or_get(5, loc(1, 1, 0)).is_none());
         v.w.flush(); // file 1's anchor is committed
-        // The owner file leaves the tree: this run no longer sees it, and
-        // the end-of-walk purge takes its row — and, via the FK cascade,
-        // its committed anchors with it. Seeded files are stamped as seen
-        // in epoch 2; file 1 was last seen in epoch 1.
+                     // The owner file leaves the tree: this run no longer sees it, and
+                     // the end-of-walk purge takes its row — and, via the FK cascade,
+                     // its committed anchors with it. Seeded files are stamped as seen
+                     // in epoch 2; file 1 was last seen in epoch 1.
         for ino in 2..=8u64 {
-            v.w.send(Write::TagSeen { id: FileId { dev: 1, ino }, epoch: 2 });
+            v.w.send(Write::TagSeen {
+                id: FileId { dev: 1, ino },
+                epoch: 2,
+            });
         }
-        v.w.send(Write::TagSeen { id: FileId { dev: 1, ino: 1 }, epoch: 1 });
+        v.w.send(Write::TagSeen {
+            id: FileId { dev: 1, ino: 1 },
+            epoch: 1,
+        });
         v.w.flush();
         assert_eq!(db.purge_stale(2).unwrap(), 1);
         // The hash is claimable again and points at the new owner.
@@ -415,7 +434,10 @@ mod tests {
         ix.insert_or_get(11, loc(1, 1, 0));
         let ix2 = Arc::clone(&ix);
         let h = std::thread::spawn(move || ix2.insert_or_get(11, loc(1, 2, 0)));
-        let prev = h.join().unwrap().expect("pending entry must be visible before any commit");
+        let prev = h
+            .join()
+            .unwrap()
+            .expect("pending entry must be visible before any commit");
         assert_eq!(prev.file.id.ino, 1);
         writer.w.flush();
     }
@@ -436,7 +458,10 @@ mod tests {
         let (_d, _db, v) = idx_v2();
         v.ix.insert_or_get(77, loc(1, 1, 0));
         v.w.flush(); // committed and evicted from the pending window
-        assert!(v.ix.pending.is_empty(), "flush must evict committed entries");
+        assert!(
+            v.ix.pending.is_empty(),
+            "flush must evict committed entries"
+        );
         let prev = v.ix.insert_or_get(77, loc(1, 2, 0)).unwrap();
         assert_eq!(prev.file.id.ino, 1);
         v.w.flush();
@@ -560,12 +585,15 @@ mod tests {
                 }
             }),
         );
-        let ix = SqliteIndex::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&pending))
-            .unwrap();
+        let ix =
+            SqliteIndex::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&pending)).unwrap();
         // The claim whose row is already queued: the Occupied path's premise.
         pending.insert(
             42,
-            PendingClaim { loc: loc(1, 2, 8192), sent: true },
+            PendingClaim {
+                loc: loc(1, 2, 8192),
+                sent: true,
+            },
         );
 
         // Park the writer on its first commit.
@@ -624,11 +652,9 @@ mod tests {
         // The occurrence row landed and committed behind the owner's rows.
         let conn = db.pub_conn();
         let rows: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM anchors WHERE hash = 42",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT COUNT(*) FROM anchors WHERE hash = 42", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         drop(conn);
         assert_eq!(rows, 2, "filler row + the occurrence row");

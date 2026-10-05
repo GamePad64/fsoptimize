@@ -258,7 +258,11 @@ mod tests {
 
         let mut st = WalkStream::new(&[dir.path().to_path_buf()], &params(0, &[]));
         let got: Vec<WalkEntry> = st.by_ref().collect();
-        assert_eq!(got.len(), 1, "a hard link is the same inode, not a second file");
+        assert_eq!(
+            got.len(),
+            1,
+            "a hard link is the same inode, not a second file"
+        );
         assert_eq!(st.stats().hardlink_dups, 1);
     }
 

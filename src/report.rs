@@ -170,18 +170,42 @@ mod tests {
     fn errno_is_classified() {
         use rustix::io::Errno;
         let e = |n| std::io::Error::from_raw_os_error(n);
-        assert_eq!(Stats::classify(&e(Errno::ACCESS.raw_os_error())), SkipReason::Permission);
-        assert_eq!(Stats::classify(&e(Errno::PERM.raw_os_error())), SkipReason::Permission);
-        assert_eq!(Stats::classify(&e(Errno::ROFS.raw_os_error())), SkipReason::ReadOnly);
-        assert_eq!(Stats::classify(&e(Errno::TXTBSY.raw_os_error())), SkipReason::Busy);
+        assert_eq!(
+            Stats::classify(&e(Errno::ACCESS.raw_os_error())),
+            SkipReason::Permission
+        );
+        assert_eq!(
+            Stats::classify(&e(Errno::PERM.raw_os_error())),
+            SkipReason::Permission
+        );
+        assert_eq!(
+            Stats::classify(&e(Errno::ROFS.raw_os_error())),
+            SkipReason::ReadOnly
+        );
+        assert_eq!(
+            Stats::classify(&e(Errno::TXTBSY.raw_os_error())),
+            SkipReason::Busy
+        );
         assert_eq!(
             Stats::classify(&e(Errno::OPNOTSUPP.raw_os_error())),
             SkipReason::Unsupported
         );
-        assert_eq!(Stats::classify(&e(Errno::NOENT.raw_os_error())), SkipReason::Vanished);
-        assert_eq!(Stats::classify(&e(Errno::INVAL.raw_os_error())), SkipReason::Internal);
-        assert_eq!(Stats::classify(&e(Errno::BADE.raw_os_error())), SkipReason::Internal);
-        assert_eq!(Stats::classify(&e(Errno::IO.raw_os_error())), SkipReason::Io);
+        assert_eq!(
+            Stats::classify(&e(Errno::NOENT.raw_os_error())),
+            SkipReason::Vanished
+        );
+        assert_eq!(
+            Stats::classify(&e(Errno::INVAL.raw_os_error())),
+            SkipReason::Internal
+        );
+        assert_eq!(
+            Stats::classify(&e(Errno::BADE.raw_os_error())),
+            SkipReason::Internal
+        );
+        assert_eq!(
+            Stats::classify(&e(Errno::IO.raw_os_error())),
+            SkipReason::Io
+        );
     }
 
     #[test]

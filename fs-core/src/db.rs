@@ -6,7 +6,7 @@
 //! timeout only has to cover brief overlap.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -121,8 +121,7 @@ impl Db {
 
     pub fn get_meta(&self, key: &str) -> rusqlite::Result<Option<String>> {
         let conn = self.conn.lock().expect("db connection mutex poisoned");
-        let mut stmt = conn
-            .prepare_cached("SELECT value FROM meta WHERE key = ?1")?;
+        let mut stmt = conn.prepare_cached("SELECT value FROM meta WHERE key = ?1")?;
         let mut rows = stmt.query(rusqlite::params![key])?;
         match rows.next()? {
             None => Ok(None),
@@ -153,7 +152,13 @@ impl Db {
         let tx = conn.unchecked_transaction()?;
         for w in writes {
             match w {
-                Write::EnsureFile { id, path, size, mtime_ns, epoch } => {
+                Write::EnsureFile {
+                    id,
+                    path,
+                    size,
+                    mtime_ns,
+                    epoch,
+                } => {
                     // Purge-before-rehash: when the stored row's stat differs,
                     // its committed anchors describe content that no longer
                     // exists. Must read the old stat, so this runs before the
@@ -163,12 +168,7 @@ impl Db {
                          WHERE file_id IN (SELECT id FROM files
                                            WHERE dev = ?1 AND ino = ?2
                                              AND (size != ?3 OR mtime_ns != ?4))",
-                        rusqlite::params![
-                            id.dev as i64,
-                            id.ino as i64,
-                            *size as i64,
-                            *mtime_ns
-                        ],
+                        rusqlite::params![id.dev as i64, id.ino as i64, *size as i64, *mtime_ns],
                     )?;
                     // Upsert + run-epoch stamp in one statement. Distinct from
                     // `Db::upsert_file`, whose contract is the caller's exact
@@ -198,9 +198,18 @@ impl Db {
                     tx.prepare_cached(
                         "UPDATE files SET last_seen_run = ?3 WHERE dev = ?1 AND ino = ?2",
                     )?
-                    .execute(rusqlite::params![id.dev as i64, id.ino as i64, *epoch])?;
+                    .execute(rusqlite::params![
+                        id.dev as i64,
+                        id.ino as i64,
+                        *epoch
+                    ])?;
                 }
-                Write::Anchor { hash, id, path: _, offset } => {
+                Write::Anchor {
+                    hash,
+                    id,
+                    path: _,
+                    offset,
+                } => {
                     // `path` rides along for the caller's bookkeeping; identity
                     // resolves through `files` by (dev, ino). PK conflict on
                     // hash means someone was first: ignore.
@@ -216,10 +225,8 @@ impl Db {
                     ])?;
                 }
                 Write::FileDone { id } => {
-                    tx.prepare_cached(
-                        "UPDATE files SET status = 1 WHERE dev = ?1 AND ino = ?2",
-                    )?
-                    .execute(rusqlite::params![id.dev as i64, id.ino as i64])?;
+                    tx.prepare_cached("UPDATE files SET status = 1 WHERE dev = ?1 AND ino = ?2")?
+                        .execute(rusqlite::params![id.dev as i64, id.ino as i64])?;
                 }
                 Write::PurgeStale { epoch } => {
                     purge_stale_on(&tx, *epoch)?;
@@ -424,7 +431,7 @@ fn purge_stale_on(conn: &Connection, epoch: i64) -> rusqlite::Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, mpsc};
+    use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
     use super::*;
@@ -448,7 +455,13 @@ mod tests {
         });
         let writer = DbWriter::spawn(Arc::clone(&db), on_commit);
         let id = FileId { dev: 1, ino: 1 };
-        writer.send(Write::EnsureFile { id, path: "/a".into(), size: 10, mtime_ns: 1, epoch: 3 });
+        writer.send(Write::EnsureFile {
+            id,
+            path: "/a".into(),
+            size: 10,
+            mtime_ns: 1,
+            epoch: 3,
+        });
         writer.send(Write::FileDone { id });
         writer.flush();
         rx_done.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -462,7 +475,13 @@ mod tests {
         let db = Arc::new(db);
         let writer = DbWriter::spawn(Arc::clone(&db), Box::new(|_| {}));
         let id = FileId { dev: 1, ino: 1 };
-        writer.send(Write::EnsureFile { id, path: "/a".into(), size: 10, mtime_ns: 1, epoch: 3 });
+        writer.send(Write::EnsureFile {
+            id,
+            path: "/a".into(),
+            size: 10,
+            mtime_ns: 1,
+            epoch: 3,
+        });
         writer.send(Write::TagSeen { id, epoch: 3 });
         writer.flush();
         writer.send(Write::PurgeStale { epoch: 2 });
@@ -497,7 +516,13 @@ mod tests {
             .unwrap();
         let writer = DbWriter::spawn(Arc::clone(&db), Box::new(|_| {}));
         // Same stat, new run: status resets to 0, epoch stamped, anchor kept.
-        writer.send(Write::EnsureFile { id, path: "/a".into(), size: 10, mtime_ns: 1, epoch: 5 });
+        writer.send(Write::EnsureFile {
+            id,
+            path: "/a".into(),
+            size: 10,
+            mtime_ns: 1,
+            epoch: 5,
+        });
         writer.flush();
         let (seen, status): (i64, i64) = db
             .conn
@@ -509,7 +534,11 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!((seen, status), (5, 0), "EnsureFile stamps the run epoch and resets status");
+        assert_eq!(
+            (seen, status),
+            (5, 0),
+            "EnsureFile stamps the run epoch and resets status"
+        );
         let anchors: i64 = db
             .conn
             .lock()
@@ -518,7 +547,13 @@ mod tests {
             .unwrap();
         assert_eq!(anchors, 1, "unchanged stat keeps committed anchors");
         // Stat change: the old anchors describe content that no longer exists.
-        writer.send(Write::EnsureFile { id, path: "/a".into(), size: 20, mtime_ns: 2, epoch: 5 });
+        writer.send(Write::EnsureFile {
+            id,
+            path: "/a".into(),
+            size: 20,
+            mtime_ns: 2,
+            epoch: 5,
+        });
         writer.flush();
         let anchors: i64 = db
             .conn
@@ -526,7 +561,10 @@ mod tests {
             .unwrap()
             .query_row("SELECT COUNT(*) FROM anchors", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(anchors, 0, "a stat change purges the file's committed anchors");
+        assert_eq!(
+            anchors, 0,
+            "a stat change purges the file's committed anchors"
+        );
     }
 
     #[test]
@@ -541,21 +579,51 @@ mod tests {
         let writer = DbWriter::spawn(Arc::clone(&db), Box::new(|_| {}));
         let ida = FileId { dev: 1, ino: 1 };
         let idb = FileId { dev: 1, ino: 2 };
-        writer.send(Write::EnsureFile { id: ida, path: "/a".into(), size: 10, mtime_ns: 1, epoch: 1 });
-        writer.send(Write::Anchor { hash: 7, id: ida, path: "/a".into(), offset: 0 });
-        writer.send(Write::EnsureFile { id: idb, path: "/b".into(), size: 10, mtime_ns: 1, epoch: 1 });
-        writer.send(Write::Anchor { hash: 7, id: idb, path: "/b".into(), offset: 0 });
+        writer.send(Write::EnsureFile {
+            id: ida,
+            path: "/a".into(),
+            size: 10,
+            mtime_ns: 1,
+            epoch: 1,
+        });
+        writer.send(Write::Anchor {
+            hash: 7,
+            id: ida,
+            path: "/a".into(),
+            offset: 0,
+        });
+        writer.send(Write::EnsureFile {
+            id: idb,
+            path: "/b".into(),
+            size: 10,
+            mtime_ns: 1,
+            epoch: 1,
+        });
+        writer.send(Write::Anchor {
+            hash: 7,
+            id: idb,
+            path: "/b".into(),
+            offset: 0,
+        });
         writer.flush();
         let anchors: i64 = db
             .conn
             .lock()
             .unwrap()
-            .query_row("SELECT COUNT(*) FROM anchors WHERE hash = 7", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM anchors WHERE hash = 7", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(anchors, 2, "both occurrences of the shared hash are stored");
 
         // File b changed: its EnsureFile deletes b's occurrence only.
-        writer.send(Write::EnsureFile { id: idb, path: "/b".into(), size: 20, mtime_ns: 2, epoch: 1 });
+        writer.send(Write::EnsureFile {
+            id: idb,
+            path: "/b".into(),
+            size: 20,
+            mtime_ns: 2,
+            epoch: 1,
+        });
         writer.flush();
         let owner: i64 = db
             .conn
@@ -583,11 +651,13 @@ mod tests {
         let db = Arc::new(db);
         // A separate connection: if on_commit ran before the transaction
         // committed, the row would not be visible through it yet.
-        let reader = Mutex::new(rusqlite::Connection::open_with_flags(
-            db.path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap());
+        let reader = Mutex::new(
+            rusqlite::Connection::open_with_flags(
+                db.path(),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap(),
+        );
         let (tx, rx) = mpsc::channel();
         let on_commit = Box::new(move |batch: &[Write]| {
             if let Some(Write::EnsureFile { id, .. }) = batch.first() {
@@ -718,8 +788,7 @@ mod tests {
             "CREATE TABLE tool_rows (file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE)",
             [],
         ).unwrap();
-        conn
-            .execute("INSERT INTO tool_rows VALUES (1)", [])
+        conn.execute("INSERT INTO tool_rows VALUES (1)", [])
             .unwrap();
         drop(conn);
         assert_eq!(db.purge_stale(5).unwrap(), 1);
