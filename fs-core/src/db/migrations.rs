@@ -29,7 +29,16 @@ pub fn to_latest(conn: &mut Connection) -> Result<(), Error> {
              );",
         )
         .comment("fs-core: meta and files"),
-        // (fsdedup's anchors table lands here as step 2 in Task 4.)
+        // fsdedup: anchor index, first-wins via the hash primary key (spec §4).
+        M::up(
+            "CREATE TABLE anchors(
+                 hash    INTEGER PRIMARY KEY,
+                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                 offset  INTEGER NOT NULL
+             );
+             CREATE INDEX anchors_by_file ON anchors(file_id);",
+        )
+        .comment("fsdedup: anchors"),
     ])
     .to_latest(conn)
 }
