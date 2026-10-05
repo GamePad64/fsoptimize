@@ -1,5 +1,6 @@
 pub mod config;
 pub mod index;
+pub mod match_sql;
 pub mod pipeline;
 pub mod report;
 pub mod stage;

@@ -6,7 +6,7 @@
 //! timeout only has to cover brief overlap.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -50,6 +50,15 @@ impl Db {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Read-only use by fsdedup's SQL matcher: it derives candidate pairs
+    /// from committed anchors and never writes. Holding the guard
+    /// serializes with the writer thread, which takes the same lock for
+    /// every batch — keep it across a query, never across a blocking
+    /// operation.
+    pub fn pub_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().expect("db connection mutex poisoned")
     }
 
     pub fn lookup(&self, id: FileId) -> rusqlite::Result<Option<FileStat>> {
@@ -249,9 +258,14 @@ pub enum Write {
     /// The file was seen but is warm (no re-hash): stamp `last_seen_run`
     /// only, so the purge keeps it.
     TagSeen { id: FileId, epoch: i64 },
-    /// An anchor claim. The first committed row for a hash wins (the
-    /// primary key makes the loser's insert a no-op). `path` rides along
-    /// for the caller's bookkeeping; the SQL resolves identity through
+    /// An anchor occurrence: the block `hash` was found at `offset` of the
+    /// file (dev, ino). The primary key (hash, file_id, offset) makes a
+    /// re-anchor of the same block idempotent; ownership of a hash is the
+    /// lowest rowid — the single writer applies in submission order, so
+    /// insertion order == claim order. Every occurrence is recorded, not
+    /// only the owner's: `--dedupe-only` pairs later occurrences against
+    /// the first owner straight from these rows. `path` rides along for
+    /// the caller's bookkeeping; the SQL resolves identity through
     /// `files` by (dev, ino).
     Anchor {
         hash: u64,
@@ -511,6 +525,54 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM anchors", [], |r| r.get(0))
             .unwrap();
         assert_eq!(anchors, 0, "a stat change purges the file's committed anchors");
+    }
+
+    #[test]
+    fn purge_before_rehash_keeps_other_files_occurrences_of_a_shared_hash() {
+        // Occurrence registry (Task 8 ruling): two files claim one hash; a
+        // stat change on one must purge only ITS occurrences and leave the
+        // co-claimant's row — the hash stays usable for the SQL matcher.
+        // Under the v2 schema the second Anchor was a no-op, so this test
+        // pins the v3 primary key as much as the purge scoping.
+        let (_d, db) = db();
+        let db = Arc::new(db);
+        let writer = DbWriter::spawn(Arc::clone(&db), Box::new(|_| {}));
+        let ida = FileId { dev: 1, ino: 1 };
+        let idb = FileId { dev: 1, ino: 2 };
+        writer.send(Write::EnsureFile { id: ida, path: "/a".into(), size: 10, mtime_ns: 1, epoch: 1 });
+        writer.send(Write::Anchor { hash: 7, id: ida, path: "/a".into(), offset: 0 });
+        writer.send(Write::EnsureFile { id: idb, path: "/b".into(), size: 10, mtime_ns: 1, epoch: 1 });
+        writer.send(Write::Anchor { hash: 7, id: idb, path: "/b".into(), offset: 0 });
+        writer.flush();
+        let anchors: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM anchors WHERE hash = 7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(anchors, 2, "both occurrences of the shared hash are stored");
+
+        // File b changed: its EnsureFile deletes b's occurrence only.
+        writer.send(Write::EnsureFile { id: idb, path: "/b".into(), size: 20, mtime_ns: 2, epoch: 1 });
+        writer.flush();
+        let owner: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT f.ino FROM anchors a JOIN files f ON f.id = a.file_id
+                 WHERE a.hash = 7",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            owner, 1,
+            "the changed file's occurrence is purged, the co-claimant's survives \
+             and remains the hash's owner (lowest rowid)"
+        );
+        // The changed file's row itself is upserted, not deleted.
+        assert!(db.lookup(idb).unwrap().is_some());
     }
 
     #[test]

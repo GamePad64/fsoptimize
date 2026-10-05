@@ -36,8 +36,10 @@ use fs_core::walk::WalkEntry;
 pub struct Modes {
     /// Hash and commit anchors, but never deduplicate.
     pub scan_only: bool,
-    /// Deduplicate from already-committed anchors without a walk. Wired in
-    /// Task 8; until then `run` runs fused regardless of this flag.
+    /// Deduplicate from already-committed anchors without a walk: no walk
+    /// thread, no hashing workers — a single producer derives the pairs from
+    /// the database and feeds the same pair channel. Takes precedence over
+    /// `scan_only` (the CLI refuses the combination; Task 9).
     pub dedupe_only: bool,
 }
 
@@ -113,12 +115,7 @@ pub fn run<B: FsBackend, P: Progress>(
     stop: &AtomicBool,
     progress: &P,
 ) -> anyhow::Result<()> {
-    let (to_hash_tx, to_hash_rx) = mpsc::sync_channel::<WalkEntry>(1024);
     let (pair_tx, pair_rx) = mpsc::sync_channel::<Pair>(4096);
-
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.jobs.max(1))
-        .build()?;
 
     let planned = PlannedRanges::new();
     // The dedup context is declared before the scope: data borrowed by
@@ -134,53 +131,6 @@ pub fn run<B: FsBackend, P: Progress>(
     };
 
     std::thread::scope(|s| -> anyhow::Result<()> {
-        // --- walk: filter + tag, feeds the hashing stage -----------------
-        let w_tx = to_hash_tx.clone();
-        let walk_h = s.spawn(move || {
-            // Prune only what a COMPLETED walk disproves. An interrupted walk
-            // must not purge: the unvisited files' rows are exactly what
-            // makes the next run warm. (Per-entry errors don't stop the walk
-            // — the stream still exhausts, so pruning stays correct for
-            // them.)
-            //
-            // The purge cannot orphan a pending claim: a claim always
-            // references a file this run walked and stamped — the hashing
-            // worker sends EnsureFile before any anchor of that file, and
-            // the writer applies in FIFO order, so the row is either stamped
-            // with this epoch before the purge lands or re-inserted right
-            // after it. Should a claim still outlive its row, its
-            // `INSERT OR IGNORE ... SELECT` merely no-ops: a sparser index,
-            // never a wrong shared byte.
-            let mut completed = true;
-            for e in files {
-                if stop.load(Relaxed) {
-                    completed = false;
-                    break;
-                }
-                match walk_filter::filter(stores.db, stores.writer, stores.epoch, &e) {
-                    Ok(Decision::Hash) => {
-                        if w_tx.send(e).is_err() {
-                            completed = false;
-                            break;
-                        }
-                    }
-                    Ok(Decision::Warm) => {
-                        stats.warm_skipped.fetch_add(1, Relaxed);
-                        progress.inc(e.size);
-                    }
-                    Err(err) => {
-                        tracing::warn!(path = %e.path.display(), error = %err, "filter failed");
-                        stats.skip(SkipReason::Internal);
-                    }
-                }
-            }
-            if completed {
-                stores.writer.send(Write::PurgeStale {
-                    epoch: stores.epoch,
-                });
-            }
-        });
-
         // --- dedup stage: pair_rx -> verify/plan/execute ------------------
         // `mpsc::Receiver` is not cloneable: the workers share one receiver
         // behind a lock. The lock is held only for the `recv` itself —
@@ -219,44 +169,133 @@ pub fn run<B: FsBackend, P: Progress>(
             })
             .collect();
 
-        // Hashing ends with the walk: the receiver is exhausted when the
-        // last sender — the walk thread — dies.
-        drop(to_hash_tx);
+        // --- pair source: SQL matcher or walk + hashing --------------------
+        let source_result = if modes.dedupe_only {
+            // Dedupe-only: no walk, no hashing. The file inventory is the
+            // database's (`files` + committed `anchors`), not the filesystem's
+            // — `files` and `index` go unused. Spec §5 ties the run-epoch
+            // bump (main) and the purge to the walk: nothing was walked, so
+            // neither runs here and no row may be pruned for not being seen.
+            let tx = PairTx::new(pair_tx);
+            let producer = s.spawn(move || -> rusqlite::Result<usize> {
+                let mut sink = |p: Pair| {
+                    // After a stop the remaining pairs are worthless — drop
+                    // them instead of queueing discard work for the dedup
+                    // stage.
+                    if !stop.load(Relaxed) {
+                        stats.candidates.fetch_add(1, Relaxed);
+                        // Blocking send = backpressure; an error cannot
+                        // happen here: the receivers outlive this thread
+                        // (drain-on-stop below).
+                        let _ = tx.send(p);
+                    }
+                };
+                crate::match_sql::pairs_from_db_until(stores.db, Some(stop), &mut sink)
+            });
+            // The producer's sender drops with the thread, so the dedup
+            // workers drain the channel, then see Disconnected and exit —
+            // the same end-of-stage liveness as the hashing path.
+            match producer.join().expect("sql matcher thread") {
+                Ok(_) => Ok(()),
+                // Spec §8: SQLite failures are fatal — a broken hashfile must
+                // take the run down, never silently shorten the pair list.
+                Err(e) => Err(anyhow::anyhow!("cannot derive pairs from the hashfile: {e}")),
+            }
+        } else {
+            let (to_hash_tx, to_hash_rx) = mpsc::sync_channel::<WalkEntry>(1024);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(cfg.jobs.max(1))
+                .build()?;
 
-        // --- hashing stage (rayon): to_hash -> anchors -> pairs ----------
-        // `install`, not `spawn`: the closure borrows from `run`, while the
-        // pool's `spawn` demands `'static`. The calling thread joins the
-        // pool's work and blocks until it is done.
-        pool.install(|| {
-            let h_ctx = HashCtx {
-                backend,
-                stores,
-                cfg,
-                index,
-                stats,
-                stop,
-                progress,
-                // scan-only never constructs a pair: the sender does not
-                // exist, so there is no dedup work anywhere downstream —
-                // the dedup workers below exit on the disconnected
-                // receiver.
-                pairs: (!modes.scan_only).then(|| PairTx::new(pair_tx)),
-            };
-            to_hash_rx.into_iter().par_bridge().for_each(|w| {
-                if h_ctx.stop.load(Relaxed) {
-                    return;
+            // --- walk: filter + tag, feeds the hashing stage --------------
+            let w_tx = to_hash_tx.clone();
+            let walk_h = s.spawn(move || {
+                // Prune only what a COMPLETED walk disproves. An interrupted
+                // walk must not purge: the unvisited files' rows are exactly
+                // what makes the next run warm. (Per-entry errors don't stop
+                // the walk — the stream still exhausts, so pruning stays
+                // correct for them.)
+                //
+                // The purge cannot orphan a pending claim: a claim always
+                // references a file this run walked and stamped — the hashing
+                // worker sends EnsureFile before any anchor of that file, and
+                // the writer applies in FIFO order, so the row is either
+                // stamped with this epoch before the purge lands or
+                // re-inserted right after it. Should a claim still outlive
+                // its row, its `INSERT OR IGNORE ... SELECT` merely no-ops: a
+                // sparser index, never a wrong shared byte.
+                let mut completed = true;
+                for e in files {
+                    if stop.load(Relaxed) {
+                        completed = false;
+                        break;
+                    }
+                    match walk_filter::filter(stores.db, stores.writer, stores.epoch, &e) {
+                        Ok(Decision::Hash) => {
+                            if w_tx.send(e).is_err() {
+                                completed = false;
+                                break;
+                            }
+                        }
+                        Ok(Decision::Warm) => {
+                            stats.warm_skipped.fetch_add(1, Relaxed);
+                            progress.inc(e.size);
+                        }
+                        Err(err) => {
+                            tracing::warn!(path = %e.path.display(), error = %err, "filter failed");
+                            stats.skip(SkipReason::Internal);
+                        }
+                    }
                 }
-                if let Err(e) = hash_file(&h_ctx, w) {
-                    tracing::warn!(error = %e, "file skipped");
-                    h_ctx.stats.skip(Stats::classify(&e));
+                if completed {
+                    stores.writer.send(Write::PurgeStale {
+                        epoch: stores.epoch,
+                    });
                 }
             });
-        });
 
-        walk_h.join().expect("walk thread");
+            // Hashing ends with the walk: the receiver is exhausted when the
+            // last sender — the walk thread — dies.
+            drop(to_hash_tx);
+
+            // --- hashing stage (rayon): to_hash -> anchors -> pairs -------
+            // `install`, not `spawn`: the closure borrows from `run`, while
+            // the pool's `spawn` demands `'static`. The calling thread joins
+            // the pool's work and blocks until it is done.
+            pool.install(|| {
+                let h_ctx = HashCtx {
+                    backend,
+                    stores,
+                    cfg,
+                    index,
+                    stats,
+                    stop,
+                    progress,
+                    // scan-only never constructs a pair: the sender does not
+                    // exist, so there is no dedup work anywhere downstream —
+                    // the dedup workers below exit on the disconnected
+                    // receiver.
+                    pairs: (!modes.scan_only).then(|| PairTx::new(pair_tx)),
+                };
+                to_hash_rx.into_iter().par_bridge().for_each(|w| {
+                    if h_ctx.stop.load(Relaxed) {
+                        return;
+                    }
+                    if let Err(e) = hash_file(&h_ctx, w) {
+                        tracing::warn!(error = %e, "file skipped");
+                        h_ctx.stats.skip(Stats::classify(&e));
+                    }
+                });
+            });
+
+            walk_h.join().expect("walk thread");
+            Ok(())
+        };
+
         for h in dedup_hs {
             h.join().expect("dedup worker");
         }
+        source_result?;
         // Durability: anchors and row stamps are committed — and the pinned
         // eviction closure has run over them — before the run reports
         // success.
@@ -1052,6 +1091,92 @@ mod tests {
 
         assert!(be.ops().is_empty(), "scan-only must not dedup");
         assert!(stats.anchors.load(Relaxed) > 0, "anchors must be committed");
+    }
+
+    /// Three identical files. Route A: one fused run. Route B: scan-only
+    /// (anchors committed, nothing deduplicated) followed by dedupe-only
+    /// (pairs derived from the committed anchors). The SQL matcher must
+    /// reconstruct the same pairs, so both routes converge on the same
+    /// number of dedup operations and the same savings. The `SqliteIndex` is
+    /// load-bearing here: unlike the `MemoryIndex` it commits anchor rows —
+    /// the matcher's only input.
+    #[test]
+    fn dedupe_only_matches_fused_outcome() {
+        let data_len = 32 * BS as usize;
+        let three_files = || {
+            let data = pattern(1, data_len);
+            let be = FakeBackend::new();
+            for (i, p) in ["/a", "/b", "/c"].iter().enumerate() {
+                be.add_file(*p, data.clone(), FileId { dev: 1, ino: i as u64 + 1 });
+            }
+            be
+        };
+
+        // Route A: fused.
+        let be = three_files();
+        let r = rig();
+        let fused = {
+            let stats = Stats::new();
+            let stop = AtomicBool::new(false);
+            let ix = SqliteIndex::new(
+                Arc::clone(&r.db),
+                Arc::clone(&r.writer),
+                Arc::clone(&r.pending),
+            )
+            .unwrap();
+            let cands = candidates(&be, &[("/a", 1), ("/b", 2), ("/c", 3)]);
+            drive(&be, &r, &cfg(false), &Modes::default(), &ix, cands, &stats, &stop);
+            (be.ops().len(), stats.dedups.load(Relaxed), stats.bytes_saved.load(Relaxed))
+        };
+        assert_eq!(fused.0, 2, "fused: one op per non-owner file");
+        assert_eq!(fused.2, 2 * data_len as u64, "fused savings");
+
+        // Route B: scan-only, then dedupe-only over the same hashfile. The
+        // empty walk input is the point: nothing is hashed, pairs come from
+        // the database.
+        let be = three_files();
+        let r = rig();
+        let phased = {
+            let stats = Stats::new();
+            let stop = AtomicBool::new(false);
+            let ix = SqliteIndex::new(
+                Arc::clone(&r.db),
+                Arc::clone(&r.writer),
+                Arc::clone(&r.pending),
+            )
+            .unwrap();
+            let cands = candidates(&be, &[("/a", 1), ("/b", 2), ("/c", 3)]);
+            drive(
+                &be,
+                &r,
+                &cfg(false),
+                &Modes {
+                    scan_only: true,
+                    ..Modes::default()
+                },
+                &ix,
+                cands,
+                &stats,
+                &stop,
+            );
+            assert!(be.ops().is_empty(), "scan-only must not dedup");
+            drive(
+                &be,
+                &r,
+                &cfg(false),
+                &Modes {
+                    dedupe_only: true,
+                    ..Modes::default()
+                },
+                &ix,
+                Vec::new(),
+                &stats,
+                &stop,
+            );
+            (be.ops().len(), stats.dedups.load(Relaxed), stats.bytes_saved.load(Relaxed))
+        };
+
+        assert_eq!(fused, phased, "scan-only + dedupe-only must equal one fused run");
     }
 
     /// Backend double: the very first `read_at` arms the stop flag,

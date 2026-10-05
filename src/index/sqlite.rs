@@ -1,10 +1,16 @@
 //! SQLite-backed anchor index with a pending window.
 //!
-//! A hash has exactly one owner, decided before any commit lands: claims go
-//! into `pending` (shared across worker threads) and are queued to the
-//! single writer thread, whose `on_commit` callback evicts entries as their
-//! rows land. Reads run on per-thread read-only connections; WAL lets them
-//! run beside the writer without locks.
+//! Ownership of a hash is decided before any commit lands: claims go into
+//! `pending` (shared across worker threads) and are queued to the single
+//! writer thread, whose `on_commit` callback evicts entries as their rows
+//! land. Every claim is recorded, not only the owner's: the anchors table
+//! is an occurrence registry (one row per hash, file, offset), because
+//! `--dedupe-only` pairs later occurrences against the first owner straight
+//! from committed rows. Committed ownership is the lowest rowid per hash —
+//! the writer applies in submission order, so rowid order == claim order,
+//! and the pending window's decision is what the database shows. Reads run
+//! on per-thread read-only connections; WAL lets them run beside the writer
+//! without locks.
 //!
 //! Database errors are fatal here. `insert_or_get` returning `None` means
 //! "you own this hash" upstream, so a broken database must never masquerade
@@ -90,15 +96,24 @@ impl SqliteIndex {
         })
     }
 
-    /// Returns the committed owner of `hash`, if any. Errors are fatal:
-    /// `None` is a meaningful answer ("no committed owner"), so a failed
-    /// query must panic with context instead of producing one.
+    /// Returns the committed owner of `hash`, if any. The owner is the row
+    /// with the lowest rowid: the writer is single-threaded FIFO, so rowid
+    /// order == commit order == claim order, which keeps the answer
+    /// deterministic even when several files' occurrences of the hash are
+    /// committed. Cross-run shifts are acceptable by design — a re-hashed
+    /// file's occurrences get fresh rowids, so "the owner" is just *a* file
+    /// that verifiably holds this content, never an identity guarantee.
+    /// Errors are fatal: `None` is a meaningful answer ("no committed
+    /// owner"), so a failed query must panic with context instead of
+    /// producing one.
     fn lookup_committed(&self, hash: u64) -> Option<Location> {
         match self.readers.with_reader(|conn| {
             conn.query_row(
                 "SELECT f.dev, f.ino, f.path, a.offset
                  FROM anchors a JOIN files f ON f.id = a.file_id
-                 WHERE a.hash = ?1",
+                 WHERE a.hash = ?1
+                 ORDER BY a.rowid
+                 LIMIT 1",
                 rusqlite::params![hash as i64],
                 |r| {
                     Ok(Location {
@@ -139,22 +154,34 @@ impl Index for SqliteIndex {
             }
             Entry::Vacant(e) => {
                 e.insert(loc.clone());
-                // Committed row check AFTER taking the pending slot: if a
-                // commit lands between the SELECT and now, the INSERT OR
-                // IGNORE at the writer keeps exactly one committed owner
-                // (documented residual race, same class as
-                // dedup_race_with_multiple_jobs_stays_bounded).
-                if let Some(prev) = self.lookup_committed(hash) {
-                    self.pending.remove(&hash);
-                    return Some(prev);
-                }
+                // Committed row check AFTER taking the pending slot but
+                // BEFORE the send: if our own row could commit first, this
+                // lookup would answer with our own location and a legitimate
+                // ownership would read as a pair against ourselves. If
+                // another file's owner row lands between the check and our
+                // send, the FIFO write order still puts our rowid after the
+                // owner's — ownership does not move (same residual-race
+                // class as dedup_race_with_multiple_jobs_stays_bounded).
+                let committed = self.lookup_committed(hash);
+                // Every claim is recorded, not only the owner's: dedupe-only
+                // pairs later occurrences against the first owner, which
+                // needs their rows. The writer's INSERT OR IGNORE keys by
+                // (hash, file_id, offset), so a re-hash stays idempotent.
                 self.writer.send(Write::Anchor {
                     hash,
                     id: loc.file.id,
                     path: loc.file.path.to_string_lossy().into_owned(),
                     offset: loc.offset,
                 });
-                None
+                match committed {
+                    // The committed owner keeps the hash; this claim stays
+                    // recorded as a mere occurrence.
+                    Some(prev) => {
+                        self.pending.remove(&hash);
+                        Some(prev)
+                    }
+                    None => None,
+                }
             }
         }
     }
@@ -329,6 +356,38 @@ mod tests {
         let prev = v.ix.insert_or_get(77, loc(1, 2, 0)).unwrap();
         assert_eq!(prev.file.id.ino, 1);
         v.w.flush();
+    }
+
+    #[test]
+    fn a_losers_occurrence_is_recorded_for_the_sql_matcher() {
+        // Task 8 ruling: the index records every anchor claim, not only the
+        // owner's — `--dedupe-only` pairs later occurrences against the
+        // first owner straight from committed rows, which needs those rows
+        // to exist. Committed ownership stays with the lowest rowid.
+        let (_d, db, v) = idx_v2();
+        assert!(v.ix.insert_or_get(42, loc(1, 1, 0)).is_none());
+        v.w.flush(); // the owner's row is committed
+        let prev = v.ix.insert_or_get(42, loc(1, 2, 8192)).unwrap();
+        assert_eq!(prev.file.id.ino, 1, "the committed owner keeps the hash");
+        v.w.flush();
+
+        let conn = db.pub_conn();
+        let inos: Vec<i64> = conn
+            .prepare(
+                "SELECT f.ino FROM anchors a JOIN files f ON f.id = a.file_id
+                 WHERE a.hash = 42 ORDER BY a.rowid",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            inos,
+            vec![1, 2],
+            "the loser's occurrence is stored after the owner's, in claim order"
+        );
     }
 
     #[test]

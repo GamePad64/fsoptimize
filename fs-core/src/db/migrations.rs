@@ -39,6 +39,29 @@ pub fn to_latest(conn: &mut Connection) -> Result<(), Error> {
              CREATE INDEX anchors_by_file ON anchors(file_id);",
         )
         .comment("fsdedup: anchors"),
+        // fsdedup (Task 8, lead ruling on the plan defect): anchors become an
+        // occurrence registry — one row per (hash, file, offset) — so the
+        // --dedupe-only SQL matcher can pair every later occurrence of a
+        // hash against its first committed owner. The v2 table kept one row
+        // per hash (loser claims never even reached the writer), which made
+        // `GROUP BY hash HAVING COUNT(*) > 1` permanently empty. Ownership
+        // is the lowest rowid per hash: the writer is single-threaded FIFO,
+        // so insertion order == commit order == claim order. Rebuilding
+        // preserves relative insertion order, hence every v2 owner.
+        M::up(
+            "CREATE TABLE anchors_v3(
+                 hash    INTEGER NOT NULL,
+                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                 offset  INTEGER NOT NULL,
+                 PRIMARY KEY(hash, file_id, offset)
+             );
+             INSERT INTO anchors_v3(hash, file_id, offset)
+                 SELECT hash, file_id, offset FROM anchors;
+             DROP TABLE anchors;
+             ALTER TABLE anchors_v3 RENAME TO anchors;
+             CREATE INDEX anchors_by_file ON anchors(file_id);",
+        )
+        .comment("fsdedup: anchors as an occurrence registry (dedupe-only)"),
     ])
     .to_latest(conn)
 }
