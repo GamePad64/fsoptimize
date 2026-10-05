@@ -42,3 +42,12 @@ pub struct Match {
     pub dst: Location,
     pub len: u64,
 }
+
+/// Dedup candidate: the anchor block `dst` has an earlier owner `src`. The
+/// conveyor hands such pairs from the hashing stage to the dedup stage;
+/// confirming the match is the receiver's job.
+#[derive(Debug, Clone)]
+pub struct Pair {
+    pub src: Location,
+    pub dst: Location,
+}

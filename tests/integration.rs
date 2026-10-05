@@ -1,16 +1,22 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::os::linux::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 
+use dashmap::DashMap;
+use fs_core::db::{Db, DbWriter, Write as DbWrite};
 use fsdedup::config::Config;
 use fsdedup::fs::linux::LinuxBackend;
 use fsdedup::fs::probe::probe;
 use fsdedup::fs::{Capabilities, Extent, FsBackend};
-use fsdedup::pipeline;
+use fsdedup::index::memory::MemoryIndex;
+use fsdedup::pipeline::{self, CapsCache, Modes, Stores};
 use fsdedup::report::Stats;
-use fsdedup::stage::walk::{self, WalkEntry, WalkParams};
+use fsdedup::stage::walk::{self, WalkParams};
+use fsdedup::types::Location;
 
 fn test_root() -> PathBuf {
     std::env::var("FSDEDUP_TEST_DIR")
@@ -125,15 +131,59 @@ fn cfg(dir: &Path, dry_run: bool, min_match: u64) -> Config {
 }
 
 fn run(dir: &Path, cfg: &Config, caps: &Capabilities) -> Stats {
+    // Per-run conveyor rig: temp Db + writer with the pinned eviction
+    // closure (Task 5: committed anchor hashes leave the pending window,
+    // strictly after the commit) + in-memory index — the same shape main
+    // builds, except the index implementation. A fresh database per call
+    // keeps every scenario below measuring the real hashing/dedup path,
+    // not the warm shortcut of a shared hashfile.
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Db::open(&db_dir.path().join("h.db")).unwrap());
+    let epoch = db.run_epoch_bump().unwrap();
+    let pending: Arc<DashMap<u64, Location>> = Arc::new(DashMap::new());
+    let for_writer = Arc::clone(&pending);
+    let writer = DbWriter::spawn(
+        Arc::clone(&db),
+        Box::new(move |batch: &[DbWrite]| {
+            for msg in batch {
+                if let DbWrite::Anchor { hash, .. } = msg {
+                    for_writer.remove(hash);
+                }
+            }
+        }),
+    );
+    let stores = Stores {
+        db: &db,
+        writer: &writer,
+        epoch,
+    };
+
+    // The scenario directory's device is seeded from the caller's probe:
+    // `CapsCache` must never reach a real re-probe.
+    let dev = std::fs::metadata(dir).unwrap().st_dev();
+    let caps_cache = Arc::new(CapsCache::new(HashMap::from([(dev, *caps)])));
+
     let wp = WalkParams {
         excludes: walk::build_globset(&[]).unwrap(),
         one_file_system: false,
         min_size: cfg.min_match,
     };
-    let candidates: Vec<WalkEntry> = walk::WalkStream::new(&[dir.to_path_buf()], &wp).collect();
     let stats = Stats::new();
     let stop = AtomicBool::new(false);
-    pipeline::run(&LinuxBackend, cfg, caps, &candidates, &stats, &stop, &()).unwrap();
+    let index = MemoryIndex::new();
+    pipeline::run(
+        &LinuxBackend,
+        &stores,
+        cfg,
+        &Modes::default(),
+        caps_cache,
+        walk::WalkStream::new(&[dir.to_path_buf()], &wp),
+        &index,
+        &stats,
+        &stop,
+        &(),
+    )
+    .unwrap();
     stats
 }
 

@@ -53,6 +53,10 @@ pub struct Stats {
     pub already_shared: AtomicU64,
     pub dedups: AtomicU64,
     pub bytes_saved: AtomicU64,
+    /// Files the incremental filter classified as warm: the hashfile stat
+    /// matched, the content was not re-read, the committed anchors were
+    /// kept. The report line lands in Task 9.
+    pub warm_skipped: AtomicU64,
     skips: Mutex<BTreeMap<SkipReason, u64>>,
 }
 

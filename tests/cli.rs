@@ -73,7 +73,7 @@ fn dry_run_reports_savings_without_touching_files() {
 
     let assert = Command::cargo_bin("fsdedup")
         .unwrap()
-        .args(["scan", "--dry-run"])
+        .args(["scan", "--dry-run", "--jobs", "1"])
         .arg(dir.path())
         .assert()
         .success()
@@ -87,6 +87,15 @@ fn dry_run_reports_savings_without_touching_files() {
     // with period 251, and gcd(4096, 251) == 1, so 4096-byte blocks recur
     // *within* each 4 MiB file too — not only across the two identical
     // files — and those intra-file repeats get deduplicated as well.
+    //
+    // jobs = 1: exact figure requires a deterministic claim order. The
+    // conveyor hashes files in parallel without stalling on dedup, so at
+    // higher jobs two identical files can split hash ownership and dedup
+    // each other in both directions — every byte of both files ends up
+    // covered once per file, and the figure drifts (7.0 → 8.0 and friends).
+    // The figure here tests match *discovery*, not the scheduler; same
+    // reasoning as `dry_run_prediction_matches_the_real_run` and
+    // `dedup_race_with_multiple_jobs_stays_bounded` in the suites above.
     let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
     assert_eq!(report_value(&stdout, "would free:"), "7.0 MiB");
 
@@ -147,7 +156,7 @@ fn real_run_deduplicates_and_keeps_content_intact() {
 
     let assert = Command::cargo_bin("fsdedup")
         .unwrap()
-        .arg("scan")
+        .args(["scan", "--jobs", "1"])
         .arg(dir.path())
         .assert()
         .success()
@@ -155,6 +164,10 @@ fn real_run_deduplicates_and_keeps_content_intact() {
 
     // Same reasoning as the dry-run test above: pin the actual figure, not
     // just the label, so a silent zero-matches regression can't pass.
+    // jobs = 1 for the same reason as there: the exact figure is only
+    // deterministic when one worker claims hashes in walk order — with
+    // parallel hashing, two identical files can split ownership and dedup
+    // each other in both directions, double-counting per-file coverage.
     let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
     assert_eq!(report_value(&stdout, "freed:"), "7.0 MiB");
 

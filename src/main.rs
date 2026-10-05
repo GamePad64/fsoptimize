@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::os::linux::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -5,15 +7,19 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context};
 use clap::{Args, Parser, Subcommand};
+use dashmap::DashMap;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use fsdedup::config::{parse_size, Config};
+use fs_core::db::{Db, DbWriter, Write};
 use fs_core::fs::linux::LinuxBackend;
 use fs_core::fs::probe::probe;
 use fs_core::fs::Capabilities;
-use fsdedup::pipeline;
+use fs_core::walk::{self, WalkParams};
+use fsdedup::config::{parse_size, Config};
+use fsdedup::index::sqlite::SqliteIndex;
+use fsdedup::pipeline::{self, CapsCache, Modes, Stores};
 use fsdedup::report::{format_bytes, Progress, Stats};
-use fs_core::walk::{self, WalkEntry, WalkParams};
+use fsdedup::types::Location;
 
 #[derive(Parser)]
 #[command(
@@ -172,32 +178,98 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
         one_file_system: cfg.one_file_system,
         min_size: cfg.min_match,
     };
-    // Until the conveyor lands (Task 7), the pipeline still takes a whole
-    // slice, so collect the stream into a Vec: behavior and the progress-bar
-    // total stay identical. `by_ref` keeps the stream alive for `stats()`.
+    // Streaming: the conveyor consumes the walk as it discovers files, no
+    // intermediate vector. `run` gets `&mut stream` (an Iterator), so the
+    // stream — and its walk statistics — stay alive here for the report.
     let mut stream = walk::WalkStream::new(&cfg.roots, &wp);
-    let candidates: Vec<WalkEntry> = stream.by_ref().collect();
-    let wstats = stream.stats().clone();
-    let total: u64 = candidates.iter().map(|c| c.size).sum();
-    tracing::info!(files = candidates.len(), bytes = total, "walk complete");
+
+    // Until Task 9 wires `--hashfile`, the hashfile is a temp file deleted
+    // at exit: every run goes through the real database path already, the
+    // file just does not outlive the process.
+    let dbfile = tempfile::NamedTempFile::new().context("cannot create a temporary hashfile")?;
+    let db = Arc::new(Db::open(dbfile.path()).context("cannot open the hashfile database")?);
+    let epoch = db.run_epoch_bump().context("cannot stamp the run epoch")?;
+
+    // The pinned eviction closure (Task 5): as each batch commits, every
+    // Anchor hash it contains leaves the pending window — strictly after
+    // the commit landed, never before.
+    let pending: Arc<DashMap<u64, Location>> = Arc::new(DashMap::new());
+    let pending_for_writer = Arc::clone(&pending);
+    let writer = DbWriter::spawn(
+        Arc::clone(&db),
+        Box::new(move |batch: &[Write]| {
+            for msg in batch {
+                if let Write::Anchor { hash, .. } = msg {
+                    pending_for_writer.remove(hash);
+                }
+            }
+        }),
+    );
+    let index = SqliteIndex::new(Arc::clone(&db), Arc::clone(&writer), pending)
+        .context("cannot open the anchor index")?;
+
+    // The roots are probed already: seed their devices so the dedup stage
+    // does not re-probe them. Other devices (a file that crossed a
+    // filesystem boundary) are probed lazily inside the conveyor.
+    let mut seeded = HashMap::new();
+    for root in &cfg.roots {
+        if let Ok(md) = std::fs::metadata(root) {
+            seeded.insert(md.st_dev(), caps);
+        }
+    }
+    let caps_cache = Arc::new(CapsCache::new(seeded));
 
     let stats = Stats::new();
     let backend = LinuxBackend;
+    let modes = Modes {
+        scan_only: false,
+        dedupe_only: false,
+    };
+    let stores = Stores {
+        db: &db,
+        writer: &writer,
+        epoch,
+    };
 
-    if args.no_progress || total == 0 {
-        pipeline::run(&backend, &cfg, &caps, &candidates, &stats, &stop, &())?;
+    if args.no_progress {
+        pipeline::run(
+            &backend,
+            &stores,
+            &cfg,
+            &modes,
+            caps_cache,
+            &mut stream,
+            &index,
+            &stats,
+            &stop,
+            &(),
+        )?;
     } else {
-        let bar = ProgressBar::new(total);
+        // The walk is streaming, so the total byte count is unknown up
+        // front — a byte counter on a spinner instead of a progress bar
+        // (spec §3).
+        let bar = ProgressBar::new_spinner();
         bar.set_style(
-            ProgressStyle::with_template(
-                "{bar:40} {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta})",
-            )
-            .expect("static template is valid"),
+            ProgressStyle::with_template("{spinner:.green} {bytes} ({bytes_per_sec})")
+                .expect("static template is valid"),
         );
         let p = Bar(bar);
-        pipeline::run(&backend, &cfg, &caps, &candidates, &stats, &stop, &p)?;
+        pipeline::run(
+            &backend,
+            &stores,
+            &cfg,
+            &modes,
+            caps_cache,
+            &mut stream,
+            &index,
+            &stats,
+            &stop,
+            &p,
+        )?;
         p.0.finish_and_clear();
     }
+
+    let wstats = stream.stats().clone();
 
     print!("{}", stats.render(cfg.dry_run));
     if wstats.errors > 0 {

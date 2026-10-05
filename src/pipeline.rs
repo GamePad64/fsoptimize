@@ -1,94 +1,298 @@
-use std::collections::{HashMap, HashSet};
+//! The conveyor: three stages joined by bounded channels.
+//!
+//! A plain walk thread filters and tags each discovered file and hands the
+//! ones needing a hash to a rayon pool (`to_hash`); hashing workers turn
+//! files into anchor claims against the index and hand candidate pairs to
+//! dedup workers (`pairs`); dedup workers verify, plan and execute. Every
+//! hand-off is a bounded channel: the bound *is* the backpressure, no stage
+//! can outrun the next one into unbounded RAM.
+//!
+//! The stages in `crate::stage` still know nothing about this module — all
+//! orchestration, the database funnel (`Stores`) and the stop protocol live
+//! here.
+
+use std::collections::HashMap;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Mutex};
 
 use rayon::prelude::*;
 
 use crate::config::Config;
-use fs_core::fs::{Capabilities, Extent, FsBackend};
-use crate::index::memory::MemoryIndex;
 use crate::index::Index;
 use crate::report::{Progress, SkipReason, Stats};
 use crate::stage::dedup::{self, DedupParams, PlannedRanges};
 use crate::stage::hash::{self, HashParams};
 use crate::stage::matcher::{self, MatchParams};
+use crate::types::{FileRef, Pair};
+use crate::walk_filter::{self, Decision};
+use fs_core::db::{Db, DbWriter, Write};
+use fs_core::fs::{Capabilities, FsBackend};
 use fs_core::walk::WalkEntry;
-use crate::types::{FileRef, Location};
 
-/// Вариант A: параллелизм по файлам, дедуп выполняется на месте.
+/// Run modes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Modes {
+    /// Hash and commit anchors, but never deduplicate.
+    pub scan_only: bool,
+    /// Deduplicate from already-committed anchors without a walk. Wired in
+    /// Task 8; until then `run` runs fused regardless of this flag.
+    pub dedupe_only: bool,
+}
+
+/// Everything the stages need to touch the database. Built by the caller
+/// (`main`/tests): `writer` is the single funnel for every row write, `db`
+/// serves the filter's lookups, `epoch` tags this run.
+pub struct Stores<'a> {
+    pub db: &'a Db,
+    pub writer: &'a DbWriter,
+    pub epoch: i64,
+}
+
+/// Filesystem capabilities per device.
 ///
-/// Стадии в `crate::stage` ничего не знают об этом модуле — вся оркестрация
-/// сосредоточена здесь, чтобы переход на акторный конвейер потребовал
-/// переписать только этот файл.
+/// The caller seeds the roots' devices up front (`main` probes them before
+/// the conveyor starts); a file that crossed onto another filesystem with
+/// `one_file_system` off is probed lazily on the first dedup attempt against
+/// it — and cached by `dev`.
+pub struct CapsCache {
+    inner: Mutex<HashMap<u64, Capabilities>>,
+}
+
+impl CapsCache {
+    pub fn new(seeded: HashMap<u64, Capabilities>) -> Self {
+        Self {
+            inner: Mutex::new(seeded),
+        }
+    }
+
+    /// Only successful probes are cached: a failure is often specific to a
+    /// directory (permissions), not to the whole device, and must not
+    /// poison the device's cache entry. The error goes to the caller and
+    /// lands in the regular skip accounting.
+    pub fn get(&self, dev: u64, dir: &Path) -> io::Result<Capabilities> {
+        if let Some(c) = self.inner.lock().unwrap().get(&dev) {
+            return Ok(*c);
+        }
+        // Probe without holding the lock: it creates a temp file and issues
+        // an ioctl, and another worker may be asking about a different
+        // device meanwhile. The race simply probes twice.
+        let caps = fs_core::fs::probe::probe(dir)?;
+        self.inner.lock().unwrap().entry(dev).or_insert(caps);
+        Ok(caps)
+    }
+}
+
+/// `SyncSender` is `!Sync`, but the hashing pool shares one sender across
+/// its workers (`par_bridge` requires the shared closure to be `Sync`). The
+/// lock is uncontended in the common case; when the channel fills, it
+/// becomes the queue of blocked senders — sender-side backpressure.
+struct PairTx(Mutex<mpsc::SyncSender<Pair>>);
+
+impl PairTx {
+    fn new(tx: mpsc::SyncSender<Pair>) -> Self {
+        Self(Mutex::new(tx))
+    }
+
+    fn send(&self, p: Pair) -> Result<(), mpsc::SendError<Pair>> {
+        self.0.lock().expect("pair channel mutex poisoned").send(p)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run<B: FsBackend, P: Progress>(
     backend: &B,
+    stores: &Stores,
     cfg: &Config,
-    caps: &Capabilities,
-    candidates: &[WalkEntry],
+    modes: &Modes,
+    caps: Arc<CapsCache>,
+    files: impl Iterator<Item = WalkEntry> + Send,
+    index: &dyn Index,
     stats: &Stats,
     stop: &AtomicBool,
     progress: &P,
 ) -> anyhow::Result<()> {
-    // Дедуп между устройствами невозможен, поэтому индекс — свой на каждое.
-    let devs: HashSet<u64> = candidates.iter().map(|c| c.id.dev).collect();
-    let indices: HashMap<u64, MemoryIndex> =
-        devs.into_iter().map(|d| (d, MemoryIndex::new())).collect();
-    let planned = PlannedRanges::new();
-
-    let ctx = Ctx {
-        backend,
-        cfg,
-        caps,
-        stats,
-        stop,
-        progress,
-        indices: &indices,
-        planned: &planned,
-    };
+    let (to_hash_tx, to_hash_rx) = mpsc::sync_channel::<WalkEntry>(1024);
+    let (pair_tx, pair_rx) = mpsc::sync_channel::<Pair>(4096);
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(cfg.jobs.max(1))
         .build()?;
 
-    pool.install(|| {
-        candidates.par_iter().for_each(|c| {
-            if ctx.stop.load(Relaxed) {
-                return;
+    let planned = PlannedRanges::new();
+    // The dedup context is declared before the scope: data borrowed by
+    // scoped threads must outlive the scope itself, not just the closure
+    // body.
+    let d_ctx = DedupCtx {
+        backend,
+        cfg,
+        caps: &caps,
+        stats,
+        stop,
+        planned: &planned,
+    };
+
+    std::thread::scope(|s| -> anyhow::Result<()> {
+        // --- walk: filter + tag, feeds the hashing stage -----------------
+        let w_tx = to_hash_tx.clone();
+        let walk_h = s.spawn(move || {
+            // Prune only what a COMPLETED walk disproves. An interrupted walk
+            // must not purge: the unvisited files' rows are exactly what
+            // makes the next run warm. (Per-entry errors don't stop the walk
+            // — the stream still exhausts, so pruning stays correct for
+            // them.)
+            //
+            // The purge cannot orphan a pending claim: a claim always
+            // references a file this run walked and stamped — the hashing
+            // worker sends EnsureFile before any anchor of that file, and
+            // the writer applies in FIFO order, so the row is either stamped
+            // with this epoch before the purge lands or re-inserted right
+            // after it. Should a claim still outlive its row, its
+            // `INSERT OR IGNORE ... SELECT` merely no-ops: a sparser index,
+            // never a wrong shared byte.
+            let mut completed = true;
+            for e in files {
+                if stop.load(Relaxed) {
+                    completed = false;
+                    break;
+                }
+                match walk_filter::filter(stores.db, stores.writer, stores.epoch, &e) {
+                    Ok(Decision::Hash) => {
+                        if w_tx.send(e).is_err() {
+                            completed = false;
+                            break;
+                        }
+                    }
+                    Ok(Decision::Warm) => {
+                        stats.warm_skipped.fetch_add(1, Relaxed);
+                        progress.inc(e.size);
+                    }
+                    Err(err) => {
+                        tracing::warn!(path = %e.path.display(), error = %err, "filter failed");
+                        stats.skip(SkipReason::Internal);
+                    }
+                }
             }
-            if let Err(e) = process_file(&ctx, c) {
-                tracing::warn!(path = %c.path.display(), error = %e, "file skipped");
-                ctx.stats.skip(Stats::classify(&e));
+            if completed {
+                stores.writer.send(Write::PurgeStale {
+                    epoch: stores.epoch,
+                });
             }
         });
-    });
 
-    Ok(())
+        // --- dedup stage: pair_rx -> verify/plan/execute ------------------
+        // `mpsc::Receiver` is not cloneable: the workers share one receiver
+        // behind a lock. The lock is held only for the `recv` itself —
+        // while a worker processes a pair, the receiver stays free for the
+        // others.
+        let pair_rx = Arc::new(Mutex::new(pair_rx));
+        // Task 9 splits this off as `--dedup-jobs`; until then the dedup
+        // stage is sized like the hashing stage.
+        let dedup_hs: Vec<_> = (0..cfg.jobs.max(1))
+            .map(|_| {
+                let rx = Arc::clone(&pair_rx);
+                let ctx = &d_ctx;
+                s.spawn(move || loop {
+                    let p = match rx.lock().expect("pair channel mutex poisoned").recv() {
+                        Ok(p) => p,
+                        Err(_) => break, // senders are gone
+                    };
+                    if ctx.stop.load(Relaxed) {
+                        break;
+                    }
+                    if let Err(e) = try_dedup(ctx, &p) {
+                        tracing::warn!(error = %e, "dedup attempt failed");
+                        ctx.stats.skip(Stats::classify(&e));
+                    }
+                })
+            })
+            .collect();
+
+        // Hashing ends with the walk: the receiver is exhausted when the
+        // last sender — the walk thread — dies.
+        drop(to_hash_tx);
+
+        // --- hashing stage (rayon): to_hash -> anchors -> pairs ----------
+        // `install`, not `spawn`: the closure borrows from `run`, while the
+        // pool's `spawn` demands `'static`. The calling thread joins the
+        // pool's work and blocks until it is done.
+        pool.install(|| {
+            let h_ctx = HashCtx {
+                backend,
+                stores,
+                cfg,
+                index,
+                stats,
+                stop,
+                progress,
+                // scan-only never constructs a pair: the sender does not
+                // exist, so there is no dedup work anywhere downstream —
+                // the dedup workers below exit on the disconnected
+                // receiver.
+                pairs: (!modes.scan_only).then(|| PairTx::new(pair_tx)),
+            };
+            to_hash_rx.into_iter().par_bridge().for_each(|w| {
+                if h_ctx.stop.load(Relaxed) {
+                    return;
+                }
+                if let Err(e) = hash_file(&h_ctx, w) {
+                    tracing::warn!(error = %e, "file skipped");
+                    h_ctx.stats.skip(Stats::classify(&e));
+                }
+            });
+        });
+
+        walk_h.join().expect("walk thread");
+        for h in dedup_hs {
+            h.join().expect("dedup worker");
+        }
+        // Durability: anchors and row stamps are committed — and the pinned
+        // eviction closure has run over them — before the run reports
+        // success.
+        stores.writer.flush();
+        Ok(())
+    })
 }
 
-struct Ctx<'a, B: FsBackend, P: Progress> {
+struct HashCtx<'a, B: FsBackend, P: Progress> {
     backend: &'a B,
+    stores: &'a Stores<'a>,
     cfg: &'a Config,
-    caps: &'a Capabilities,
+    index: &'a dyn Index,
     stats: &'a Stats,
     stop: &'a AtomicBool,
     progress: &'a P,
-    indices: &'a HashMap<u64, MemoryIndex>,
-    planned: &'a PlannedRanges,
+    pairs: Option<PairTx>,
 }
 
-fn process_file<B: FsBackend, P: Progress>(ctx: &Ctx<'_, B, P>, c: &WalkEntry) -> io::Result<()> {
-    let h = ctx.backend.open_ro(&c.path)?;
+/// Hashes one file: the same order of guarantees as the old `process_file`
+/// — open, `FileId` check, extents, anchors, per-anchor `insert_or_get`,
+/// pair or drop, progress/stats, `EnsureFile` and `FileDone`.
+fn hash_file<B: FsBackend, P: Progress>(ctx: &HashCtx<B, P>, w: WalkEntry) -> io::Result<()> {
+    let h = ctx.backend.open_ro(&w.path)?;
 
     // Между обходом и открытием файл могли переименовать или подменить.
     // Путь ненадёжен, идентичность проверяем по dev/ino.
-    if ctx.backend.file_id(&h)? != c.id {
+    if ctx.backend.file_id(&h)? != w.id {
         ctx.stats.skip(SkipReason::Changed);
         return Ok(());
     }
 
     let size = ctx.backend.size(&h)?;
     let extents = ctx.backend.extents(&h)?;
-    let file = FileRef::new(c.id, c.path.clone());
+    let file = FileRef::new(w.id, w.path.clone());
+
+    // New files get their row here (the filter sent EnsureFile only for
+    // changed ones; for those this is an idempotent re-stamp of the same
+    // stat).
+    ctx.stores.writer.send(Write::EnsureFile {
+        id: w.id,
+        path: w.path.to_string_lossy().into_owned(),
+        size,
+        mtime_ns: w.mtime_ns,
+        epoch: ctx.stores.epoch,
+    });
 
     let hp = HashParams {
         block_size: ctx.cfg.block_size,
@@ -96,54 +300,88 @@ fn process_file<B: FsBackend, P: Progress>(ctx: &Ctx<'_, B, P>, c: &WalkEntry) -
     };
     let found = hash::anchors(ctx.backend, &h, &file, &extents, size, &hp)?;
 
+    // A stop that arrived while reading must not present the file as
+    // scanned-and-done: nothing is counted and no FileDone is sent, so the
+    // row stays at status 0 and the next run re-hashes it (its committed
+    // anchors survive — the stat is unchanged). Pin:
+    // stop_set_during_hashing_stops_before_run_completes.
+    if ctx.stop.load(Relaxed) {
+        return Ok(());
+    }
+
     ctx.stats.files_scanned.fetch_add(1, Relaxed);
     ctx.stats.bytes_scanned.fetch_add(size, Relaxed);
     ctx.stats.anchors.fetch_add(found.len() as u64, Relaxed);
     ctx.progress.inc(size);
 
-    let index = &ctx.indices[&c.id.dev];
-
     for anchor in found {
+        // Review Focus #1: per-anchor stop check — hashing one file must not
+        // run minutes past the Ctrl-C.
         if ctx.stop.load(Relaxed) {
-            break;
+            return Ok(());
         }
-        let Some(prev) = index.insert_or_get(anchor.hash, anchor.loc.clone()) else {
+        let Some(prev) = ctx.index.insert_or_get(anchor.hash, anchor.loc.clone()) else {
             continue;
         };
         ctx.stats.candidates.fetch_add(1, Relaxed);
 
         // Источник — тот, кто попал в индекс первым; цель — текущий файл.
-        if let Err(e) = try_dedup(ctx, &prev, &anchor.loc, &h, size, &extents) {
-            tracing::warn!(error = %e, "dedup attempt failed");
-            ctx.stats.skip(Stats::classify(&e));
+        if let Some(pairs) = &ctx.pairs {
+            // Blocking send = backpressure. An error means the dedup stage
+            // is gone, which only happens after a stop: leave the file
+            // un-done (no FileDone), the next run re-hashes it.
+            if pairs
+                .send(Pair {
+                    src: prev,
+                    dst: anchor.loc,
+                })
+                .is_err()
+            {
+                return Ok(());
+            }
         }
     }
 
+    ctx.stores.writer.send(Write::FileDone { id: w.id });
     Ok(())
 }
 
-fn try_dedup<B: FsBackend, P: Progress>(
-    ctx: &Ctx<'_, B, P>,
-    src: &Location,
-    dst: &Location,
-    dst_h: &B::Handle,
-    dst_size: u64,
-    dst_extents: &[Extent],
-) -> io::Result<()> {
+struct DedupCtx<'a, B: FsBackend> {
+    backend: &'a B,
+    cfg: &'a Config,
+    caps: &'a CapsCache,
+    stats: &'a Stats,
+    stop: &'a AtomicBool,
+    planned: &'a PlannedRanges,
+}
+
+/// Executes one candidate pair on a dedup worker. It opens both handles
+/// itself: the pair may have sat in the channel while either file vanished
+/// or changed, so both source and target are verified against what is
+/// visible now, and the target's extent map is taken right here, before
+/// `already_shared`.
+fn try_dedup<B: FsBackend>(ctx: &DedupCtx<B>, pair: &Pair) -> io::Result<()> {
     // При плотной анкеровке множество якорей может лечь внутри одного и
     // того же продублированного региона; каждый из них независимо
     // расширился бы до всего региона. Проверяем это первым делом, чтобы
     // отбросить такой якорь без единого системного вызова.
-    if ctx.planned.covers(dst.file.id, dst.offset) {
+    if ctx.planned.covers(pair.dst.file.id, pair.dst.offset) {
         return Ok(());
     }
 
-    let src_h = ctx.backend.open_ro(&src.file.path)?;
-    if ctx.backend.file_id(&src_h)? != src.file.id {
+    let src_h = ctx.backend.open_ro(&pair.src.file.path)?;
+    if ctx.backend.file_id(&src_h)? != pair.src.file.id {
         ctx.stats.skip(SkipReason::Changed);
         return Ok(());
     }
     let src_size = ctx.backend.size(&src_h)?;
+
+    let dst_h = ctx.backend.open_ro(&pair.dst.file.path)?;
+    if ctx.backend.file_id(&dst_h)? != pair.dst.file.id {
+        ctx.stats.skip(SkipReason::Changed);
+        return Ok(());
+    }
+    let dst_size = ctx.backend.size(&dst_h)?;
 
     let mp = MatchParams {
         block_size: ctx.cfg.block_size,
@@ -152,10 +390,10 @@ fn try_dedup<B: FsBackend, P: Progress>(
     let Some(m) = matcher::extend_match(
         ctx.backend,
         &src_h,
-        src,
+        &pair.src,
         src_size,
-        dst_h,
-        dst,
+        &dst_h,
+        &pair.dst,
         dst_size,
         &mp,
         ctx.stop,
@@ -164,8 +402,19 @@ fn try_dedup<B: FsBackend, P: Progress>(
         return Ok(());
     };
 
+    // Capabilities are looked up for the target's device: the block size is
+    // per-device, and the device may not be any of the probed roots — then
+    // it is probed lazily and cached.
+    let dst_dir = match pair.dst.file.path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        // A single-component relative path ("a.bin") — probe the current
+        // directory (the same concession as `probe_dir` in main).
+        _ => Path::new("."),
+    };
+    let caps = ctx.caps.get(pair.dst.file.id.dev, dst_dir)?;
+
     let dp = DedupParams {
-        block_size: ctx.caps.block_size,
+        block_size: caps.block_size,
         min_match: ctx.cfg.min_match,
     };
     let Some(p) = dedup::plan(&m, &dp) else {
@@ -178,19 +427,21 @@ fn try_dedup<B: FsBackend, P: Progress>(
     // которое обнуляется при следующем запуске программы. `already_shared`
     // ниже сравнивает физические адреса по FIEMAP и поэтому переживает
     // перезапуск: именно она делает повторный прогон по уже
-    // дедуплицированным файлам холостым. Карта экстентов цели снята до
-    // начала прогона и может устареть после предыдущих дедупов этого же
-    // файла. Это безопасно: устаревшая карта даёт ложное «не расшарено», и
+    // дедуплицированным файлам холостым. The target's extent map is taken
+    // right before this check and can still be stale by execute time — due
+    // to earlier dedups of the same file within this run, or concurrent
+    // writes. Это безопасно: устаревшая карта даёт ложное «не расшарено», и
     // мы просто выполним идемпотентную операцию — от которой теперь
     // дополнительно защищает `ctx.planned`.
     let src_extents = ctx.backend.extents(&src_h)?;
+    let dst_extents = ctx.backend.extents(&dst_h)?;
     if dedup::already_shared(
         &src_extents,
         p.src_off,
-        dst_extents,
+        &dst_extents,
         p.dst_off,
         p.len,
-        ctx.caps.block_size,
+        caps.block_size,
     ) {
         ctx.stats.already_shared.fetch_add(1, Relaxed);
         // Регион уже физически расшарен — экономить нечего, но следующий
@@ -220,14 +471,7 @@ fn try_dedup<B: FsBackend, P: Progress>(
         return Ok(());
     }
 
-    let out = dedup::execute(
-        ctx.backend,
-        &src_h,
-        &dst_rw,
-        &p,
-        ctx.caps.block_size,
-        ctx.stop,
-    )?;
+    let out = dedup::execute(ctx.backend, &src_h, &dst_rw, &p, caps.block_size, ctx.stop)?;
 
     // Засчитываем в bytes_saved только то, что ядро расшарило фактически, а
     // не то, что было запрошено.
@@ -274,12 +518,16 @@ fn try_dedup<B: FsBackend, P: Progress>(
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::index::memory::MemoryIndex;
+    use crate::index::sqlite::SqliteIndex;
+    use crate::types::{FileId, Location};
+    use dashmap::DashMap;
     use fs_core::fs::fake::{FakeBackend, FakeHandle};
     use fs_core::fs::{ffi, Capabilities, DedupOutcome, Extent, ExtentFlags};
     use fs_core::walk::WalkEntry;
-    use crate::types::FileId;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use std::time::Duration;
 
     const BS: u32 = 4096;
 
@@ -294,12 +542,16 @@ mod tests {
         Config {
             roots: vec![PathBuf::from("/")],
             dry_run,
-            // jobs = 1: большинство тестов проверяют точные, детерминированные
-            // счётчики, а `insert_or_get` резолвит гонки по хешу, а не по
-            // файлу — при нескольких потоках два идентичных файла могут
-            // расщепить владение блоками и продедупить друг друга в обе
-            // стороны (см. `dedup_race_with_multiple_jobs_stays_bounded`
-            // ниже, которая намеренно гоняет jobs = 2).
+            // jobs = 1 sizing BOTH worker pools: большинство тестов
+            // проверяют точные, детерминированные счётчики, а
+            // `insert_or_get` резолвит гонки по хешу, а не по файлу — при
+            // нескольких потоках два идентичных файла могут расщепить
+            // владение блоками и продедупить друг друга в обе стороны
+            // (см. `dedup_race_with_multiple_jobs_stays_bounded` ниже,
+            // которая намеренно гоняет jobs = 2). В конвейере `jobs`
+            // задаёт и пул хеширования, и число воркеров дедупа: один
+            // воркер дедупа забирает пары в порядке отправки, поэтому
+            // покрытие региона детерминировано.
             jobs: 1,
             block_size: BS,
             // anchor_rate = 1 индексирует каждый блок: тестам нужен
@@ -338,6 +590,82 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// Per-test conveyor rig: a tempdir `Db` + writer wired with the pinned
+    /// Task 5 eviction closure (the pending window is pruned strictly after
+    /// the commit) + `MemoryIndex` as `&dyn Index` — exactly what
+    /// production builds in `main`, except the index implementation.
+    struct Rig {
+        _dir: tempfile::TempDir,
+        db: Arc<Db>,
+        writer: Arc<DbWriter>,
+        pending: Arc<DashMap<u64, Location>>,
+        index: MemoryIndex,
+        epoch: i64,
+    }
+
+    fn rig() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&dir.path().join("h.db")).unwrap());
+        let epoch = db.run_epoch_bump().unwrap();
+        let pending: Arc<DashMap<u64, Location>> = Arc::new(DashMap::new());
+        let for_writer = Arc::clone(&pending);
+        let writer = DbWriter::spawn(
+            Arc::clone(&db),
+            Box::new(move |batch: &[Write]| {
+                for msg in batch {
+                    if let Write::Anchor { hash, .. } = msg {
+                        for_writer.remove(hash);
+                    }
+                }
+            }),
+        );
+        Rig {
+            _dir: dir,
+            db,
+            writer,
+            pending,
+            index: MemoryIndex::new(),
+            epoch,
+        }
+    }
+
+    fn stores(r: &Rig) -> Stores<'_> {
+        Stores {
+            db: &r.db,
+            writer: &r.writer,
+            epoch: r.epoch,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drive<B: FsBackend>(
+        be: &B,
+        r: &Rig,
+        cfg: &Config,
+        modes: &Modes,
+        index: &dyn Index,
+        files: Vec<WalkEntry>,
+        stats: &Stats,
+        stop: &AtomicBool,
+    ) {
+        // dev 1 is seeded: the FakeBackend world lives on one device, and
+        // `get` must never reach a real filesystem probe.
+        let seeded = HashMap::from([(1u64, caps())]);
+        run(
+            be,
+            &stores(r),
+            cfg,
+            modes,
+            Arc::new(CapsCache::new(seeded)),
+            files.into_iter(),
+            index,
+            stats,
+            stop,
+            &(),
+        )
+        .unwrap();
     }
 
     /// Бэкенд-дублёр вокруг `FakeBackend`, у которого `dedup()` всегда
@@ -409,10 +737,20 @@ mod tests {
         be.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
         be.add_file("/b", data.clone(), FileId { dev: 1, ino: 2 });
 
+        let r = rig();
         let stats = Stats::new();
         let stop = AtomicBool::new(false);
         let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
-        run(&be, &cfg(false), &caps(), &cands, &stats, &stop, &()).unwrap();
+        drive(
+            &be,
+            &r,
+            &cfg(false),
+            &Modes::default(),
+            &r.index,
+            cands,
+            &stats,
+            &stop,
+        );
 
         let ops = be.ops();
         assert!(!ops.is_empty(), "дедуп не выполнен");
@@ -442,10 +780,20 @@ mod tests {
             FileId { dev: 1, ino: 2 },
         );
 
+        let r = rig();
         let stats = Stats::new();
         let stop = AtomicBool::new(false);
         let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
-        run(&be, &cfg(false), &caps(), &cands, &stats, &stop, &()).unwrap();
+        drive(
+            &be,
+            &r,
+            &cfg(false),
+            &Modes::default(),
+            &r.index,
+            cands,
+            &stats,
+            &stop,
+        );
 
         assert!(be.ops().is_empty());
         assert_eq!(stats.bytes_saved.load(Relaxed), 0);
@@ -458,10 +806,20 @@ mod tests {
         be.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
         be.add_file("/b", data.clone(), FileId { dev: 1, ino: 2 });
 
+        let r = rig();
         let stats = Stats::new();
         let stop = AtomicBool::new(false);
         let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
-        run(&be, &cfg(true), &caps(), &cands, &stats, &stop, &()).unwrap();
+        drive(
+            &be,
+            &r,
+            &cfg(true),
+            &Modes::default(),
+            &r.index,
+            cands,
+            &stats,
+            &stop,
+        );
 
         assert!(be.ops().is_empty(), "сухой прогон не должен ничего менять");
         assert_eq!(stats.bytes_saved.load(Relaxed), data.len() as u64);
@@ -484,10 +842,20 @@ mod tests {
             );
         }
 
+        let r = rig();
         let stats = Stats::new();
         let stop = AtomicBool::new(false);
         let cands = candidates(&be, &[("/a", 1), ("/b", 2), ("/c", 3)]);
-        run(&be, &cfg(true), &caps(), &cands, &stats, &stop, &()).unwrap();
+        drive(
+            &be,
+            &r,
+            &cfg(true),
+            &Modes::default(),
+            &r.index,
+            cands,
+            &stats,
+            &stop,
+        );
 
         // Ровно два файла по размеру данных (b и c относительно a): учёт
         // покрытых диапазонов детерминирует итог независимо от того, в
@@ -511,10 +879,20 @@ mod tests {
         be.set_extents("/a", shared.clone());
         be.set_extents("/b", shared);
 
+        let r = rig();
         let stats = Stats::new();
         let stop = AtomicBool::new(false);
         let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
-        run(&be, &cfg(false), &caps(), &cands, &stats, &stop, &()).unwrap();
+        drive(
+            &be,
+            &r,
+            &cfg(false),
+            &Modes::default(),
+            &r.index,
+            cands,
+            &stats,
+            &stop,
+        );
 
         assert!(be.ops().is_empty(), "повторный дедуп уже расшаренного");
         // Ровно одно срабатывание: покрытие региона после первого же
@@ -540,10 +918,20 @@ mod tests {
         inner.add_file("/b", data, FileId { dev: 1, ino: 2 });
         let be = ZeroProgressBackend::new(inner);
 
+        let r = rig();
         let stats = Stats::new();
         let stop = AtomicBool::new(false);
         let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
-        run(&be, &cfg(false), &caps(), &cands, &stats, &stop, &()).unwrap();
+        drive(
+            &be,
+            &r,
+            &cfg(false),
+            &Modes::default(),
+            &r.index,
+            cands,
+            &stats,
+            &stop,
+        );
 
         // Ничего фактически не расшарено — кредит только за реальную работу.
         assert_eq!(stats.bytes_saved.load(Relaxed), 0);
@@ -562,10 +950,20 @@ mod tests {
         be.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
         be.add_file("/b", data, FileId { dev: 1, ino: 2 });
 
+        let r = rig();
         let stats = Stats::new();
-        let stop = AtomicBool::new(true); // остановлено ещё до старта
+        let stop = AtomicBool::new(true); // stopped before the start
         let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
-        run(&be, &cfg(false), &caps(), &cands, &stats, &stop, &()).unwrap();
+        drive(
+            &be,
+            &r,
+            &cfg(false),
+            &Modes::default(),
+            &r.index,
+            cands,
+            &stats,
+            &stop,
+        );
 
         assert!(be.ops().is_empty());
         assert_eq!(stats.files_scanned.load(Relaxed), 0);
@@ -580,6 +978,8 @@ mod tests {
         // первое попадание в роли цели. Здесь нет точного детерминированного
         // числа, но какой бы ни была раскладка гонки, итог не может превысить
         // экономию по объёму двух файлов относительно третьего.
+        // jobs = 2 in the conveyor means two hashing workers AND two dedup
+        // workers — the pair-level race layout is exercised for real.
         let data = pattern(1, 32 * BS as usize);
         let be = FakeBackend::new();
         for (i, p) in ["/a", "/b", "/c"].iter().enumerate() {
@@ -593,24 +993,282 @@ mod tests {
             );
         }
 
+        let r = rig();
         let stats = Stats::new();
         let stop = AtomicBool::new(false);
         let cands = candidates(&be, &[("/a", 1), ("/b", 2), ("/c", 3)]);
-        run(
+        drive(
             &be,
+            &r,
             &cfg_with_jobs(true, 2),
-            &caps(),
-            &cands,
+            &Modes::default(),
+            &r.index,
+            cands,
             &stats,
             &stop,
-            &(),
-        )
-        .unwrap();
+        );
 
         assert!(
             stats.bytes_saved.load(Relaxed) <= 2 * data.len() as u64,
             "экономия завышена: {}",
             stats.bytes_saved.load(Relaxed)
         );
+    }
+
+    #[test]
+    fn scan_only_commits_anchors_but_never_dedups() {
+        let data = pattern(1, 32 * BS as usize);
+        let be = FakeBackend::new();
+        be.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
+        be.add_file("/b", data.clone(), FileId { dev: 1, ino: 2 });
+
+        let r = rig();
+        let stats = Stats::new();
+        let stop = AtomicBool::new(false);
+        let cands = candidates(&be, &[("/a", 1), ("/b", 2)]);
+        drive(
+            &be,
+            &r,
+            &cfg(false),
+            &Modes {
+                scan_only: true,
+                ..Modes::default()
+            },
+            &r.index,
+            cands,
+            &stats,
+            &stop,
+        );
+
+        assert!(be.ops().is_empty(), "scan-only must not dedup");
+        assert!(stats.anchors.load(Relaxed) > 0, "anchors must be committed");
+    }
+
+    /// Backend double: the very first `read_at` arms the stop flag,
+    /// simulating a Ctrl-C in the middle of reading a file.
+    struct StopMidFile<B> {
+        inner: B,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl<B: FsBackend> FsBackend for StopMidFile<B> {
+        type Handle = B::Handle;
+
+        fn open_ro(&self, path: &Path) -> io::Result<B::Handle> {
+            self.inner.open_ro(path)
+        }
+
+        fn open_rw(&self, path: &Path) -> io::Result<B::Handle> {
+            self.inner.open_rw(path)
+        }
+
+        fn file_id(&self, h: &B::Handle) -> io::Result<FileId> {
+            self.inner.file_id(h)
+        }
+
+        fn size(&self, h: &B::Handle) -> io::Result<u64> {
+            self.inner.size(h)
+        }
+
+        fn extents(&self, h: &B::Handle) -> io::Result<Vec<Extent>> {
+            self.inner.extents(h)
+        }
+
+        fn read_at(&self, h: &B::Handle, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            self.stop.store(true, Relaxed);
+            self.inner.read_at(h, buf, offset)
+        }
+
+        fn dedup(
+            &self,
+            src: &B::Handle,
+            src_off: u64,
+            dst: &B::Handle,
+            dst_off: u64,
+            len: u64,
+        ) -> io::Result<DedupOutcome> {
+            self.inner.dedup(src, src_off, dst, dst_off, len)
+        }
+    }
+
+    #[test]
+    fn stop_set_during_hashing_stops_before_run_completes() {
+        // One 8 MiB file (2048 blocks, anchor_rate = 1); the very first
+        // `read_at` arms stop mid-file. The run must return promptly (no
+        // hang in the anchor loop), the file must not be reported as
+        // scanned, and its row must not be reported as done.
+        let data = pattern(1, 8 << 20);
+        let inner = FakeBackend::new();
+        inner.add_file("/big", data, FileId { dev: 1, ino: 1 });
+        let stop = Arc::new(AtomicBool::new(false));
+        let be = StopMidFile {
+            inner,
+            stop: Arc::clone(&stop),
+        };
+
+        let r = rig();
+        let stats = Stats::new();
+        let cands = candidates(&be, &[("/big", 1)]);
+        let c = cfg(false);
+        let modes = Modes::default();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let seeded = HashMap::from([(1u64, caps())]);
+                run(
+                    &be,
+                    &stores(&r),
+                    &c,
+                    &modes,
+                    Arc::new(CapsCache::new(seeded)),
+                    cands.into_iter(),
+                    &r.index,
+                    &stats,
+                    &stop,
+                    &(),
+                )
+                .unwrap();
+                done_tx.send(()).unwrap();
+            });
+            // Generous timeout: a hung anchor loop must fail the test
+            // with a clear diagnosis, not silently eat the CI budget.
+            let done = done_rx.recv_timeout(Duration::from_secs(30));
+            assert!(
+                done.is_ok(),
+                "the run hung instead of honouring the mid-file stop"
+            );
+        });
+
+        assert_eq!(
+            stats.files_scanned.load(Relaxed),
+            0,
+            "stop observed inside the first file's read loop must keep it uncounted"
+        );
+        assert_eq!(stats.bytes_scanned.load(Relaxed), 0);
+        assert!(
+            be.inner.ops().is_empty(),
+            "nothing may reach dedup after a stop"
+        );
+        // The row stays at status 0 (EnsureFile recorded, FileDone not):
+        // the next run must re-hash the file rather than trust a "done"
+        // that never happened.
+        let st = r.db.lookup(FileId { dev: 1, ino: 1 }).unwrap().unwrap();
+        assert_eq!(st.status, 0, "a stopped file must not be marked done");
+    }
+
+    fn warm_entry(ino: u64, path: &str) -> WalkEntry {
+        WalkEntry {
+            path: PathBuf::from(path),
+            id: FileId { dev: 1, ino },
+            size: 100,
+            mtime_ns: 5,
+        }
+    }
+
+    /// Seeding for the purge tests: file A (ino 1) is stamped as seen by
+    /// this run, file B (ino 2) keeps last run's stamp (DEFAULT 0) plus one
+    /// committed anchor. A's warm path opens no files, so no real file
+    /// needs to exist behind "/warm-a".
+    fn seeded_purge_rig() -> Rig {
+        let r = rig();
+        let ida = FileId { dev: 1, ino: 1 };
+        let idb = FileId { dev: 1, ino: 2 };
+        r.db.upsert_file(ida, "/warm-a", 100, 5, 1).unwrap();
+        r.writer.send(Write::TagSeen {
+            id: ida,
+            epoch: r.epoch,
+        });
+        r.db.upsert_file(idb, "/gone-b", 100, 5, 1).unwrap();
+        r.writer.send(Write::Anchor {
+            hash: 7,
+            id: idb,
+            path: "/gone-b".into(),
+            offset: 0,
+        });
+        r.writer.flush();
+        r
+    }
+
+    #[test]
+    fn completed_walk_purges_entries_not_seen_this_run() {
+        let r = seeded_purge_rig();
+        let ida = FileId { dev: 1, ino: 1 };
+        let idb = FileId { dev: 1, ino: 2 };
+
+        // Anchor counts go through the real index, not raw SQL: the
+        // cascade removes both rows and anchors in one purge.
+        let ix = SqliteIndex::new(
+            Arc::clone(&r.db),
+            Arc::clone(&r.writer),
+            Arc::clone(&r.pending),
+        )
+        .unwrap();
+        assert_eq!(ix.len(), 1, "B's anchor is committed before the run");
+
+        let be = FakeBackend::new();
+        let stats = Stats::new();
+        let stop = AtomicBool::new(false);
+        drive(
+            &be,
+            &r,
+            &cfg(false),
+            &Modes::default(),
+            &ix,
+            vec![warm_entry(1, "/warm-a")],
+            &stats,
+            &stop,
+        );
+
+        assert!(r.db.lookup(ida).unwrap().is_some(), "seen file survives");
+        assert!(
+            r.db.lookup(idb).unwrap().is_none(),
+            "a completed walk purges what it disproved"
+        );
+        assert_eq!(ix.len(), 0, "the purge cascades the purged file's anchors");
+        assert_eq!(
+            stats.files_scanned.load(Relaxed),
+            0,
+            "warm path hashes nothing"
+        );
+    }
+
+    #[test]
+    fn interrupted_walk_does_not_purge() {
+        // Same seeding, but the walk is stopped before the first file.
+        // Purging there would make the next run re-hash everything the
+        // walk never got to see — exactly what makes resume useless.
+        let r = seeded_purge_rig();
+        let ida = FileId { dev: 1, ino: 1 };
+        let idb = FileId { dev: 1, ino: 2 };
+
+        let ix = SqliteIndex::new(
+            Arc::clone(&r.db),
+            Arc::clone(&r.writer),
+            Arc::clone(&r.pending),
+        )
+        .unwrap();
+
+        let be = FakeBackend::new();
+        let stats = Stats::new();
+        let stop = AtomicBool::new(true); // stopped before the walk starts
+        drive(
+            &be,
+            &r,
+            &cfg(false),
+            &Modes::default(),
+            &ix,
+            vec![warm_entry(1, "/warm-a")],
+            &stats,
+            &stop,
+        );
+
+        assert!(r.db.lookup(ida).unwrap().is_some());
+        assert!(
+            r.db.lookup(idb).unwrap().is_some(),
+            "an interrupted walk must not purge"
+        );
+        assert_eq!(ix.len(), 1, "B's anchor survives together with its row");
+        assert_eq!(stats.files_scanned.load(Relaxed), 0);
     }
 }
