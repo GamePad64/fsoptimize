@@ -341,6 +341,24 @@ Nothing in the run scales with total data volume or total file count.
 - Keep `dashmap` (pending window), `walkdir`, `tempfile` (one-shot temporary
   hashfile), everything else as is.
 
+### 11.1 Workspace layout
+
+This repository becomes the root of a small cargo workspace that the planned
+sibling tools will join (`fscompress`, `fssparse`, and the orchestrating
+`fsoptimize`, each to be specced separately; planned order: this project, then
+compress, sparse, optimize). During this project:
+
+- The root `Cargo.toml` becomes a workspace manifest with members `fs-core`
+  and `fsdedup`.
+- A new `fs-core` crate receives the filesystem layer: the `fs/` backend
+  trait with its linux, fake, and probe implementations after the rustix
+  port (§7), plus the streaming walk. `fsdedup` keeps hashing, matching,
+  dedup, the index, the pipeline, and the CLI.
+- The hashfile's `files` table and stat caching go behind `fs-core` so
+  sibling tools can reuse them; anchor tables stay fsdedup-private.
+- The split is structure, not semantics: the `fsdedup` binary, its CLI, and
+  its tests behave exactly as before the move.
+
 ## 12. Explicit non-goals (v1)
 
 `stats`/`history` subcommands; `--json` progress output; btrfs
@@ -374,6 +392,7 @@ scheduler around the split modes; hashfile `VACUUM` tooling.
 | `src/config.rs`, `src/main.rs` | new flags, modes, hashfile wiring |
 | `src/types.rs` | `FileWork`, `Pair`, run epoch |
 | `src/fs/ffi.rs`, `src/fs/linux.rs` | rustix port |
+| `fs-core/` | new crate: the `fs/` backend layer (rustix port) and walk move here (§11.1) |
 | `src/report.rs` | errno classification via rustix |
 | `Cargo.toml` | + `rusqlite` (bundled), + `rustix`, − `libc` |
 | `tests/cli.rs`, `tests/integration.rs` | new cases per §10 |
