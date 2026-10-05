@@ -167,15 +167,17 @@ dedup (y threads)                        index-writer (1 thread)
   (the probe is unchanged); the index itself is one database — `dev` lives in
   the `files` table, and dedup was already impossible across devices.
 - **Ownership and races.** First-wins on a hash is resolved by the pending
-  window's entry API within the window; only the winner queues an anchor
-  claim, and every other caller receives the owner's location. Committed
-  state stores every occurrence (§4 amendment); the owner is the
-  lowest-rowid occurrence, so from every reader's viewpoint there is exactly
-  one committed owner per hash. A residual cross-window race (a hash
-  committed between a reader's window miss and its DB miss) can produce two
-  transient owners — the same race class the codebase already documents and
-  bounds with `dedup_race_with_multiple_jobs_stays_bounded`; the kernel
-  validates every byte before sharing, so the worst case is redundant work.
+  window's entry API within the window; only the winner queues the *owner*
+  anchor claim, and every other caller receives the owner's location —
+  losers that found a committed owner also record their own occurrence row
+  (§4 amendment) so `--dedupe-only` can see them. Committed state therefore
+  stores every occurrence; the owner is the lowest-rowid occurrence, so from
+  every reader's viewpoint there is exactly one committed owner per hash. A
+  residual cross-window race (a hash committed between a reader's window
+  miss and its DB miss) can produce two transient owners — the same race
+  class the codebase already documents and bounds with
+  `dedup_race_with_multiple_jobs_stays_bounded`; the kernel validates every
+  byte before sharing, so the worst case is redundant work.
 
 ## 4. Data model
 
