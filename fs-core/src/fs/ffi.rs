@@ -105,8 +105,8 @@ const _: () = assert!(std::mem::size_of::<FiemapBuf>() == 32 + FIEMAP_BATCH * 56
 
 /// Один вызов ioctl: до `count` экстентов, начиная с `start`.
 fn fiemap_range(file: &File, start: u64, length: u64, count: u32) -> io::Result<Vec<FiemapExtent>> {
-    // Ядро пишет не больше fm_extent_count слотов, поэтому буфер обязан их
-    // вместить; единственный вызывающий передаёт ровно FIEMAP_BATCH.
+    // The kernel writes at most fm_extent_count slots, so the buffer must
+    // hold them all; the only caller passes exactly FIEMAP_BATCH.
     debug_assert!(count as usize <= FIEMAP_BATCH);
 
     let mut buf = FiemapBuf {
@@ -123,10 +123,10 @@ fn fiemap_range(file: &File, start: u64, length: u64, count: u32) -> io::Result<
         exts: [FiemapExtent::default(); FIEMAP_BATCH],
     };
 
-    // SAFETY: fd валиден, пока жив `file`; `buf` имеет ровно тот layout,
-    // который ждёт FS_IOC_FIEMAP — заголовок и FIEMAP_BATCH слотов под
-    // экстенты следом, а запрошено count <= FIEMAP_BATCH. Мутирующий Updater
-    // передаёт ядру указатель на весь буфер.
+    // SAFETY: the fd is valid while `file` lives; `buf` has exactly the
+    // layout FS_IOC_FIEMAP expects — a header followed by FIEMAP_BATCH
+    // extent slots, with count <= FIEMAP_BATCH requested. The mutating
+    // Updater passes the kernel a pointer to the whole buffer.
     unsafe { ioctl::ioctl(file, Updater::<{ FS_IOC_FIEMAP }, _>::new(&mut buf))? };
 
     // ioctl вернул успех, значит ядро заполнило заголовок и ровно
@@ -137,7 +137,7 @@ fn fiemap_range(file: &File, start: u64, length: u64, count: u32) -> io::Result<
 
 /// Полная карта экстентов файла. Вызывает ioctl столько раз, сколько нужно.
 pub fn fiemap_all(file: &File) -> io::Result<Vec<FiemapExtent>> {
-    // Размер буфера в `fiemap_range` зашит на этот же batch.
+    // The `fiemap_range` buffer is sized for this same batch.
     let batch = FIEMAP_BATCH as u32;
     let mut out = Vec::new();
     let mut start = 0u64;
@@ -200,8 +200,8 @@ pub fn dedupe_one(
 
     // SAFETY: оба fd валидны, пока живы `src` и `dst`; `arg` имеет ровно тот
     // layout, который ждёт ioctl — заголовок с dest_count == 1 и один слот.
-    // Ядро дописывает итог (status, bytes_deduped) в тот же слот, поэтому
-    // здесь тоже нужен мутирующий Updater.
+    // The kernel writes the outcome (status, bytes_deduped) back into the
+    // same slot, so this call needs the mutating Updater as well.
     unsafe { ioctl::ioctl(src, Updater::<{ FIDEDUPERANGE }, _>::new(&mut arg))? };
 
     // Отрицательный status — это errno конкретного получателя.
