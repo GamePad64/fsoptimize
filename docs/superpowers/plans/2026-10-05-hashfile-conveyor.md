@@ -1178,16 +1178,22 @@ pub fn run<B: FsBackend, P: Progress>(
         // walk thread: filter + tag; drops entries into to_hash
         let w_tx = to_hash_tx.clone();
         let walk_h = s.spawn(move || {
+            let mut completed = true;
             for e in files {
-                if stop.load(Relaxed) { break; }
+                if stop.load(Relaxed) { completed = false; break; }
                 match walk_filter::filter(stores.db, &stores.writer, stores.epoch, &e) {
-                    Ok(Decision::Hash) => { if w_tx.send(e).is_err() { break; } }
+                    Ok(Decision::Hash) => { if w_tx.send(e).is_err() { completed = false; break; } }
                     Ok(Decision::Warm) => { stats.warm_skipped.fetch_add(1, Relaxed); progress.inc(e.size); }
                     Err(err) => { tracing::warn!(path = %e.path.display(), error = %err, "filter failed"); stats.skip(SkipReason::Internal); }
                 }
             }
-            // End of walk: purge files not seen this run (spec §5).
-            stores.writer.send(Write::PurgeStale { epoch: stores.epoch });
+            // Prune only what a COMPLETED walk disproves. An interrupted walk
+            // must not purge: the unvisited files' rows are exactly what makes
+            // the next run warm. (Per-entry errors don't stop the walk — the
+            // stream still exhausts, so pruning stays correct for them.)
+            if completed {
+                stores.writer.send(Write::PurgeStale { epoch: stores.epoch });
+            }
         });
 
         // hashing workers (rayon): to_hash -> anchors -> pairs
@@ -1281,6 +1287,25 @@ fn stop_set_during_hashing_stops_before_run_completes() {
     }
     // one 8 MiB file (2048 blocks); run; assert stats.files_scanned == 0
     // (stop observed inside the anchor loop of the very first file).
+}
+```
+
+Add two purge tests to the same step:
+
+```rust
+#[test]
+fn completed_walk_purges_entries_not_seen_this_run() {
+    // Seed rows for files A (in the input iterator) and B (not). Warm path
+    // for A. After the run: A survives, B is gone (cascade removes its
+    // anchors too), db row count for the tree == 1.
+}
+
+#[test]
+fn interrupted_walk_does_not_purge() {
+    // Same seed as above, but stop = AtomicBool::new(true) before run.
+    // The walk breaks immediately; after the run BOTH rows must survive:
+    // purging on an incomplete walk would destroy resume (the next run
+    // would re-hash every unvisited file).
 }
 ```
 

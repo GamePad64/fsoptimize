@@ -241,7 +241,10 @@ Deletions are handled at the end of the walk: files whose `last_seen_run` is
 older than the current run epoch are deleted (cascading their anchors). The
 epoch is a counter in `meta`, bumped at the start of each run. This purge is
 safe at any point after the walk completes — every file still being hashed was
-seen by this run's walk.
+seen by this run's walk — and only then: a walk stopped early must **not**
+purge, because the rows of unvisited files are exactly what keeps the next
+run warm. (Scans over a different root set are refused earlier by the run
+fingerprint, so a completed walk always covers the hashfile's full scope.)
 
 ## 6. CLI surface
 
