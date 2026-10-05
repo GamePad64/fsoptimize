@@ -71,12 +71,26 @@ impl ReaderPool {
     }
 }
 
+/// An uncommitted ownership claim sitting in the pending window.
+///
+/// `sent` says whether the claim's anchor row was already queued to the
+/// writer. It is what makes concurrent losers safe: a row may only be
+/// queued after the claim's row — otherwise the loser's lower rowid would
+/// move committed ownership — and "the claim was sent" is exactly the fact
+/// a loser needs, checkable without holding any shard lock across a channel
+/// send (the writer's `on_commit` eviction takes those same shard locks, so
+/// a send under the lock could deadlock on a full channel).
+pub struct PendingClaim {
+    pub loc: Location,
+    pub sent: bool,
+}
+
 pub struct SqliteIndex {
     /// Uncommitted ownership claims: an entry means a thread claimed this
     /// hash and its anchor row is queued or not yet committed. The writer's
     /// eviction callback removes entries as their rows land, so this window
     /// stays bounded by actual in-flight work.
-    pending: Arc<DashMap<u64, Location>>,
+    pending: Arc<DashMap<u64, PendingClaim>>,
     writer: Arc<DbWriter>,
     readers: ReaderPool,
 }
@@ -87,7 +101,7 @@ impl SqliteIndex {
     pub fn new(
         db: Arc<Db>,
         writer: Arc<DbWriter>,
-        pending: Arc<DashMap<u64, Location>>,
+        pending: Arc<DashMap<u64, PendingClaim>>,
     ) -> rusqlite::Result<Self> {
         Ok(Self {
             pending,
@@ -138,49 +152,87 @@ impl SqliteIndex {
 
 impl Index for SqliteIndex {
     fn insert_or_get(&self, hash: u64, loc: Location) -> Option<Location> {
-        match self.pending.entry(hash) {
-            Entry::Occupied(e) => {
-                // Prefer the committed owner when one is visible: a pending
-                // entry can be transient — a claim that lost (or will lose)
-                // the committed-row race and is about to be evicted. Without
-                // this check two losers could report different owners (one
-                // the transient claim, one the committed row). Only when no
-                // committed row exists do we fall back to the pending claim,
-                // which every concurrent loser then sees identically.
-                if let Some(prev) = self.lookup_committed(hash) {
-                    return Some(prev);
-                }
-                Some(e.get().clone())
-            }
-            Entry::Vacant(e) => {
-                e.insert(loc.clone());
-                // Committed row check AFTER taking the pending slot but
-                // BEFORE the send: if our own row could commit first, this
-                // lookup would answer with our own location and a legitimate
-                // ownership would read as a pair against ourselves. If
-                // another file's owner row lands between the check and our
-                // send, the FIFO write order still puts our rowid after the
-                // owner's — ownership does not move (same residual-race
-                // class as dedup_race_with_multiple_jobs_stays_bounded).
-                let committed = self.lookup_committed(hash);
-                // Every claim is recorded, not only the owner's: dedupe-only
-                // pairs later occurrences against the first owner, which
-                // needs their rows. The writer's INSERT OR IGNORE keys by
-                // (hash, file_id, offset), so a re-hash stays idempotent.
-                self.writer.send(Write::Anchor {
-                    hash,
-                    id: loc.file.id,
-                    path: loc.file.path.to_string_lossy().into_owned(),
-                    offset: loc.offset,
-                });
-                match committed {
-                    // The committed owner keeps the hash; this claim stays
-                    // recorded as a mere occurrence.
-                    Some(prev) => {
-                        self.pending.remove(&hash);
-                        Some(prev)
+        loop {
+            match self.pending.entry(hash) {
+                Entry::Occupied(e) => {
+                    if !e.get().sent {
+                        // The claim's row is not queued yet: queueing ours
+                        // first would hand the loser's row the lower rowid
+                        // and move committed ownership. The claim's send is
+                        // one channel enqueue away — step aside (no lock
+                        // held while yielding) and look again.
+                        drop(e);
+                        std::thread::yield_now();
+                        continue;
                     }
-                    None => None,
+                    // Prefer the committed owner when one is visible: a
+                    // pending entry can be transient — a claim that lost (or
+                    // will lose) the committed-row race and is about to be
+                    // evicted. Without this check two losers could report
+                    // different owners (one the transient claim, one the
+                    // committed row). Only when no committed row exists do
+                    // we fall back to the pending claim, which every
+                    // concurrent loser then sees identically.
+                    let owner =
+                        self.lookup_committed(hash).unwrap_or_else(|| e.get().loc.clone());
+                    // Every claim is recorded, on every path — not only the
+                    // owner's and not only the ones that raced a commit:
+                    // dedupe-only pairs later occurrences against the first
+                    // owner straight from committed rows, so an occurrence
+                    // dropped here would be lost to that mode forever (a
+                    // later run finds the files warm and never re-hashes
+                    // them). The writer's INSERT OR IGNORE keys by (hash,
+                    // file_id, offset), so a re-hash stays idempotent, and
+                    // `sent` above keeps the owner's rowid first, so
+                    // ownership does not move.
+                    self.writer.send(Write::Anchor {
+                        hash,
+                        id: loc.file.id,
+                        path: loc.file.path.to_string_lossy().into_owned(),
+                        offset: loc.offset,
+                    });
+                    return Some(owner);
+                }
+                Entry::Vacant(e) => {
+                    e.insert(PendingClaim { loc: loc.clone(), sent: false });
+                    // `VacantEntry::insert` moves the shard lock into the
+                    // returned `RefMut`, which drops here: like every send
+                    // below, ours runs WITHOUT the shard lock — the writer's
+                    // `on_commit` eviction takes the same shards, and a send
+                    // blocking on a full channel under the lock would
+                    // deadlock it.
+                    let committed = self.lookup_committed(hash);
+                    // Committed row check AFTER taking the pending slot but
+                    // BEFORE the send: if our own row could commit first,
+                    // this lookup would answer with our own location and a
+                    // legitimate ownership would read as a pair against
+                    // ourselves. If another file's owner row lands between
+                    // the check and our send, the FIFO write order still
+                    // puts our rowid after the owner's — ownership does not
+                    // move (same residual-race class as
+                    // dedup_race_with_multiple_jobs_stays_bounded).
+                    self.writer.send(Write::Anchor {
+                        hash,
+                        id: loc.file.id,
+                        path: loc.file.path.to_string_lossy().into_owned(),
+                        offset: loc.offset,
+                    });
+                    // Our row is queued: only now may a concurrent loser
+                    // queue its own (the `sent` gate above), and FIFO keeps
+                    // our rowid first. The claim can be gone already — an
+                    // earlier batch containing one of this hash's rows just
+                    // committed and evicted it — in which case there is
+                    // nothing to mark.
+                    self.pending.entry(hash).and_modify(|c| c.sent = true);
+                    return match committed {
+                        // The committed owner keeps the hash; this claim
+                        // stays recorded as a mere occurrence.
+                        Some(prev) => {
+                            self.pending.remove(&hash);
+                            Some(prev)
+                        }
+                        None => None,
+                    };
                 }
             }
         }
@@ -215,7 +267,7 @@ mod tests {
     /// from the pending window).
     fn writer_with_eviction(
         db: &Arc<Db>,
-        pending: &Arc<DashMap<u64, Location>>,
+        pending: &Arc<DashMap<u64, PendingClaim>>,
     ) -> Arc<DbWriter> {
         let pending = Arc::clone(pending);
         DbWriter::spawn(Arc::clone(db), Box::new(move |batch: &[Write]| {
@@ -241,7 +293,7 @@ mod tests {
             db.upsert_file(FileId { dev: 1, ino }, &format!("/f{ino}"), 0, 0, 0)
                 .unwrap();
         }
-        let pending: Arc<DashMap<u64, Location>> = Arc::new(DashMap::new());
+        let pending: Arc<DashMap<u64, PendingClaim>> = Arc::new(DashMap::new());
         let w = writer_with_eviction(&db, &pending);
         let ix = SqliteIndex::new(Arc::clone(&db), Arc::clone(&w), Arc::clone(&pending)).unwrap();
         (dir, db, V2 { ix, w })
@@ -267,7 +319,7 @@ mod tests {
         {
             let db = Arc::new(Db::open(&path).unwrap());
             db.upsert_file(FileId { dev: 1, ino: 1 }, "/f1", 0, 0, 0).unwrap();
-            let pending: Arc<DashMap<u64, Location>> = Arc::new(DashMap::new());
+            let pending: Arc<DashMap<u64, PendingClaim>> = Arc::new(DashMap::new());
             let w = writer_with_eviction(&db, &pending);
             let ix = SqliteIndex::new(Arc::clone(&db), Arc::clone(&w), pending).unwrap();
             let _ = ix.insert_or_get(7, loc(1, 1, 4096));
@@ -276,7 +328,7 @@ mod tests {
         }
         let db = Arc::new(Db::open(&path).unwrap());
         db.upsert_file(FileId { dev: 1, ino: 9 }, "/f9", 0, 0, 0).unwrap();
-        let pending: Arc<DashMap<u64, Location>> = Arc::new(DashMap::new());
+        let pending: Arc<DashMap<u64, PendingClaim>> = Arc::new(DashMap::new());
         let w = writer_with_eviction(&db, &pending);
         let ix = SqliteIndex::new(Arc::clone(&db), Arc::clone(&w), pending).unwrap();
         let prev = ix.insert_or_get(7, loc(1, 9, 0)).unwrap();
@@ -391,6 +443,44 @@ mod tests {
     }
 
     #[test]
+    fn an_occurrence_inside_the_pending_window_is_recorded_too() {
+        // Regression: a claim arriving while the hash's owner claim was
+        // still uncommitted (inside the writer's batch window) used to
+        // return the pending owner WITHOUT recording its own row. Which
+        // occurrences reached the registry then depended on the race
+        // between hashing and the writer's commit cadence — and
+        // `--dedupe-only` permanently lost the pairs whose rows lost that
+        // race: a later dedupe-only run never re-derives them, because the
+        // files come back warm and no new anchors are hashed.
+        let (_d, db, v) = idx_v2();
+        assert!(v.ix.insert_or_get(42, loc(1, 1, 0)).is_none());
+        let prev = v.ix.insert_or_get(42, loc(1, 2, 8192)).unwrap();
+        assert_eq!(prev.file.id.ino, 1, "the pending owner keeps the hash");
+        let prev = v.ix.insert_or_get(42, loc(1, 3, 16384)).unwrap();
+        assert_eq!(prev.file.id.ino, 1);
+        v.w.flush();
+
+        let conn = db.pub_conn();
+        let rows: Vec<(i64, i64)> = conn
+            .prepare(
+                "SELECT f.ino, a.offset FROM anchors a JOIN files f ON f.id = a.file_id
+                 WHERE a.hash = 42 ORDER BY a.rowid",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            rows,
+            vec![(1, 0), (2, 8192), (3, 16384)],
+            "every occurrence is registered in claim order, not only the \
+             ones that raced a commit"
+        );
+    }
+
+    #[test]
     fn index_and_writer_handles_are_send_sync() {
         // Binding requirement (Task 4 review): the index is shared across
         // pipeline worker threads (Index: Send + Sync); the writer handle
@@ -407,7 +497,7 @@ mod tests {
         // failures into `None`, making every caller claim the hash.
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Db::open(&dir.path().join("h.db")).unwrap());
-        let pending: Arc<DashMap<u64, Location>> = Arc::new(DashMap::new());
+        let pending: Arc<DashMap<u64, PendingClaim>> = Arc::new(DashMap::new());
         let w = writer_with_eviction(&db, &pending);
         let ix = SqliteIndex {
             pending,

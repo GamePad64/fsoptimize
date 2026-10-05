@@ -97,6 +97,14 @@ impl Stats {
             s.push_str("=== dry run: nothing was modified ===\n");
         }
         let _ = writeln!(s, "files scanned:    {}", self.files_scanned.load(Relaxed));
+        // Files the incremental filter kept warm: the hashfile stat matched
+        // and the content was not re-read. Sits right under the scan count,
+        // which it explains.
+        let _ = writeln!(
+            s,
+            "skipped (unchanged): {} files",
+            self.warm_skipped.load(Relaxed)
+        );
         let _ = writeln!(
             s,
             "bytes scanned:    {}",
@@ -192,6 +200,14 @@ mod tests {
     fn fresh_stats_report_no_skips() {
         let s = Stats::new();
         assert!(!s.had_skips());
+    }
+
+    #[test]
+    fn warm_files_are_reported_as_unchanged() {
+        let s = Stats::new();
+        s.warm_skipped.store(2, Relaxed);
+        let text = s.render(false);
+        assert!(text.contains("skipped (unchanged): 2 files"), "{text}");
     }
 
     #[test]

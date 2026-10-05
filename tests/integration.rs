@@ -121,12 +121,16 @@ fn cfg(dir: &Path, dry_run: bool, min_match: u64) -> Config {
         roots: vec![dir.to_path_buf()],
         dry_run,
         jobs: 4,
+        dedup_jobs: 4,
         block_size: 4096,
         anchor_rate: 32,
         min_match,
         excludes: vec![],
         one_file_system: false,
         strict: false,
+        hashfile: None,
+        scan_only: false,
+        dedupe_only: false,
     }
 }
 
@@ -325,6 +329,7 @@ fn second_run_is_a_no_op() {
     // guard alone.
     let single_threaded = Config {
         jobs: 1,
+        dedup_jobs: 1,
         ..cfg(dir.path(), false, 65536)
     };
 
@@ -451,10 +456,12 @@ fn dry_run_prediction_matches_the_real_run() {
     // comment) but was missed here.
     let dry_cfg = Config {
         jobs: 1,
+        dedup_jobs: 1,
         ..cfg(dir.path(), true, 65536)
     };
     let wet_cfg = Config {
         jobs: 1,
+        dedup_jobs: 1,
         ..cfg(dir.path(), false, 65536)
     };
 

@@ -33,6 +33,29 @@ fn report_value<'a>(stdout: &'a str, label: &str) -> &'a str {
         .trim()
 }
 
+/// The anchor count from the closing `index: N anchors over X` line.
+fn index_anchors(stdout: &str) -> u64 {
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("index: "))
+        .unwrap_or_else(|| panic!("no index: line in report:\n{stdout}"));
+    line["index: ".len()..]
+        .split_whitespace()
+        .next()
+        .unwrap_or_else(|| panic!("malformed index line: {line}"))
+        .parse()
+        .expect("anchor count is a number")
+}
+
+/// A hashfile path inside its own temporary directory — outside every
+/// scanned fixture, so the walk never sees (and hashes) the database file
+/// itself. The `TempDir` must stay bound for the test's duration.
+fn hashfile() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir_in(test_root()).unwrap();
+    let path = dir.path().join("h.db");
+    (dir, path)
+}
+
 #[test]
 fn help_lists_the_scan_subcommand() {
     Command::cargo_bin("fsdedup")
@@ -173,4 +196,225 @@ fn real_run_deduplicates_and_keeps_content_intact() {
 
     assert_eq!(std::fs::read(&a).unwrap(), data);
     assert_eq!(std::fs::read(&b).unwrap(), data);
+}
+
+#[test]
+fn second_run_with_hashfile_is_fully_warm() {
+    let dir = tempfile::tempdir_in(test_root()).unwrap();
+    let data = payload(1 << 20); // 1 МиБ
+    write(dir.path(), "a.bin", &data);
+    write(dir.path(), "b.bin", &data);
+    let (_hf_dir, hf) = hashfile();
+
+    let first = Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--no-progress"])
+        .arg("--hashfile")
+        .arg(&hf)
+        .arg(dir.path())
+        .assert()
+        .success();
+
+    // The second run's warmness means nothing unless the first actually
+    // built an index.
+    let stdout = String::from_utf8_lossy(&first.get_output().stdout);
+    assert!(
+        index_anchors(&stdout) > 0,
+        "first run indexed no anchors:\n{stdout}"
+    );
+
+    let second = Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--no-progress"])
+        .arg("--hashfile")
+        .arg(&hf)
+        .arg(dir.path())
+        .assert()
+        .success();
+
+    let stdout = String::from_utf8_lossy(&second.get_output().stdout);
+    assert_eq!(
+        report_value(&stdout, "files scanned:"),
+        "0",
+        "the second run must not re-read any content:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("skipped (unchanged): 2 files"),
+        "both files are unchanged, both must be reported warm:\n{stdout}"
+    );
+}
+
+#[test]
+fn scan_only_then_dedupe_only_equals_fused() {
+    let mk = |dir: &std::path::Path| {
+        let data = payload(1 << 20);
+        write(dir, "a.bin", &data);
+        write(dir, "b.bin", &data);
+    };
+    let fused_dir = tempfile::tempdir_in(test_root()).unwrap();
+    let phased_dir = tempfile::tempdir_in(test_root()).unwrap();
+    mk(fused_dir.path());
+    mk(phased_dir.path());
+    let (_fused_hf_dir, fused_hf) = hashfile();
+    let (_phased_hf_dir, phased_hf) = hashfile();
+
+    // jobs = 1 and --dedup-jobs 1 pin the claim and execution order, the
+    // same way they do for the exact-figure assertions above — the two
+    // totals must be directly comparable.
+    let fused = Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--no-progress", "--jobs", "1"])
+        .arg("--hashfile")
+        .arg(&fused_hf)
+        .arg(fused_dir.path())
+        .assert()
+        .success();
+    let fused_out = String::from_utf8_lossy(&fused.get_output().stdout).into_owned();
+
+    Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--scan-only", "--no-progress", "--jobs", "1"])
+        .arg("--hashfile")
+        .arg(&phased_hf)
+        .arg(phased_dir.path())
+        .assert()
+        .success();
+
+    // No PATHS: the dedupe-only run takes its inventory from the hashfile.
+    let phased = Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args([
+            "scan",
+            "--dedupe-only",
+            "--no-progress",
+            "--dedup-jobs",
+            "1",
+        ])
+        .arg("--hashfile")
+        .arg(&phased_hf)
+        .assert()
+        .success();
+    let phased_out = String::from_utf8_lossy(&phased.get_output().stdout).into_owned();
+
+    assert_eq!(
+        report_value(&fused_out, "freed:"),
+        report_value(&phased_out, "freed:"),
+        "the phased run freed a different amount than the fused one:\n\
+         fused:\n{fused_out}\nphased:\n{phased_out}"
+    );
+}
+
+#[test]
+fn dedupe_only_without_hashfile_fails() {
+    let dir = tempfile::tempdir_in(test_root()).unwrap();
+    Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--dedupe-only", "--no-progress"])
+        .arg(dir.path())
+        .assert()
+        .code(1)
+        .stderr(contains("--hashfile"));
+}
+
+#[test]
+fn param_mismatch_is_refused_before_any_work() {
+    let dir = tempfile::tempdir_in(test_root()).unwrap();
+    write(dir.path(), "a.bin", &payload(1 << 20));
+    let (_hf_dir, hf) = hashfile();
+
+    Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--no-progress"])
+        .arg("--hashfile")
+        .arg(&hf)
+        .arg(dir.path())
+        .assert()
+        .success();
+
+    // A different --anchor-rate is a different index: the run must be
+    // refused on the stored fingerprint, before a single file is read.
+    let refused = Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--no-progress", "--anchor-rate", "8"])
+        .arg("--hashfile")
+        .arg(&hf)
+        .arg(dir.path())
+        .assert()
+        .code(1)
+        .stderr(contains("dedup.params"));
+
+    let stdout = String::from_utf8_lossy(&refused.get_output().stdout);
+    assert!(
+        !stdout.contains("files scanned:"),
+        "the run must be refused before any work, not after:\n{stdout}"
+    );
+}
+
+#[test]
+fn corrupt_hashfile_fails_with_clear_error() {
+    let dir = tempfile::tempdir_in(test_root()).unwrap();
+    let (_hf_dir, hf) = hashfile();
+    std::fs::write(&hf, b"not a database").unwrap();
+
+    let run = Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--no-progress"])
+        .arg("--hashfile")
+        .arg(&hf)
+        .arg(dir.path())
+        .assert()
+        .code(1);
+
+    // Spec §8: SQLite failures are fatal with the hashfile named — never a
+    // panic with a backtrace, and never a silently shortened run.
+    let stderr = String::from_utf8_lossy(&run.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains(hf.to_str().unwrap()),
+        "the error must name the hashfile:\n{stderr}"
+    );
+    assert!(stderr.contains("not a database"), "{stderr}");
+    assert!(
+        !stderr.contains("panicked"),
+        "a corrupt hashfile must fail cleanly, not panic:\n{stderr}"
+    );
+}
+
+#[test]
+fn all_warm_run_reports_zero_work_and_exits_zero() {
+    let dir = tempfile::tempdir_in(test_root()).unwrap();
+    // One lone file: above the default --min-match so the first run really
+    // hashes it, and with no duplicate in sight, so the second run has no
+    // dedup work to hide behind.
+    write(dir.path(), "a.bin", &payload(128 << 10));
+    let (_hf_dir, hf) = hashfile();
+
+    Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--no-progress"])
+        .arg("--hashfile")
+        .arg(&hf)
+        .arg(dir.path())
+        .assert()
+        .success();
+
+    let second = Command::cargo_bin("fsdedup")
+        .unwrap()
+        .args(["scan", "--no-progress"])
+        .arg("--hashfile")
+        .arg(&hf)
+        .arg(dir.path())
+        .assert()
+        .success();
+
+    let stdout = String::from_utf8_lossy(&second.get_output().stdout);
+    assert_eq!(
+        report_value(&stdout, "files scanned:"),
+        "0",
+        "the file is unchanged, nothing may be re-read:\n{stdout}"
+    );
+    assert_eq!(
+        report_value(&stdout, "deduped:"),
+        "0",
+        "a single file has nothing to deduplicate:\n{stdout}"
+    );
 }

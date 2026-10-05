@@ -39,7 +39,9 @@ pub struct Modes {
     /// Deduplicate from already-committed anchors without a walk: no walk
     /// thread, no hashing workers — a single producer derives the pairs from
     /// the database and feeds the same pair channel. Takes precedence over
-    /// `scan_only` (the CLI refuses the combination; Task 9).
+    /// `scan_only` (the CLI refuses the combination; Task 9). The `files`
+    /// iterator passed to [`run`] is ignored in this mode: the inventory
+    /// comes from the database, not the walk.
     pub dedupe_only: bool,
 }
 
@@ -137,9 +139,10 @@ pub fn run<B: FsBackend, P: Progress>(
         // while a worker processes a pair, the receiver stays free for the
         // others.
         let pair_rx = Arc::new(Mutex::new(pair_rx));
-        // Task 9 splits this off as `--dedup-jobs`; until then the dedup
-        // stage is sized like the hashing stage.
-        let dedup_hs: Vec<_> = (0..cfg.jobs.max(1))
+        // `--dedup-jobs`: the count bounds how many pairs execute
+        // concurrently. Receives are serialized on the shared channel lock;
+        // the verify/plan/execute work between them is not.
+        let dedup_hs: Vec<_> = (0..cfg.dedup_jobs.max(1))
             .map(|_| {
                 let rx = Arc::clone(&pair_rx);
                 let ctx = &d_ctx;
@@ -568,7 +571,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::index::memory::MemoryIndex;
-    use crate::index::sqlite::SqliteIndex;
+    use crate::index::sqlite::{PendingClaim, SqliteIndex};
     use crate::types::{FileId, Location};
     use dashmap::DashMap;
     use fs_core::fs::fake::{FakeBackend, FakeHandle};
@@ -602,6 +605,9 @@ mod tests {
             // dedup worker takes pairs in send order, so region coverage
             // stays deterministic.
             jobs: 1,
+            // The dedup stage is sized like the hashing stage here, exactly
+            // as the conveyor did before `--dedup-jobs` split them apart.
+            dedup_jobs: 1,
             block_size: BS,
             // anchor_rate = 1 индексирует каждый блок: тестам нужен
             // детерминизм, а не экономия памяти.
@@ -610,12 +616,16 @@ mod tests {
             excludes: vec![],
             one_file_system: false,
             strict: false,
+            hashfile: None,
+            scan_only: false,
+            dedupe_only: false,
         }
     }
 
     fn cfg_with_jobs(dry_run: bool, jobs: usize) -> Config {
         Config {
             jobs,
+            dedup_jobs: jobs,
             ..cfg(dry_run)
         }
     }
@@ -649,7 +659,7 @@ mod tests {
         _dir: tempfile::TempDir,
         db: Arc<Db>,
         writer: Arc<DbWriter>,
-        pending: Arc<DashMap<u64, Location>>,
+        pending: Arc<DashMap<u64, PendingClaim>>,
         index: MemoryIndex,
         epoch: i64,
     }
@@ -658,7 +668,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Db::open(&dir.path().join("h.db")).unwrap());
         let epoch = db.run_epoch_bump().unwrap();
-        let pending: Arc<DashMap<u64, Location>> = Arc::new(DashMap::new());
+        let pending: Arc<DashMap<u64, PendingClaim>> = Arc::new(DashMap::new());
         let for_writer = Arc::clone(&pending);
         let writer = DbWriter::spawn(
             Arc::clone(&db),

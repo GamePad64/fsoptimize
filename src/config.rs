@@ -8,13 +8,21 @@ pub const DEFAULT_MIN_MATCH: u64 = 65536;
 pub struct Config {
     pub roots: Vec<PathBuf>,
     pub dry_run: bool,
+    /// Hashing width (`-j/--jobs`).
     pub jobs: usize,
+    /// Dedup workers (`--dedup-jobs`).
+    pub dedup_jobs: usize,
     pub block_size: u32,
     pub anchor_rate: u32,
     pub min_match: u64,
     pub excludes: Vec<String>,
     pub one_file_system: bool,
     pub strict: bool,
+    /// Path to the persistent hashfile; `None` means a temporary database
+    /// that is deleted at exit (one-shot behavior).
+    pub hashfile: Option<PathBuf>,
+    pub scan_only: bool,
+    pub dedupe_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -27,6 +35,10 @@ pub enum ConfigError {
     MinMatchTooSmall { min_match: u64, block_size: u32 },
     #[error("--block-size ({block_size}) must be a multiple of the filesystem block size ({fs_block_size})")]
     BlockSizeNotMultipleOfFsBlock { block_size: u32, fs_block_size: u32 },
+    #[error("--dedupe-only requires --hashfile")]
+    HashfileRequired,
+    #[error("--scan-only and --dedupe-only are mutually exclusive")]
+    ModesExclusive,
     #[error("no paths given")]
     NoRoots,
 }
@@ -42,8 +54,37 @@ impl Config {
         hash & self.anchor_mask() == 0
     }
 
+    /// Fingerprint of everything the committed anchors depend on: the
+    /// hashing parameters plus the scan scope. Stored in the hashfile's
+    /// `dedup.params` meta key on the first run; a later run that computes
+    /// a different fingerprint must refuse the hashfile, not reuse it.
+    pub fn params_fingerprint(&self) -> String {
+        // Sorted: the CLI argument order is not a parameter.
+        let mut roots: Vec<String> = self
+            .roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        roots.sort();
+        let mut excludes = self.excludes.clone();
+        excludes.sort();
+        format!(
+            "{}|{}|{}|{roots:?}|{excludes:?}",
+            self.block_size, self.anchor_rate, self.min_match
+        )
+    }
+
     /// Проверки, не требующие доступа к файловой системе.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        // Mode errors come first: a dedupe-only run without a hashfile must
+        // report that, not "no paths given" — its roots legitimately start
+        // out empty because they are about to be taken from the hashfile.
+        if self.dedupe_only && self.hashfile.is_none() {
+            return Err(ConfigError::HashfileRequired);
+        }
+        if self.scan_only && self.dedupe_only {
+            return Err(ConfigError::ModesExclusive);
+        }
         if self.roots.is_empty() {
             return Err(ConfigError::NoRoots);
         }
@@ -103,12 +144,16 @@ mod tests {
             roots: vec![PathBuf::from("/tmp")],
             dry_run: false,
             jobs: 4,
+            dedup_jobs: 4,
             block_size: DEFAULT_BLOCK_SIZE,
             anchor_rate: DEFAULT_ANCHOR_RATE,
             min_match: DEFAULT_MIN_MATCH,
             excludes: vec![],
             one_file_system: false,
             strict: false,
+            hashfile: None,
+            scan_only: false,
+            dedupe_only: false,
         }
     }
 
@@ -164,6 +209,50 @@ mod tests {
         let mut c = cfg();
         c.roots.clear();
         assert_eq!(c.validate(), Err(ConfigError::NoRoots));
+    }
+
+    #[test]
+    fn dedupe_only_requires_hashfile() {
+        let mut c = cfg();
+        c.dedupe_only = true;
+        assert_eq!(c.validate(), Err(ConfigError::HashfileRequired));
+    }
+
+    #[test]
+    fn scan_only_and_dedupe_only_are_exclusive() {
+        let mut c = cfg();
+        c.hashfile = Some(PathBuf::from("h.db"));
+        c.scan_only = true;
+        c.dedupe_only = true;
+        assert_eq!(c.validate(), Err(ConfigError::ModesExclusive));
+    }
+
+    #[test]
+    fn scan_only_needs_no_hashfile() {
+        // `--scan-only` without `--hashfile` still makes sense: a one-shot
+        // walk that hashes nothing twice. Only `--dedupe-only` demands a
+        // hashfile, because its whole inventory comes from one.
+        let mut c = cfg();
+        c.scan_only = true;
+        assert_eq!(c.validate(), Ok(()));
+    }
+
+    #[test]
+    fn fingerprint_ignores_root_and_exclude_order() {
+        let mut a = cfg();
+        a.roots = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        a.excludes = vec!["*.o".to_string(), "*.tmp".to_string()];
+        let mut b = a.clone();
+        b.roots.reverse();
+        b.excludes.reverse();
+        assert_eq!(
+            a.params_fingerprint(),
+            b.params_fingerprint(),
+            "CLI argument order must not matter"
+        );
+
+        b.anchor_rate = 8;
+        assert_ne!(a.params_fingerprint(), b.params_fingerprint());
     }
 
     #[test]
