@@ -62,8 +62,8 @@ impl Db {
         }
     }
 
-    /// Insert-or-update by (dev, ino). A stat change resets `status` to 0
-    /// (the spec's purge-before-rehash rule) and returns true.
+    /// Insert-or-update by (dev, ino); returns true when the statement wrote
+    /// (inserted or updated).
     pub fn upsert_file(
         &self,
         id: FileId,
@@ -169,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn upsert_updates_stat_and_resets_status() {
+    fn upsert_stores_passed_stat_and_status() {
         let (_d, db) = db();
         db.upsert_file(FileId { dev: 1, ino: 2 }, "/a", 100, 5, 1)
             .unwrap();
@@ -178,6 +178,16 @@ mod tests {
         let st = db.lookup(FileId { dev: 1, ino: 2 }).unwrap().unwrap();
         assert_eq!((st.size, st.mtime_ns, st.status), (200, 9, 0));
         assert_eq!(st.file_id, 1);
+        // Honest reset semantics: the stored status is whatever the caller
+        // passed, nothing more. The layer neither forces 0 nor preserves 1.
+        db.upsert_file(FileId { dev: 1, ino: 2 }, "/a", 300, 11, 1)
+            .unwrap();
+        let st = db.lookup(FileId { dev: 1, ino: 2 }).unwrap().unwrap();
+        assert_eq!((st.size, st.status), (300, 1));
+        db.upsert_file(FileId { dev: 1, ino: 2 }, "/a", 400, 13, 0)
+            .unwrap();
+        let st = db.lookup(FileId { dev: 1, ino: 2 }).unwrap().unwrap();
+        assert_eq!((st.size, st.status), (400, 0));
     }
 
     #[test]
