@@ -46,6 +46,41 @@ Success criteria:
 - After the rustix migration, libc is gone from `Cargo.toml` and all existing
   tests pass unmodified.
 
+### 1.1 Target filesystems and platform
+
+The target platform is Linux. Target filesystems: **btrfs, bcachefs, XFS,
+ZFS**.
+
+fsdedup keeps no filesystem allowlist. Capability is decided per device by
+the existing empirical probe: it attempts a real `FIDEDUPERANGE` on a real
+file and lets the kernel answer. Consequences per target:
+
+- **btrfs** — verified by hand, including compressed extents and idempotency
+  (KNOWN-ISSUES.md, "Verification status").
+- **XFS, bcachefs** — expected to work through the same probe; not yet tested
+  on live filesystems.
+- **ZFS** — OpenZFS merged `FIDEDUPERANGE` via block cloning into master on
+  2026-08-20 (commit `afb4010`, closing issues #11065 and #18745). No
+  released version ships it yet — the current 2.4.x line answers
+  `EOPNOTSUPP` — so the probe classifies today's released ZFS as unsupported
+  and skips it cleanly. On a post-merge OpenZFS the same probe enables fsdedup
+  with no code change: upstream compares ranges byte-for-byte before cloning,
+  reports already-shared ranges as fully deduped, maps `EBADE` to the
+  "differs" status fsdedup already classifies, leaves mtime/ctime untouched
+  (so incremental re-runs keep working), and requires the `block_cloning`
+  pool feature (OpenZFS 2.2+). The userspace-compare + `FICLONERANGE`
+  fallback that [zfs-dedup](https://github.com/Mic92/zfs-dedup) offers for
+  today's released ZFS is deliberately not adopted here (§12): it races a
+  userspace comparison against a separate cloning write — fsdedup's safety
+  model is that the *kernel* verifies every byte it shares — and the clone
+  bumps mtime, which would defeat this design's change detection.
+
+**macOS/APFS is an explicit non-goal.** APFS exposes no public API for
+atomic range deduplication: `clonefile()` clones only at copy time, and the
+dedupe path inside XNU is private SPI. Should that ever change, the
+`FsBackend` trait is the seam a macOS backend would live behind; nothing in
+this design precludes it.
+
 ## 2. Decisions and rationale
 
 ### 2.1 Evolve fsdedup, keep the anchor algorithm
@@ -310,13 +345,18 @@ Nothing in the run scales with total data volume or total file count.
 
 `stats`/`history` subcommands; `--json` progress output; btrfs
 snapshot hash-copying; a systemd unit; content-defined chunking (byte-shifted
-duplicates stay undetectable); dedup across devices; `--rebuild`; a daemon or
+duplicates stay undetectable); dedup across devices; macOS/APFS support (no
+public dedup API, §1.1); a userspace-compare + `FICLONERANGE` fallback for
+pre-`FIDEDUPERANGE` ZFS — it violates the kernel-verifies-every-byte safety
+model with a TOCTOU window and bumps mtime, defeating change detection
+(precedent: zfs-dedup's `--force` flag, §1.1); `--rebuild`; a daemon or
 scheduler around the split modes; hashfile `VACUUM` tooling.
 
 ## 13. Documentation updates
 
 - README: a hashfile section (what persists, warm-run behavior, the
-  size-per-TiB figure), the new flags, the two split modes.
+  size-per-TiB figure), the new flags, the two split modes, and the target
+  list expanded with ZFS under the probe caveat of §1.1.
 - KNOWN-ISSUES.md: retire "The index is unbounded" and "No index bound, no
   `--max-index`"; everything else stands, including the capability-probe and
   geometry-debt items, which this design does not touch.
