@@ -167,13 +167,15 @@ dedup (y threads)                        index-writer (1 thread)
   (the probe is unchanged); the index itself is one database — `dev` lives in
   the `files` table, and dedup was already impossible across devices.
 - **Ownership and races.** First-wins on a hash is resolved by the pending
-  window's entry API within the window and by `INSERT OR IGNORE` on the
-  primary key at commit; there is always exactly one committed owner. A
-  residual cross-window race (a hash committed between a reader's window miss
-  and its DB miss) can produce two transient owners — the same race class the
-  codebase already documents and bounds with
-  `dedup_race_with_multiple_jobs_stays_bounded`; the kernel validates every
-  byte before sharing, so the worst case is redundant work.
+  window's entry API within the window; only the winner queues an anchor
+  claim, and every other caller receives the owner's location. Committed
+  state stores every occurrence (§4 amendment); the owner is the
+  lowest-rowid occurrence, so from every reader's viewpoint there is exactly
+  one committed owner per hash. A residual cross-window race (a hash
+  committed between a reader's window miss and its DB miss) can produce two
+  transient owners — the same race class the codebase already documents and
+  bounds with `dedup_race_with_multiple_jobs_stays_bounded`; the kernel
+  validates every byte before sharing, so the worst case is redundant work.
 
 ## 4. Data model
 
@@ -199,13 +201,27 @@ CREATE TABLE files(
 );
 
 CREATE TABLE anchors(
-  hash    INTEGER PRIMARY KEY,         -- xxh3 u64 reinterpreted as i64
+  hash    INTEGER NOT NULL,            -- xxh3 u64 reinterpreted as i64
   file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  offset  INTEGER NOT NULL
+  offset  INTEGER NOT NULL,
+  PRIMARY KEY (hash, file_id, offset)
 );
 
 CREATE INDEX anchors_by_file ON anchors(file_id);  -- purge and delete-by-file
 ```
+
+Amendment (2026-10-05, Task 8 ruling): anchors is an **occurrence registry** —
+one row per (hash, file, offset), not one row per hash. The original
+owners-only schema (`hash` as the sole primary key) made `--dedupe-only`
+impossible: the database never learned about files whose anchor hit an
+existing owner, so the SQL matcher's GROUP BY was empty by construction.
+The **owner** of a hash is the lowest-rowid occurrence (first commit; the
+single-threaded FIFO writer makes insertion order deterministic; ownership
+may shift between runs when a file is re-hashed, which is acceptable — the
+owner is just "a file with this content"). Fused and `--scan-only` runs
+record every occurrence, which grows the hashfile in proportion to
+duplicated anchored content: the figure below covers unique content;
+heavily duplicated trees scale above it.
 
 Hashfile size at defaults is on the order of 400–500 MB per TiB of scanned
 data (about 40–50 bytes per anchor row in the btree). Purged rows leave free
