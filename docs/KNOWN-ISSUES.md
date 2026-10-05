@@ -63,6 +63,17 @@ Ordered roughly by severity, as triaged in the final whole-branch review.
   uninterruptible stretch — a second Ctrl-C during hashing of one huge file
   will not abort it early.
 
+- **A `SIGINT`/`SIGTERM` that arrives before the signal handlers are
+  installed kills the process outright.** The handlers go up only after the
+  hashfile is opened, the run parameters checked and the capability probe
+  finished; a signal inside that window takes the default disposition —
+  immediate death, no report, no `interrupted` message on stderr. Safe by
+  construction (nothing has been deduplicated yet; a hashfile left by an
+  earlier run is untouched), but it is a second window beside the mid-hash
+  one above. Observed in practice with a signal fired under a second after
+  start, while writeback from the freshly created scan tree was still
+  draining.
+
 - **An I/O error out of `dedup::execute` leaves its region unmarked.** When
   `execute` returns an error partway through a region, `PlannedRanges` is
   not updated to cover any of it (the comment above the call site was

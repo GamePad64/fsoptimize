@@ -1,6 +1,6 @@
 # fsdedup
 
-Block-level deduplicator for filesystems with reflink support (btrfs, XFS, bcachefs).
+Block-level deduplicator for filesystems with reflink support (btrfs, XFS, bcachefs, ZFS).
 Finds identical blocks across files and makes them share the same physical extents
 via `FIDEDUPERANGE`. **No root required.**
 
@@ -8,7 +8,10 @@ Verified by hand on live btrfs: two independent identical 8 MiB files converge t
 one physical extent, gain the `shared` flag, checksums are unchanged, and a second
 run is a no-op. XFS and bcachefs are expected to work too — the capability probe is
 empirical (it tries `FIDEDUPERANGE` on a real file and asks the kernel) rather than
-a filesystem allowlist — but they have not been tested.
+a filesystem allowlist — but they have not been tested. Released OpenZFS has no
+`FIDEDUPERANGE` yet (it exists on master only, as of writing), so the probe reports
+today's ZFS as unsupported and skips it cleanly; a release that ships it will work
+with no code change.
 
 ## How it works
 
