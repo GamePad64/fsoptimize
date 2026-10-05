@@ -7,14 +7,14 @@ use walkdir::WalkDir;
 
 use crate::id::FileId;
 
-/// Файл, отобранный для сканирования.
+/// A file selected for scanning.
 #[derive(Debug, Clone)]
 pub struct WalkEntry {
     pub path: PathBuf,
     pub id: FileId,
     pub size: u64,
-    /// Время модификации с точностью до наносекунд — ключ инкрементного
-    /// пропуска: совпадение с записью в hashfile означает «не перечитывать».
+    /// Modification time in nanoseconds — the incremental-skip key: a match
+    /// against the hashfile row means the content is not re-read.
     pub mtime_ns: i64,
 }
 
@@ -42,22 +42,22 @@ pub fn build_globset(patterns: &[String]) -> Result<GlobSet, globset::Error> {
     b.build()
 }
 
-/// Потоковый обход указанных корней: `Iterator<Item = WalkEntry>`, отдающий
-/// файлы по мере обнаружения, без промежуточного вектора.
+/// Streaming walk over the given roots: an `Iterator<Item = WalkEntry>` that
+/// hands out files as they are discovered, with no intermediate vector.
 ///
-/// Симлинки не раскрываются, каталоги в результат не попадают, жёсткие
-/// ссылки схлопываются в один кандидат по `FileId` — набор выданных записей
-/// и счётчики совпадают со старой `walk()` один в один. Статистика копится
-/// по мере обхода и доступна через [`WalkStream::stats`], в том числе после
-/// слива итератора.
+/// Symlinks are not followed, directories are not returned, hard links
+/// collapse into a single entry by `FileId` — the set of yielded entries and
+/// the counters match the old `walk()` exactly. Statistics accumulate as the
+/// walk proceeds and are available via [`WalkStream::stats`], including after
+/// the iterator is drained.
 pub struct WalkStream {
-    /// Ещё не начатые корни; обходчик очередного создаётся лениво, когда
-    /// исчерпан предыдущий.
+    /// Roots not yet started; each root's walker is created lazily, when the
+    /// previous one is exhausted.
     roots: std::vec::IntoIter<PathBuf>,
-    /// Обход текущего корня.
+    /// Walk over the current root.
     current: Option<walkdir::IntoIter>,
     params: WalkParams,
-    /// Иноды, уже выданные в этом обходе: защита от дублей жёстких ссылок.
+    /// Inodes already yielded in this walk: the hard-link duplicate guard.
     seen: HashSet<FileId>,
     stats: WalkStats,
 }
@@ -73,7 +73,7 @@ impl WalkStream {
         }
     }
 
-    /// Счётчики фильтрации, накопленные на данный момент.
+    /// Filtering counters accumulated so far.
     pub fn stats(&self) -> &WalkStats {
         &self.stats
     }
@@ -139,7 +139,7 @@ impl Iterator for WalkStream {
                 ino: md.st_ino(),
             };
             if !self.seen.insert(id) {
-                // Жёсткая ссылка на уже учтённый инод: данные те же самые.
+                // A hard link to an already-counted inode: the data is the same.
                 self.stats.hardlink_dups += 1;
                 continue;
             }

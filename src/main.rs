@@ -172,9 +172,9 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
         one_file_system: cfg.one_file_system,
         min_size: cfg.min_match,
     };
-    // Пока конвейер принимает срез целиком (задача 7 переписывает его на
-    // конвейер), сливаем поток в вектор: поведение и итог прогресс-бара
-    // остаются прежними. `by_ref` оставляет поток живым для `stats()`.
+    // Until the conveyor lands (Task 7), the pipeline still takes a whole
+    // slice, so collect the stream into a Vec: behavior and the progress-bar
+    // total stay identical. `by_ref` keeps the stream alive for `stats()`.
     let mut stream = walk::WalkStream::new(&cfg.roots, &wp);
     let candidates: Vec<WalkEntry> = stream.by_ref().collect();
     let wstats = stream.stats().clone();
