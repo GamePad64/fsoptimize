@@ -283,7 +283,7 @@ name = "fs-core"
 version = "0.1.0"
 dependencies = [
  "globset",
- "libc",
+ "rustix",
  "tempfile",
  "tracing",
  "walkdir",
@@ -299,10 +299,10 @@ dependencies = [
  "dashmap",
  "fs-core",
  "indicatif",
- "libc",
  "predicates",
  "proptest",
  "rayon",
+ "rustix",
  "signal-hook",
  "tempfile",
  "thiserror",

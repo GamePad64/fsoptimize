@@ -8,6 +8,6 @@ license = "MIT"
 [dependencies]
 walkdir = "2"
 globset = "0.4"
-libc = "0.2"        # removed in Task 2
+rustix = { version = "1", features = ["fs", "std"] }
 tempfile = "3"      # test-only usage today; keep until tests move prove otherwise
 tracing = "0.1"

@@ -4,6 +4,8 @@ use std::os::linux::fs::MetadataExt;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
+use rustix::io::Errno;
+
 use crate::fs::{ffi, DedupOutcome, Extent, ExtentFlags, FsBackend};
 use crate::id::FileId;
 
@@ -65,8 +67,8 @@ impl FsBackend for LinuxBackend {
             Ok((other, _)) => Err(io::Error::other(format!(
                 "FIDEDUPERANGE returned unknown status {other}"
             ))),
-            Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => Ok(DedupOutcome::Unsupported),
-            Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => Ok(DedupOutcome::Unsupported),
+            Err(e) if ffi::errno_of(&e) == Some(Errno::OPNOTSUPP) => Ok(DedupOutcome::Unsupported),
+            Err(e) if ffi::errno_of(&e) == Some(Errno::NOTTY) => Ok(DedupOutcome::Unsupported),
             // EBADE ядро возвращает, когда длина не выровнена и диапазон не
             // упирается в конец файла-цели. Это баг вызывающего, а не ФС.
             Err(e) => Err(e),

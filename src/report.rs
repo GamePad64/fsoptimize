@@ -71,17 +71,18 @@ impl Stats {
 
     /// Раскладывает ошибку ввода-вывода по причинам пропуска.
     pub fn classify(e: &std::io::Error) -> SkipReason {
-        match e.raw_os_error() {
-            Some(libc::EACCES) | Some(libc::EPERM) => SkipReason::Permission,
-            Some(libc::EROFS) => SkipReason::ReadOnly,
-            Some(libc::ETXTBSY) | Some(libc::EBUSY) => SkipReason::Busy,
-            Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => SkipReason::Unsupported,
-            Some(libc::ENOENT) | Some(libc::ESTALE) => SkipReason::Vanished,
+        use rustix::io::Errno;
+        match fs_core::fs::ffi::errno_of(e) {
+            Some(Errno::ACCESS | Errno::PERM) => SkipReason::Permission,
+            Some(Errno::ROFS) => SkipReason::ReadOnly,
+            Some(Errno::TXTBSY | Errno::BUSY) => SkipReason::Busy,
+            Some(Errno::OPNOTSUPP | Errno::NOTTY) => SkipReason::Unsupported,
+            Some(Errno::NOENT | Errno::STALE) => SkipReason::Vanished,
             // EINVAL — невыровненный или иначе некорректный запрос к ядру.
             // EBADE FIDEDUPERANGE возвращает, когда длина не выровнена и
             // диапазон не упирается в конец файла-цели (см. fs/linux.rs).
             // Оба — баг вызывающего, а не свойство ФС или диска.
-            Some(libc::EINVAL) | Some(libc::EBADE) => SkipReason::Internal,
+            Some(Errno::INVAL | Errno::BADE) => SkipReason::Internal,
             _ => SkipReason::Io,
         }
     }
@@ -155,19 +156,20 @@ mod tests {
 
     #[test]
     fn errno_is_classified() {
+        use rustix::io::Errno;
         let e = |n| std::io::Error::from_raw_os_error(n);
-        assert_eq!(Stats::classify(&e(libc::EACCES)), SkipReason::Permission);
-        assert_eq!(Stats::classify(&e(libc::EPERM)), SkipReason::Permission);
-        assert_eq!(Stats::classify(&e(libc::EROFS)), SkipReason::ReadOnly);
-        assert_eq!(Stats::classify(&e(libc::ETXTBSY)), SkipReason::Busy);
+        assert_eq!(Stats::classify(&e(Errno::ACCESS.raw_os_error())), SkipReason::Permission);
+        assert_eq!(Stats::classify(&e(Errno::PERM.raw_os_error())), SkipReason::Permission);
+        assert_eq!(Stats::classify(&e(Errno::ROFS.raw_os_error())), SkipReason::ReadOnly);
+        assert_eq!(Stats::classify(&e(Errno::TXTBSY.raw_os_error())), SkipReason::Busy);
         assert_eq!(
-            Stats::classify(&e(libc::EOPNOTSUPP)),
+            Stats::classify(&e(Errno::OPNOTSUPP.raw_os_error())),
             SkipReason::Unsupported
         );
-        assert_eq!(Stats::classify(&e(libc::ENOENT)), SkipReason::Vanished);
-        assert_eq!(Stats::classify(&e(libc::EINVAL)), SkipReason::Internal);
-        assert_eq!(Stats::classify(&e(libc::EBADE)), SkipReason::Internal);
-        assert_eq!(Stats::classify(&e(libc::EIO)), SkipReason::Io);
+        assert_eq!(Stats::classify(&e(Errno::NOENT.raw_os_error())), SkipReason::Vanished);
+        assert_eq!(Stats::classify(&e(Errno::INVAL.raw_os_error())), SkipReason::Internal);
+        assert_eq!(Stats::classify(&e(Errno::BADE.raw_os_error())), SkipReason::Internal);
+        assert_eq!(Stats::classify(&e(Errno::IO.raw_os_error())), SkipReason::Io);
     }
 
     #[test]

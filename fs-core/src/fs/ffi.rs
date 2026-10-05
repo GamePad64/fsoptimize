@@ -3,17 +3,27 @@
 //! Определения соответствуют `include/uapi/linux/fiemap.h` и
 //! `include/uapi/linux/fs.h`.
 
-use std::ffi::CString;
 use std::fs::File;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
+use rustix::ioctl::{self, Direction, Updater, opcode};
+
 // _IOWR('f', 11, struct fiemap), sizeof(struct fiemap) == 32
-pub const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
+pub const FS_IOC_FIEMAP: ioctl::Opcode =
+    opcode::from_components(Direction::ReadWrite, b'f', 11, std::mem::size_of::<FiemapHeader>());
 // _IOWR(0x94, 54, struct file_dedupe_range), sizeof == 24
-pub const FIDEDUPERANGE: libc::c_ulong = 0xC018_9436;
+pub const FIDEDUPERANGE: ioctl::Opcode = opcode::from_components(
+    Direction::ReadWrite,
+    0x94,
+    54,
+    std::mem::size_of::<FileDedupeRangeHeader>(),
+);
+// rustix 1.0 removed the ioctl_* macro family; the opcodes above are computed
+// with `opcode::from_components` and pinned here to the kernel UAPI values.
+const _: () = assert!(FS_IOC_FIEMAP == 0xC020_660B);
+const _: () = assert!(FIDEDUPERANGE == 0xC018_9436);
 
 pub const FIEMAP_FLAG_SYNC: u32 = 0x0001;
 
@@ -82,62 +92,58 @@ const _: () = assert!(std::mem::size_of::<FiemapExtent>() == 56);
 const _: () = assert!(std::mem::size_of::<FileDedupeRangeHeader>() == 24);
 const _: () = assert!(std::mem::size_of::<FileDedupeRangeInfo>() == 32);
 
+const FIEMAP_BATCH: usize = 256;
+
+/// Header plus FIEMAP_BATCH extent slots, laid out exactly as the kernel
+/// expects behind the FS_IOC_FIEMAP pointer.
+#[repr(C)]
+struct FiemapBuf {
+    hdr: FiemapHeader,
+    exts: [FiemapExtent; FIEMAP_BATCH],
+}
+const _: () = assert!(std::mem::size_of::<FiemapBuf>() == 32 + FIEMAP_BATCH * 56);
+
 /// Один вызов ioctl: до `count` экстентов, начиная с `start`.
 fn fiemap_range(file: &File, start: u64, length: u64, count: u32) -> io::Result<Vec<FiemapExtent>> {
-    let hdr_size = std::mem::size_of::<FiemapHeader>();
-    let ext_size = std::mem::size_of::<FiemapExtent>();
-    let total = hdr_size + count as usize * ext_size;
-    let mut buf: Vec<u64> = vec![0; total.div_ceil(8)];
+    // Ядро пишет не больше fm_extent_count слотов, поэтому буфер обязан их
+    // вместить; единственный вызывающий передаёт ровно FIEMAP_BATCH.
+    debug_assert!(count as usize <= FIEMAP_BATCH);
 
-    // SAFETY: `buf` выделен под `total` байт и выровнен на 8 (элемент — u64),
-    // что покрывает требования выравнивания FiemapHeader и FiemapExtent.
-    // Заголовок целиком помещается в начало буфера.
-    unsafe {
-        let hdr = buf.as_mut_ptr().cast::<FiemapHeader>();
-        std::ptr::write(
-            hdr,
-            FiemapHeader {
-                fm_start: start,
-                fm_length: length,
-                // SYNC заставляет ядро сбросить отложенные записи, иначе карта
-                // экстентов только что записанного файла будет неполной.
-                fm_flags: FIEMAP_FLAG_SYNC,
-                fm_mapped_extents: 0,
-                fm_extent_count: count,
-                fm_reserved: 0,
-            },
-        );
-    }
+    let mut buf = FiemapBuf {
+        hdr: FiemapHeader {
+            fm_start: start,
+            fm_length: length,
+            // SYNC заставляет ядро сбросить отложенные записи, иначе карта
+            // экстентов только что записанного файла будет неполной.
+            fm_flags: FIEMAP_FLAG_SYNC,
+            fm_mapped_extents: 0,
+            fm_extent_count: count,
+            fm_reserved: 0,
+        },
+        exts: [FiemapExtent::default(); FIEMAP_BATCH],
+    };
 
-    // SAFETY: fd валиден, пока жив `file`; буфер соответствует контракту
-    // FS_IOC_FIEMAP — заголовок и `count` слотов под экстенты следом.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP, buf.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    // SAFETY: fd валиден, пока жив `file`; `buf` имеет ровно тот layout,
+    // который ждёт FS_IOC_FIEMAP — заголовок и FIEMAP_BATCH слотов под
+    // экстенты следом, а запрошено count <= FIEMAP_BATCH. Мутирующий Updater
+    // передаёт ядру указатель на весь буфер.
+    unsafe { ioctl::ioctl(file, Updater::<{ FS_IOC_FIEMAP }, _>::new(&mut buf))? };
 
-    // SAFETY: ioctl вернул успех, значит ядро заполнило заголовок и ровно
-    // fm_mapped_extents слотов, а их число не превышает запрошенный count.
-    unsafe {
-        let hdr = std::ptr::read(buf.as_ptr().cast::<FiemapHeader>());
-        let n = (hdr.fm_mapped_extents as usize).min(count as usize);
-        let first = buf
-            .as_ptr()
-            .cast::<u8>()
-            .add(hdr_size)
-            .cast::<FiemapExtent>();
-        Ok(std::slice::from_raw_parts(first, n).to_vec())
-    }
+    // ioctl вернул успех, значит ядро заполнило заголовок и ровно
+    // fm_mapped_extents слотов; их число не превышает запрошенный count.
+    let n = (buf.hdr.fm_mapped_extents as usize).min(count as usize);
+    Ok(buf.exts[..n].to_vec())
 }
 
 /// Полная карта экстентов файла. Вызывает ioctl столько раз, сколько нужно.
 pub fn fiemap_all(file: &File) -> io::Result<Vec<FiemapExtent>> {
-    const BATCH: u32 = 256;
+    // Размер буфера в `fiemap_range` зашит на этот же batch.
+    let batch = FIEMAP_BATCH as u32;
     let mut out = Vec::new();
     let mut start = 0u64;
 
     loop {
-        let batch = fiemap_range(file, start, u64::MAX - start, BATCH)?;
+        let batch = fiemap_range(file, start, u64::MAX - start, batch)?;
         let Some(last) = batch.last().copied() else {
             break;
         };
@@ -194,10 +200,9 @@ pub fn dedupe_one(
 
     // SAFETY: оба fd валидны, пока живы `src` и `dst`; `arg` имеет ровно тот
     // layout, который ждёт ioctl — заголовок с dest_count == 1 и один слот.
-    let rc = unsafe { libc::ioctl(src.as_raw_fd(), FIDEDUPERANGE, std::ptr::addr_of_mut!(arg)) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    // Ядро дописывает итог (status, bytes_deduped) в тот же слот, поэтому
+    // здесь тоже нужен мутирующий Updater.
+    unsafe { ioctl::ioctl(src, Updater::<{ FIDEDUPERANGE }, _>::new(&mut arg))? };
 
     // Отрицательный status — это errno конкретного получателя.
     if arg.info.status < 0 {
@@ -206,18 +211,32 @@ pub fn dedupe_one(
     Ok((arg.info.status, arg.info.bytes_deduped))
 }
 
+/// Recovers the raw errno from an `io::Error` as a typed value.
+pub fn errno_of(e: &io::Error) -> Option<rustix::io::Errno> {
+    rustix::io::Errno::from_io_error(e)
+}
+
 /// Размер блока файловой системы, на которой лежит `path`.
 pub fn fs_block_size(path: &Path) -> io::Result<u32> {
-    let c = CString::new(path.as_os_str().as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    // SAFETY: libc::statfs — POD-структура из одних целочисленных полей;
-    // нулевой битовый паттерн — валидное значение для каждого из них.
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c` — валидная NUL-терминированная строка, живущая до конца
-    // вызова; `st` — корректно выровненная область под statfs.
-    let rc = unsafe { libc::statfs(c.as_ptr(), &mut st) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
+    // statx carries the filesystem block size in `stx_blksize`, the same
+    // value statfs(2) reported in `f_bsize`.
+    let st = rustix::fs::statx(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::AtFlags::empty(),
+        rustix::fs::StatxFlags::empty(),
+    )?;
+    Ok(st.stx_blksize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errno_of_maps_os_errors_and_ignores_others() {
+        use rustix::io::Errno;
+        assert_eq!(errno_of(&io::Error::from_raw_os_error(1)), Some(Errno::PERM));
+        assert_eq!(errno_of(&io::Error::other("no errno")), None);
     }
-    Ok(st.f_bsize as u32)
 }

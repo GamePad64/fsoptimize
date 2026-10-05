@@ -82,7 +82,7 @@ impl FakeBackend {
 }
 
 fn not_found() -> io::Error {
-    io::Error::from_raw_os_error(libc::ENOENT)
+    io::Error::from(rustix::io::Errno::NOENT)
 }
 
 impl FsBackend for FakeBackend {
@@ -149,7 +149,7 @@ impl FsBackend for FakeBackend {
 
         let (s, d, l) = (src_off as usize, dst_off as usize, len as usize);
         if s + l > a.len() || d + l > b.len() {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            return Err(io::Error::from(rustix::io::Errno::INVAL));
         }
         // Повторяем поведение ядра: сверяем байты, и только при совпадении
         // объявляем операцию выполненной.

@@ -12,11 +12,11 @@ use crate::fs::{ffi, Capabilities};
 /// «не слишком ли старое ядро» — без предположений и без списка ФС в коде.
 pub fn probe(dir: &Path) -> io::Result<Capabilities> {
     let block_size = ffi::fs_block_size(dir)?;
-    // `f_bsize` truncates into u32 in `fs_block_size`; a 0 here would divide
-    // by zero in downstream alignment arithmetic, and a non-power-of-two
-    // value would misalign the very probe request below (and everything
-    // built on `block_size` afterwards), so reject both right away instead
-    // of letting a bogus statfs answer travel further.
+    // A 0 in `stx_blksize` would divide by zero in downstream alignment
+    // arithmetic, and a non-power-of-two value would misalign the very probe
+    // request below (and everything built on `block_size` afterwards), so
+    // reject both right away instead of letting a bogus statx answer travel
+    // further.
     if block_size == 0 || !block_size.is_power_of_two() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -48,8 +48,8 @@ pub fn probe(dir: &Path) -> io::Result<Capabilities> {
         // намеренно не добавляем его сюда обратно.
         Err(e)
             if matches!(
-                e.raw_os_error(),
-                Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY)
+                ffi::errno_of(&e),
+                Some(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOTTY)
             ) =>
         {
             false
