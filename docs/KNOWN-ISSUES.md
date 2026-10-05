@@ -34,15 +34,6 @@ fix.
   filesystem usage (e.g. `btrfs filesystem df`) before and after, not
   `freed` itself.
 
-- **The index is unbounded.** It lives entirely in memory and grows with the
-  amount of data scanned; there is no cap and no eviction. At the default
-  `--anchor-rate 32`, each entry — a `Location` (40 bytes: 16-byte `FileId` +
-  16-byte `Arc<Path>` + 8-byte offset) plus an 8-byte hash key plus sharded
-  `DashMap` bookkeeping (hashbrown control bytes, load-factor slack) — costs
-  roughly 56 bytes steady-state, which works out to ~450 MiB of index per
-  TiB of data scanned (see README and design spec §3.1 for the derivation
-  and for lower `--anchor-rate` figures).
-
 ## Known issues
 
 Ordered roughly by severity, as triaged in the final whole-branch review.
@@ -57,12 +48,6 @@ Ordered roughly by severity, as triaged in the final whole-branch review.
   anything — but the tool will still walk and hash every byte of a
   dedup-incapable filesystem before any of those ioctls fail. On a large,
   unrelated mount under the scan root this is pure wasted work.
-
-- **No index bound, no `--max-index`.** Given the unbounded-index limitation
-  above, there is currently no flag to cap memory use or fail early. A
-  multi-terabyte scan can exhaust memory with no warning before the OOM
-  killer intervenes. `--anchor-rate` is the only lever, and it must be
-  chosen up front based on expected data volume.
 
 - **`freed` over-reports on sparse files.** The kernel's `bytes_deduped`
   return value covers the full logical range passed to `FIDEDUPERANGE`,
