@@ -555,7 +555,7 @@ git commit -m "feat(fs-core): shared SQLite core with files table and namespaced
 
 **Interfaces:**
 - Consumes: `fs_core::db::Db`, `fs_core::id::FileId`, `crate::types::Location`, `crate::index::Index`.
-- Produces: `SqliteIndex::new(db: std::sync::Arc<Db>) -> rusqlite::Result<SqliteIndex>` — creates the `anchors` table and sets `dedup.schema_version`.
+- Produces: `SqliteIndex::new(db: std::sync::Arc<Db>) -> rusqlite::Result<SqliteIndex>` — the `anchors` table is created by the canonical migration list (step 2, appended by this task); no schema-version key is written (meta holds run data only, per §11.1 of the spec).
 - Produces: `impl Index for SqliteIndex` — same trait (`insert_or_get`, `len`).
 - Produces: `SqliteIndex::purge_file(&self, id: FileId) -> rusqlite::Result<()>` (used by tests and resume paths).
 
