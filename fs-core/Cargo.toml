@@ -9,5 +9,7 @@ license = "MIT"
 walkdir = "2"
 globset = "0.4"
 rustix = { version = "1", features = ["fs", "std"] }
+rusqlite = { version = "0.40", features = ["bundled"] } # 0.40 is the pairing rusqlite_migration 2.6 requires
+rusqlite_migration = "2"
 tempfile = "3"      # test-only usage today; keep until tests move prove otherwise
 tracing = "0.1"
