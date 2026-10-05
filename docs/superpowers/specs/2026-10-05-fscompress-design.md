@@ -57,7 +57,7 @@ algorithm in the compressed-file header).
 
 | Filesystem | Granularity of the knob | `--algo` in v1 |
 |---|---|---|
-| btrfs | per-file ioctl parameter | `zstd:1..15`, `zlib:1..9`, `lzo` |
+| btrfs | per-file ioctl parameter | `zstd:-15..15` (negatives = faster; kernel 6.15+ — an older kernel gets a clean per-file error), `zlib:1..9`, `lzo` |
 | ZFS | dataset property (read-only for this tool) | rejected: error names `zfs set compression=<algo> <dataset>` |
 | bcachefs | filesystem option (read-only for this tool) | rejected: error names `bcachefs set-fs-option` |
 | APFS (future) | per-file decmpfs header | `zlib:N`, `lzfse`, `lzvn` |
@@ -157,7 +157,7 @@ fscompress (single binary, no subcommand)
 fscompress [OPTIONS] <PATHS>...
 
   --dry-run           report what would change; change nothing
-  --algo ALGO[:LEVEL] e.g. zstd:15, zlib:9, lzo (btrfs only;
+  --algo ALGO[:LEVEL] e.g. zstd:15, zstd:-1, zlib:9, lzo (btrfs only;
                       error elsewhere, §2.2)
   --skip-shared       do not touch files with shared extents (report instead)
   --min-size SIZE     skip files smaller than this (default: 0)
