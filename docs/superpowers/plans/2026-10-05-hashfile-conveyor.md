@@ -14,7 +14,7 @@
 
 - All new code comments, doc comments, commit messages, and docs: **American English**. Existing Russian comments in moved files may stay during mechanical moves (Tasks 1–2); any file substantially rewritten gets English comments.
 - After Task 2, `libc` must not appear in any `Cargo.toml` or `use` in the workspace.
-- `rusqlite` is added with the `bundled` feature only (pinned SQLite, no system dependency).
+- `rusqlite` is added with the `bundled` feature only (pinned SQLite, no system dependency). Schema evolution goes through `rusqlite_migration` against the `user_version` pragma: **one canonical migration list** in `fs-core/src/db/migrations.rs`, each step commented with its owning tool; every binary calls `to_latest()`. No per-namespace schema-version keys — `meta` holds only run data (parameters, epochs), never schema versions.
 - All inter-stage channels are **bounded** (`std::sync::mpsc::sync_channel`); no stage may buffer unboundedly.
 - Exit codes stay: 0 ok, 1 fatal, 2 skips under `--strict`, 130 interrupted.
 - Tasks 1–2 are behavior-preserving: the full existing test suite must pass **unmodified** after each.
@@ -245,11 +245,12 @@ git commit -m "refactor: move syscalls to rustix and drop libc"
 ### Task 3: Database core in `fs-core` — schema and the `files` API
 
 **Files:**
-- Modify: `fs-core/Cargo.toml` (add `rusqlite = { version = "0.37", features = ["bundled"] }`; check docs.rs for current 0.x and keep `bundled`)
-- Create: `fs-core/src/db.rs`
+- Modify: `fs-core/Cargo.toml` (add `rusqlite = { version = "0.37", features = ["bundled"] }` and `rusqlite_migration = "2"` — check docs.rs that the migration crate's rusqlite pairing matches; keep `bundled`)
+- Create: `fs-core/src/db.rs`, `fs-core/src/db/migrations.rs`
 - Modify: `fs-core/src/lib.rs` (`pub mod db;`)
 
 **Interfaces:**
+- Produces: `fs_core::db::migrations::to_latest(conn: &mut Connection) -> Result<(), rusqlite_migration::MigrationError<M>>` — applies the canonical workspace migration list; errors when the file's `user_version` exceeds the known list (newer binary wrote it).
 - Produces: `fs_core::db::Db` — `Db::open(path: &Path) -> rusqlite::Result<Db>`
 - Produces: `fs_core::db::FileStat { file_id: i64, size: i64, mtime_ns: i64, status: i64 }` (`status`: 0 = hashing, 1 = done)
 - Produces: `Db::lookup(&self, id: fs_core::id::FileId) -> rusqlite::Result<Option<FileStat>>`
@@ -365,8 +366,6 @@ use rusqlite::Connection;
 
 use crate::id::FileId;
 
-pub const FILES_SCHEMA_VERSION: i64 = 1;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStat {
     pub file_id: i64,
@@ -382,48 +381,13 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> rusqlite::Result<Db> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "cache_size", -65536i64)?; // 64 MiB writer cache (spec §9)
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta(
-                 key   TEXT PRIMARY KEY,
-                 value TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS files(
-                 id            INTEGER PRIMARY KEY,
-                 dev           INTEGER NOT NULL,
-                 ino           INTEGER NOT NULL,
-                 path          TEXT NOT NULL,
-                 size          INTEGER NOT NULL,
-                 mtime_ns      INTEGER NOT NULL,
-                 status        INTEGER NOT NULL DEFAULT 0,
-                 last_seen_run INTEGER NOT NULL DEFAULT 0,
-                 UNIQUE(dev, ino)
-             );",
-        )?;
-        let v: i64 = conn.query_row(
-            "SELECT COALESCE((SELECT value FROM meta WHERE key = 'core.files_schema_version'), '0')",
-            [],
-            |r| r.get(0),
-        )?;
-        if v > FILES_SCHEMA_VERSION {
-            return Err(rusqlite::Error::InvalidParameterName(format!(
-                "hashfile {} was written by a newer fsdedup (files schema {v} > {FILES_SCHEMA_VERSION})",
-                path.display()
-            )));
-        }
-        if v < FILES_SCHEMA_VERSION {
-            // v1 is the first version; nothing to migrate yet.
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES ('core.files_schema_version', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![FILES_SCHEMA_VERSION.to_string()],
-            )?;
-        }
+        super::migrations::to_latest(&mut conn).map_err(rusqlite::Error::InvalidParameterName)?;
         Ok(Db { conn, path: path.to_path_buf() })
     }
 
@@ -504,7 +468,70 @@ impl Db {
 }
 ```
 
-Note: the `Db.conn` field is used directly by tests; keep it `pub(crate)`-style — make it `pub` inside fs-core but document it as writer-internal; fsdedup touches it only through the writer thread (Task 5). Simplest for now: `pub struct Db { pub(crate) conn: Connection, ... }` and put the cascade test in the same crate (it already is).
+`fs-core/src/db/migrations.rs` — the canonical workspace schema history. Every step carries its owner in a comment; new tools append steps, never rewrite old ones:
+
+```rust
+//! Canonical schema history for the shared hashfile, applied through
+//! rusqlite_migration's user_version counter. One list for the whole
+//! workspace: all tools ship from this repository in lockstep, so a single
+//! version line is the honest model. Append-only: never rewrite a step,
+//! only add new ones. Each step names its owning tool.
+
+use rusqlite::Connection;
+use rusqlite_migration::{Migration, Migrations};
+
+pub fn to_latest(conn: &mut Connection) -> Result<(), rusqlite_migration::MigrationError> {
+    Migrations::new(vec![
+        // fs-core: identity + stat cache shared by every tool (spec §4).
+        Migration::from_script(
+            "fs-core: meta and files",
+            "CREATE TABLE meta(
+                 key   TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             CREATE TABLE files(
+                 id            INTEGER PRIMARY KEY,
+                 dev           INTEGER NOT NULL,
+                 ino           INTEGER NOT NULL,
+                 path          TEXT NOT NULL,
+                 size          INTEGER NOT NULL,
+                 mtime_ns      INTEGER NOT NULL,
+                 status        INTEGER NOT NULL DEFAULT 0,
+                 last_seen_run INTEGER NOT NULL DEFAULT 0,
+                 UNIQUE(dev, ino)
+             );",
+        ),
+        // (fsdedup's anchors table lands here as step 2 in Task 4.)
+    ])
+    .to_latest(conn)
+}
+```
+
+Add to the test module in `db.rs`:
+
+```rust
+#[test]
+fn newer_hashfile_is_refused_not_recreated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.db");
+    {
+        let _db = Db::open(&path).unwrap();
+    }
+    // Simulate a file written by a future binary with more migrations.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", 99i64).unwrap();
+    drop(conn);
+    let err = Db::open(&path);
+    assert!(err.is_err(), "a newer schema must be refused, never silently recreated");
+}
+```
+
+Note: the `Db.conn` field is writer-internal. Keep it `pub(crate)` (the cascade and refusal tests live in this crate); fsdedup touches it only through the `DbWriter` (Task 5) — except the SQL matcher, which gets a read-only accessor added in Task 8: `Db::pub_conn(&self) -> &Connection` documented "read-only use by fsdedup's SQL matcher".
+
+- [ ] **Step 4: Run tests**
+
+Run: `cargo test -p fs-core db`
+Expected: all seven tests PASS.
 
 - [ ] **Step 4: Run tests**
 
@@ -608,10 +635,26 @@ Expected: FAIL — module missing.
 
 - [ ] **Step 3: Implement v1**
 
+First append the anchors migration as step 2 of the canonical list in `fs-core/src/db/migrations.rs` (fsdedup owns the table's logic; the schema history lives in fs-core):
+
+```rust
+        // fsdedup: anchor index, first-wins via the hash primary key (spec §4).
+        Migration::from_script(
+            "fsdedup: anchors",
+            "CREATE TABLE anchors(
+                 hash    INTEGER PRIMARY KEY,
+                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                 offset  INTEGER NOT NULL
+             );
+             CREATE INDEX anchors_by_file ON anchors(file_id);",
+        ),
+```
+
 ```rust
 //! SQLite-backed anchor index: correctness first, one connection behind a
 //! mutex. Task 5 replaces the write path with a batched writer thread; the
-//! trait surface and first-wins semantics stay identical.
+//! trait surface and first-wins semantics stay identical. The anchors table
+//! is created by the canonical migration list (fs-core), not here.
 
 use std::sync::{Arc, Mutex};
 
@@ -623,8 +666,6 @@ use fs_core::id::FileId;
 use crate::index::Index;
 use crate::types::Location;
 
-const DEDUP_SCHEMA_VERSION: i64 = 1;
-
 pub struct SqliteIndex {
     db: Arc<Db>,
     conn: Mutex<Connection>,
@@ -635,29 +676,6 @@ impl SqliteIndex {
         let conn = Connection::open(db.path())?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS anchors(
-                 hash    INTEGER PRIMARY KEY,
-                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-                 offset  INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS anchors_by_file ON anchors(file_id);",
-        )?;
-        let v: i64 = conn.query_row(
-            "SELECT COALESCE((SELECT value FROM meta WHERE key = 'dedup.schema_version'), '0')",
-            [],
-            |r| r.get(0),
-        )?;
-        if v > DEDUP_SCHEMA_VERSION {
-            return Err(rusqlite::Error::InvalidParameterName(format!(
-                "hashfile anchors schema {v} > {DEDUP_SCHEMA_VERSION}"
-            )));
-        }
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES ('dedup.schema_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![DEDUP_SCHEMA_VERSION.to_string()],
-        )?;
         Ok(Self { db, conn: Mutex::new(conn) })
     }
 

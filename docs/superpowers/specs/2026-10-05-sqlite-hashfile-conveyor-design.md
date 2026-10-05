@@ -182,8 +182,9 @@ CREATE TABLE meta(
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
--- schema_version; block_size; anchor_rate; min_match; run fingerprint
--- (roots + excludes); run epoch counter.
+-- block_size; anchor_rate; min_match; run fingerprint
+-- (roots + excludes); run epoch counter. Run data only — schema versions
+-- live in the SQLite user_version counter, not here.
 
 CREATE TABLE files(
   id            INTEGER PRIMARY KEY,   -- rowid: narrow foreign key
@@ -359,9 +360,13 @@ compress, sparse, optimize). During this project:
   no per-tool state) and the `meta` table under namespaced keys
   (`dedup.*`, `sparse.*`, ...); each tool owns its private tables —
   `anchors` stays fsdedup-private, fssparse adds its own seen-state.
-  Schema versions are tracked per namespace; tools run serially per tree
-  (WAL plus a busy timeout), and file-row purges respect the union of
-  tools' seen-epochs so one tool cannot drop rows another still needs.
+  Schema evolution is one canonical, append-only migration list in `fs-core`
+  applied through rusqlite_migration's `user_version` counter — all tools
+  ship from this repository in lockstep, so a single version line is the
+  honest model, and a newer-hashfile refusal falls out automatically. Tools
+  run serially per tree (WAL plus a busy timeout), and file-row purges
+  respect the union of tools' seen-epochs so one tool cannot drop rows
+  another still needs.
 - The split is structure, not semantics: the `fsdedup` binary, its CLI, and
   its tests behave exactly as before the move.
 
