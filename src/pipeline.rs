@@ -12,7 +12,7 @@ use crate::report::{Progress, SkipReason, Stats};
 use crate::stage::dedup::{self, DedupParams, PlannedRanges};
 use crate::stage::hash::{self, HashParams};
 use crate::stage::matcher::{self, MatchParams};
-use fs_core::walk::Candidate;
+use fs_core::walk::WalkEntry;
 use crate::types::{FileRef, Location};
 
 /// Вариант A: параллелизм по файлам, дедуп выполняется на месте.
@@ -24,7 +24,7 @@ pub fn run<B: FsBackend, P: Progress>(
     backend: &B,
     cfg: &Config,
     caps: &Capabilities,
-    candidates: &[Candidate],
+    candidates: &[WalkEntry],
     stats: &Stats,
     stop: &AtomicBool,
     progress: &P,
@@ -76,7 +76,7 @@ struct Ctx<'a, B: FsBackend, P: Progress> {
     planned: &'a PlannedRanges,
 }
 
-fn process_file<B: FsBackend, P: Progress>(ctx: &Ctx<'_, B, P>, c: &Candidate) -> io::Result<()> {
+fn process_file<B: FsBackend, P: Progress>(ctx: &Ctx<'_, B, P>, c: &WalkEntry) -> io::Result<()> {
     let h = ctx.backend.open_ro(&c.path)?;
 
     // Между обходом и открытием файл могли переименовать или подменить.
@@ -276,7 +276,7 @@ mod tests {
     use crate::config::Config;
     use fs_core::fs::fake::{FakeBackend, FakeHandle};
     use fs_core::fs::{ffi, Capabilities, DedupOutcome, Extent, ExtentFlags};
-    use fs_core::walk::Candidate;
+    use fs_core::walk::WalkEntry;
     use crate::types::FileId;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -325,15 +325,16 @@ mod tests {
             .collect()
     }
 
-    fn candidates<B: FsBackend>(be: &B, paths: &[(&str, u64)]) -> Vec<Candidate> {
+    fn candidates<B: FsBackend>(be: &B, paths: &[(&str, u64)]) -> Vec<WalkEntry> {
         paths
             .iter()
             .map(|(p, ino)| {
                 let h = be.open_ro(std::path::Path::new(p)).unwrap();
-                Candidate {
+                WalkEntry {
                     path: PathBuf::from(p),
                     id: FileId { dev: 1, ino: *ino },
                     size: be.size(&h).unwrap(),
+                    mtime_ns: 0,
                 }
             })
             .collect()

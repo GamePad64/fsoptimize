@@ -13,7 +13,7 @@ use fs_core::fs::probe::probe;
 use fs_core::fs::Capabilities;
 use fsdedup::pipeline;
 use fsdedup::report::{format_bytes, Progress, Stats};
-use fs_core::walk::{self, WalkParams};
+use fs_core::walk::{self, WalkEntry, WalkParams};
 
 #[derive(Parser)]
 #[command(
@@ -172,7 +172,12 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
         one_file_system: cfg.one_file_system,
         min_size: cfg.min_match,
     };
-    let (candidates, wstats) = walk::walk(&cfg.roots, &wp);
+    // Пока конвейер принимает срез целиком (задача 7 переписывает его на
+    // конвейер), сливаем поток в вектор: поведение и итог прогресс-бара
+    // остаются прежними. `by_ref` оставляет поток живым для `stats()`.
+    let mut stream = walk::WalkStream::new(&cfg.roots, &wp);
+    let candidates: Vec<WalkEntry> = stream.by_ref().collect();
+    let wstats = stream.stats().clone();
     let total: u64 = candidates.iter().map(|c| c.size).sum();
     tracing::info!(files = candidates.len(), bytes = total, "walk complete");
 

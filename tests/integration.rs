@@ -10,7 +10,7 @@ use fsdedup::fs::probe::probe;
 use fsdedup::fs::{Capabilities, Extent, FsBackend};
 use fsdedup::pipeline;
 use fsdedup::report::Stats;
-use fsdedup::stage::walk::{self, WalkParams};
+use fsdedup::stage::walk::{self, WalkEntry, WalkParams};
 
 fn test_root() -> PathBuf {
     std::env::var("FSDEDUP_TEST_DIR")
@@ -130,7 +130,7 @@ fn run(dir: &Path, cfg: &Config, caps: &Capabilities) -> Stats {
         one_file_system: false,
         min_size: cfg.min_match,
     };
-    let (candidates, _) = walk::walk(&[dir.to_path_buf()], &wp);
+    let candidates: Vec<WalkEntry> = walk::WalkStream::new(&[dir.to_path_buf()], &wp).collect();
     let stats = Stats::new();
     let stop = AtomicBool::new(false);
     pipeline::run(&LinuxBackend, cfg, caps, &candidates, &stats, &stop, &()).unwrap();

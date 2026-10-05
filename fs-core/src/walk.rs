@@ -9,12 +9,16 @@ use crate::id::FileId;
 
 /// Файл, отобранный для сканирования.
 #[derive(Debug, Clone)]
-pub struct Candidate {
+pub struct WalkEntry {
     pub path: PathBuf,
     pub id: FileId,
     pub size: u64,
+    /// Время модификации с точностью до наносекунд — ключ инкрементного
+    /// пропуска: совпадение с записью в hashfile означает «не перечитывать».
+    pub mtime_ns: i64,
 }
 
+#[derive(Clone)]
 pub struct WalkParams {
     pub excludes: GlobSet,
     pub one_file_system: bool,
@@ -38,26 +42,68 @@ pub fn build_globset(patterns: &[String]) -> Result<GlobSet, globset::Error> {
     b.build()
 }
 
-/// Обходит указанные корни и возвращает файлы, годные для сканирования.
+/// Потоковый обход указанных корней: `Iterator<Item = WalkEntry>`, отдающий
+/// файлы по мере обнаружения, без промежуточного вектора.
 ///
 /// Симлинки не раскрываются, каталоги в результат не попадают, жёсткие
-/// ссылки схлопываются в один кандидат по `FileId`.
-pub fn walk(roots: &[PathBuf], params: &WalkParams) -> (Vec<Candidate>, WalkStats) {
-    let mut out = Vec::new();
-    let mut stats = WalkStats::default();
-    let mut seen: HashSet<FileId> = HashSet::new();
+/// ссылки схлопываются в один кандидат по `FileId` — набор выданных записей
+/// и счётчики совпадают со старой `walk()` один в один. Статистика копится
+/// по мере обхода и доступна через [`WalkStream::stats`], в том числе после
+/// слива итератора.
+pub struct WalkStream {
+    /// Ещё не начатые корни; обходчик очередного создаётся лениво, когда
+    /// исчерпан предыдущий.
+    roots: std::vec::IntoIter<PathBuf>,
+    /// Обход текущего корня.
+    current: Option<walkdir::IntoIter>,
+    params: WalkParams,
+    /// Иноды, уже выданные в этом обходе: защита от дублей жёстких ссылок.
+    seen: HashSet<FileId>,
+    stats: WalkStats,
+}
 
-    for root in roots {
-        let walker = WalkDir::new(root)
-            .follow_links(false)
-            .same_file_system(params.one_file_system);
+impl WalkStream {
+    pub fn new(roots: &[PathBuf], params: &WalkParams) -> WalkStream {
+        WalkStream {
+            roots: Vec::from(roots).into_iter(),
+            current: None,
+            params: params.clone(),
+            seen: HashSet::new(),
+            stats: WalkStats::default(),
+        }
+    }
 
-        for entry in walker {
+    /// Счётчики фильтрации, накопленные на данный момент.
+    pub fn stats(&self) -> &WalkStats {
+        &self.stats
+    }
+}
+
+impl Iterator for WalkStream {
+    type Item = WalkEntry;
+
+    fn next(&mut self) -> Option<WalkEntry> {
+        loop {
+            let entry = loop {
+                match self.current.as_mut().and_then(|w| w.next()) {
+                    Some(e) => break e,
+                    None => {
+                        let root = self.roots.next()?;
+                        self.current = Some(
+                            WalkDir::new(root)
+                                .follow_links(false)
+                                .same_file_system(self.params.one_file_system)
+                                .into_iter(),
+                        );
+                    }
+                }
+            };
+
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::debug!(error = %e, "walk error");
-                    stats.errors += 1;
+                    self.stats.errors += 1;
                     continue;
                 }
             };
@@ -67,11 +113,11 @@ pub fn walk(roots: &[PathBuf], params: &WalkParams) -> (Vec<Candidate>, WalkStat
                 continue;
             }
             if !ft.is_file() {
-                stats.not_regular += 1;
+                self.stats.not_regular += 1;
                 continue;
             }
-            if params.excludes.is_match(entry.path()) {
-                stats.excluded += 1;
+            if self.params.excludes.is_match(entry.path()) {
+                self.stats.excluded += 1;
                 continue;
             }
 
@@ -79,12 +125,12 @@ pub fn walk(roots: &[PathBuf], params: &WalkParams) -> (Vec<Candidate>, WalkStat
                 Ok(m) => m,
                 Err(e) => {
                     tracing::debug!(path = %entry.path().display(), error = %e, "stat failed");
-                    stats.errors += 1;
+                    self.stats.errors += 1;
                     continue;
                 }
             };
-            if md.len() < params.min_size {
-                stats.too_small += 1;
+            if md.len() < self.params.min_size {
+                self.stats.too_small += 1;
                 continue;
             }
 
@@ -92,21 +138,20 @@ pub fn walk(roots: &[PathBuf], params: &WalkParams) -> (Vec<Candidate>, WalkStat
                 dev: md.st_dev(),
                 ino: md.st_ino(),
             };
-            if !seen.insert(id) {
+            if !self.seen.insert(id) {
                 // Жёсткая ссылка на уже учтённый инод: данные те же самые.
-                stats.hardlink_dups += 1;
+                self.stats.hardlink_dups += 1;
                 continue;
             }
 
-            out.push(Candidate {
+            return Some(WalkEntry {
                 path: entry.path().to_path_buf(),
                 id,
                 size: md.len(),
+                mtime_ns: md.st_mtime_nsec(),
             });
         }
     }
-
-    (out, stats)
 }
 
 #[cfg(test)]
@@ -137,13 +182,27 @@ mod tests {
     }
 
     #[test]
+    fn stream_yields_every_file_exactly_once_with_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.bin", 8192);
+        let mut st = WalkStream::new(&[dir.path().to_path_buf()], &params(0, &[]));
+        let got: Vec<WalkEntry> = st.by_ref().collect();
+        assert_eq!(got.len(), 1);
+        let md = std::fs::metadata(&got[0].path).unwrap();
+        assert_eq!(got[0].mtime_ns, md.st_mtime_nsec());
+        assert_eq!(got[0].size, 8192);
+        assert_eq!(st.stats().hardlink_dups, 0);
+    }
+
+    #[test]
     fn collects_regular_files_recursively() {
         let dir = tempfile::tempdir_in(test_root()).unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         write(dir.path(), "a.bin", 8192);
         write(&dir.path().join("sub"), "b.bin", 8192);
 
-        let (got, _) = walk(&[dir.path().to_path_buf()], &params(0, &[]));
+        let got: Vec<WalkEntry> =
+            WalkStream::new(&[dir.path().to_path_buf()], &params(0, &[])).collect();
         let mut names: Vec<String> = got
             .iter()
             .map(|c| c.path.file_name().unwrap().to_string_lossy().into_owned())
@@ -158,10 +217,11 @@ mod tests {
         write(dir.path(), "small.bin", 100);
         write(dir.path(), "big.bin", 100_000);
 
-        let (got, stats) = walk(&[dir.path().to_path_buf()], &params(65536, &[]));
+        let mut st = WalkStream::new(&[dir.path().to_path_buf()], &params(65536, &[]));
+        let got: Vec<WalkEntry> = st.by_ref().collect();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].path.file_name().unwrap(), "big.bin");
-        assert_eq!(stats.too_small, 1);
+        assert_eq!(st.stats().too_small, 1);
     }
 
     #[test]
@@ -170,10 +230,11 @@ mod tests {
         write(dir.path(), "keep.bin", 8192);
         write(dir.path(), "drop.tmp", 8192);
 
-        let (got, stats) = walk(&[dir.path().to_path_buf()], &params(0, &["*.tmp"]));
+        let mut st = WalkStream::new(&[dir.path().to_path_buf()], &params(0, &["*.tmp"]));
+        let got: Vec<WalkEntry> = st.by_ref().collect();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].path.file_name().unwrap(), "keep.bin");
-        assert_eq!(stats.excluded, 1);
+        assert_eq!(st.stats().excluded, 1);
     }
 
     #[test]
@@ -182,10 +243,11 @@ mod tests {
         let target = write(dir.path(), "real.bin", 8192);
         std::os::unix::fs::symlink(&target, dir.path().join("link.bin")).unwrap();
 
-        let (got, stats) = walk(&[dir.path().to_path_buf()], &params(0, &[]));
+        let mut st = WalkStream::new(&[dir.path().to_path_buf()], &params(0, &[]));
+        let got: Vec<WalkEntry> = st.by_ref().collect();
         assert_eq!(got.len(), 1, "симлинк не должен давать второго кандидата");
         assert_eq!(got[0].path.file_name().unwrap(), "real.bin");
-        assert_eq!(stats.not_regular, 1);
+        assert_eq!(st.stats().not_regular, 1);
     }
 
     #[test]
@@ -194,20 +256,22 @@ mod tests {
         let target = write(dir.path(), "orig.bin", 8192);
         std::fs::hard_link(&target, dir.path().join("same.bin")).unwrap();
 
-        let (got, stats) = walk(&[dir.path().to_path_buf()], &params(0, &[]));
+        let mut st = WalkStream::new(&[dir.path().to_path_buf()], &params(0, &[]));
+        let got: Vec<WalkEntry> = st.by_ref().collect();
         assert_eq!(got.len(), 1, "жёсткая ссылка — тот же инод, не второй файл");
-        assert_eq!(stats.hardlink_dups, 1);
+        assert_eq!(st.stats().hardlink_dups, 1);
     }
 
     #[test]
-    fn each_candidate_carries_its_id_and_size() {
+    fn each_entry_carries_its_id_and_size() {
         use std::os::linux::fs::MetadataExt;
 
         let dir = tempfile::tempdir_in(test_root()).unwrap();
         let p = write(dir.path(), "x.bin", 12345);
         let md = std::fs::metadata(&p).unwrap();
 
-        let (got, _) = walk(&[dir.path().to_path_buf()], &params(0, &[]));
+        let got: Vec<WalkEntry> =
+            WalkStream::new(&[dir.path().to_path_buf()], &params(0, &[])).collect();
         assert_eq!(got[0].id.dev, md.st_dev());
         assert_eq!(got[0].id.ino, md.st_ino());
         assert_eq!(got[0].size, 12345);
