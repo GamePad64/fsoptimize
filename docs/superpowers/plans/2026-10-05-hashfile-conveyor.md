@@ -970,6 +970,10 @@ fn insert_or_get(&self, hash: u64, loc: Location) -> Option<Location> {
 
 The eviction closure passed to `DbWriter::spawn` (built in the pipeline/main wiring, not inside SqliteIndex): removes every `Write::Anchor` hash from the pending map **after** commit. `len()` = pending len + `SELECT COUNT(*)` on the calling thread's reader.
 
+**Binding requirements carried from the Task 4 review (T4 findings, enforced here):**
+1. **No phantom ownership.** The v1 `.ok()?` paths turned DB errors into `None` — the trait reads that as "you own this hash," so a broken DB made every caller claim ownership. In v2, reader DB errors are **fatal, never swallowed**: an `expect`/panic with the query context (spec §8: SQLite failures are fatal). The v1 `SqliteIndex` is replaced wholesale by this task, so the silent version must not survive it.
+2. **Send + Sync.** `Arc<Db>` is `!Sync` (rusqlite `Connection` is Send-only) — the writer thread must own the `Db`/connection, and whatever `SqliteIndex` holds (`DbWriter` handle, pending map) must be `Send + Sync`; wrap the channel sender in a `Mutex` if the type demands it.
+
 - [ ] **Step 5: Run tests**
 
 Run: `cargo test --workspace`
