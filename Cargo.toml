@@ -1,3 +1,6 @@
+[workspace]
+members = ["fs-core"]
+
 [package]
 name = "fsdedup"
 version = "0.1.0"
@@ -7,8 +10,7 @@ license = "MIT"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-walkdir = "2"
-globset = "0.4"
+fs-core = { path = "fs-core" }
 rayon = "1"
 dashmap = "6"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

@@ -8,12 +8,12 @@ use clap::{Args, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 
 use fsdedup::config::{parse_size, Config};
-use fsdedup::fs::linux::LinuxBackend;
-use fsdedup::fs::probe::probe;
-use fsdedup::fs::Capabilities;
+use fs_core::fs::linux::LinuxBackend;
+use fs_core::fs::probe::probe;
+use fs_core::fs::Capabilities;
 use fsdedup::pipeline;
 use fsdedup::report::{format_bytes, Progress, Stats};
-use fsdedup::stage::walk::{self, WalkParams};
+use fs_core::walk::{self, WalkParams};
 
 #[derive(Parser)]
 #[command(

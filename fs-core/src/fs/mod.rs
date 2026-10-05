@@ -6,7 +6,7 @@ pub mod probe;
 use std::io;
 use std::path::Path;
 
-use crate::types::FileId;
+use crate::id::FileId;
 
 /// Флаги экстента из FIEMAP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

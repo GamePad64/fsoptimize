@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use walkdir::WalkDir;
 
-use crate::types::FileId;
+use crate::id::FileId;
 
 /// Файл, отобранный для сканирования.
 #[derive(Debug, Clone)]

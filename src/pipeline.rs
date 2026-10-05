@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use rayon::prelude::*;
 
 use crate::config::Config;
-use crate::fs::{Capabilities, Extent, FsBackend};
+use fs_core::fs::{Capabilities, Extent, FsBackend};
 use crate::index::memory::MemoryIndex;
 use crate::index::Index;
 use crate::report::{Progress, SkipReason, Stats};
 use crate::stage::dedup::{self, DedupParams, PlannedRanges};
 use crate::stage::hash::{self, HashParams};
 use crate::stage::matcher::{self, MatchParams};
-use crate::stage::walk::Candidate;
+use fs_core::walk::Candidate;
 use crate::types::{FileRef, Location};
 
 /// Вариант A: параллелизм по файлам, дедуп выполняется на месте.
@@ -274,9 +274,9 @@ fn try_dedup<B: FsBackend, P: Progress>(
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::fs::fake::{FakeBackend, FakeHandle};
-    use crate::fs::{ffi, Capabilities, DedupOutcome, Extent, ExtentFlags};
-    use crate::stage::walk::Candidate;
+    use fs_core::fs::fake::{FakeBackend, FakeHandle};
+    use fs_core::fs::{ffi, Capabilities, DedupOutcome, Extent, ExtentFlags};
+    use fs_core::walk::Candidate;
     use crate::types::FileId;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};

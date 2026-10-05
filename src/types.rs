@@ -1,12 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Идентичность файла, устойчивая к переименованию.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FileId {
-    pub dev: u64,
-    pub ino: u64,
-}
+pub use fs_core::id::FileId;
 
 /// Файл: устойчивый идентификатор плюс путь, по которому его можно открыть.
 #[derive(Debug, Clone)]

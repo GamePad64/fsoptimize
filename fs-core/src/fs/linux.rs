@@ -5,7 +5,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::fs::{ffi, DedupOutcome, Extent, ExtentFlags, FsBackend};
-use crate::types::FileId;
+use crate::id::FileId;
 
 /// Бэкенд поверх Linux VFS: FIEMAP для карты экстентов, FIDEDUPERANGE
 /// для дедупа. Работает на любой ФС, где эти ioctl поддержаны.

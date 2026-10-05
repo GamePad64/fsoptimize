@@ -3,7 +3,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
-use crate::fs::{DedupOutcome, Extent, FsBackend};
+use fs_core::fs::{DedupOutcome, Extent, FsBackend};
 use crate::types::{FileId, Match};
 
 /// Потолок длины одного вызова FIDEDUPERANGE. Ядро само режет длинные
@@ -238,8 +238,8 @@ impl PlannedRanges {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::fake::FakeBackend;
-    use crate::fs::{ffi, ExtentFlags, FsBackend};
+    use fs_core::fs::fake::FakeBackend;
+    use fs_core::fs::{ffi, ExtentFlags, FsBackend};
     use crate::types::{FileId, FileRef, Location, Match};
 
     const BS: u32 = 4096;

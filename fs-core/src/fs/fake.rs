@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::fs::{ffi, DedupOutcome, Extent, ExtentFlags, FsBackend};
-use crate::types::FileId;
+use crate::id::FileId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DedupOp {
