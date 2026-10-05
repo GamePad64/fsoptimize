@@ -761,7 +761,7 @@ git commit -m "feat: SQLite-backed anchor index with first-wins ownership"
 - Create: `fs-core/src/db.rs` additions only — no new files
 
 **Interfaces:**
-- Produces: `fs_core::db::Write` — enum with `EnsureFile { id: FileId, path: String, size: u64, mtime_ns: i64 }`, `TagSeen { id: FileId, epoch: i64 }`, `Anchor { hash: u64, id: FileId, path: String, offset: u64 }`, `FileDone { id: FileId }`, `PurgeStale { epoch: i64 }`
+- Produces: `fs_core::db::Write` — enum with `EnsureFile { id: FileId, path: String, size: u64, mtime_ns: i64, epoch: i64 }`, `TagSeen { id: FileId, epoch: i64 }`, `Anchor { hash: u64, id: FileId, path: String, offset: u64 }`, `FileDone { id: FileId }`, `PurgeStale { epoch: i64 }`. EnsureFile carries the run epoch because it must stamp `last_seen_run` itself: upserting leaves the column at DEFAULT 0, and the end-of-walk purge would then delete the rows of files still being hashed (T3 review finding, upgraded to a plan fix).
 - Produces: `fs_core::db::DbWriter::spawn(db: Arc<Db>, pending: Arc<DashMap<u64, Location-ish>>) -> Arc<DbWriter>` — **decision:** the writer is generic over eviction; to avoid a dependency from fs-core on fsdedup types, eviction is a callback: `DbWriter::spawn(db: Arc<Db>, on_commit: Box<dyn FnMut(&[Write]) + Send>)` — fsdedup passes a closure that removes committed anchor hashes from the pending window. Ordering guarantee: `on_commit` fires strictly after the transaction commits.
 - Produces: `DbWriter::send(&self, w: Write)` — blocking on a bounded channel (capacity 65_536): natural backpressure.
 - Produces: `DbWriter::flush(&self)` — drains all queued messages, commits, returns after `on_commit` ran (implemented with an ack channel internal to the writer).
@@ -787,7 +787,7 @@ fn writer_applies_messages_in_order_and_flush_completes() {
     });
     let writer = DbWriter::spawn(Arc::clone(&db), on_commit);
     let id = FileId { dev: 1, ino: 1 };
-    writer.send(Write::EnsureFile { id, path: "/a".into(), size: 10, mtime_ns: 1 });
+    writer.send(Write::EnsureFile { id, path: "/a".into(), size: 10, mtime_ns: 1, epoch: 3 });
     writer.send(Write::FileDone { id });
     writer.flush();
     rx_done.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
@@ -801,7 +801,7 @@ fn writer_purge_stale_runs_through_the_channel() {
     let db = Arc::new(db);
     let writer = DbWriter::spawn(Arc::clone(&db), Box::new(|_| {}));
     let id = FileId { dev: 1, ino: 1 };
-    writer.send(Write::EnsureFile { id, path: "/a".into(), size: 10, mtime_ns: 1 });
+    writer.send(Write::EnsureFile { id, path: "/a".into(), size: 10, mtime_ns: 1, epoch: 3 });
     writer.send(Write::TagSeen { id, epoch: 3 });
     writer.flush();
     writer.send(Write::PurgeStale { epoch: 2 });
@@ -862,7 +862,7 @@ Core loop (fs-core/src/db.rs):
 
 ```rust
 pub enum Write {
-    EnsureFile { id: FileId, path: String, size: u64, mtime_ns: i64 },
+    EnsureFile { id: FileId, path: String, size: u64, mtime_ns: i64, epoch: i64 },
     TagSeen { id: FileId, epoch: i64 },
     Anchor { hash: u64, id: FileId, path: String, offset: u64 },
     FileDone { id: FileId },
@@ -938,7 +938,7 @@ impl DbWriter {
 }
 ```
 
-Implement `Db::apply(&self, writes: &[Write]) -> rusqlite::Result<()>` inside one transaction: `EnsureFile` → `upsert_file(..., status 0)` (stat change resets status; the SQL already does), plus `DELETE FROM anchors WHERE file_id = ...` when the upsert changed an existing row's stat (spec: purge-before-rehash); `TagSeen` → `UPDATE files SET last_seen_run = ?epoch WHERE dev/ino`; `Anchor` → `INSERT OR IGNORE INTO anchors ... SELECT id FROM files ...` (same statement as v1); `FileDone` → `UPDATE files SET status = 1`; `PurgeStale` → `purge_stale`. Simplify the Flush-in-batch wrinkle before finishing: filter `Msg::Flush` out while collecting `writes` (the code comment above flags it — final code must not contain the placeholder mapping).
+Implement `Db::apply(&self, writes: &[Write]) -> rusqlite::Result<()>` inside one transaction: `EnsureFile` → `upsert_file(..., status 0)` (stat change resets status; the SQL already does) **plus `last_seen_run = ?epoch` in the same statement** (a file being hashed this run must survive this run's purge), plus `DELETE FROM anchors WHERE file_id = ...` when the upsert changed an existing row's stat (spec: purge-before-rehash); `TagSeen` → `UPDATE files SET last_seen_run = ?epoch WHERE dev/ino`; `Anchor` → `INSERT OR IGNORE INTO anchors ... SELECT id FROM files ...` (same statement as v1); `FileDone` → `UPDATE files SET status = 1`; `PurgeStale` → `purge_stale`.
 
 - [ ] **Step 4: Implement SqliteIndex v2**
 
@@ -1054,7 +1054,7 @@ fn unknown_file_is_hash_and_records_stat() {
     let f = fx();
     let e = entry(1, 10, 4096, 100);
     assert_eq!(filter(&f.db, &f.writer, f.epoch, &e).unwrap(), Decision::Hash);
-    f.writer.send(Write::EnsureFile { id: e.id, path: e.path.to_string_lossy().into_owned(), size: e.size, mtime_ns: e.mtime_ns });
+    f.writer.send(Write::EnsureFile { id: e.id, path: e.path.to_string_lossy().into_owned(), size: e.size, mtime_ns: e.mtime_ns, epoch: f.epoch });
     f.writer.flush();
     let st = f.db.lookup(e.id).unwrap().unwrap();
     assert_eq!((st.size, st.mtime_ns, st.status), (4096, 100, 0), "EnsureFile recorded, status hashing");
@@ -1074,7 +1074,7 @@ fn changed_file_rehashes_and_invalidates() {
     seed(&f, 10, 4096, 100, 1, 1);
     let e = entry(1, 10, 8192, 200); // size changed
     assert_eq!(filter(&f.db, &f.writer, f.epoch, &e).unwrap(), Decision::Hash);
-    f.writer.send(Write::EnsureFile { id: e.id, path: e.path.to_string_lossy().into_owned(), size: e.size, mtime_ns: e.mtime_ns });
+    f.writer.send(Write::EnsureFile { id: e.id, path: e.path.to_string_lossy().into_owned(), size: e.size, mtime_ns: e.mtime_ns, epoch: f.epoch });
     f.writer.flush();
     let st = f.db.lookup(e.id).unwrap().unwrap();
     assert_eq!(st.status, 0, "status reset for re-hash");
@@ -1116,7 +1116,7 @@ pub fn filter(db: &Db, writer: &DbWriter, epoch: i64, e: &WalkEntry) -> io::Resu
             // file's stale anchors (writer-side), then re-hash.
             writer.send(Write::EnsureFile {
                 id: e.id, path: e.path.to_string_lossy().into_owned(),
-                size: e.size, mtime_ns: e.mtime_ns,
+                size: e.size, mtime_ns: e.mtime_ns, epoch,
             });
             Ok(Decision::Hash)
         }
@@ -1235,7 +1235,7 @@ fn hash_file<B: FsBackend, P: Progress>(ctx: &HashCtx<B, P>, w: WalkEntry) -> io
     let extents = ctx.backend.extents(&h)?;
     let file = FileRef::new(w.id, w.path.clone());
     // New files get their row here (filter sent EnsureFile only for changed ones).
-    ctx.stores.writer.send(Write::EnsureFile { id: w.id, path: w.path.to_string_lossy().into_owned(), size, mtime_ns: w.mtime_ns });
+    ctx.stores.writer.send(Write::EnsureFile { id: w.id, path: w.path.to_string_lossy().into_owned(), size, mtime_ns: w.mtime_ns, epoch: ctx.stores.epoch });
     let hp = HashParams { block_size: ctx.cfg.block_size, anchor_mask: ctx.cfg.anchor_mask() };
     let found = hash::anchors(ctx.backend, &h, &file, &extents, size, &hp)?;
     ctx.stats.files_scanned.fetch_add(1, Relaxed);
