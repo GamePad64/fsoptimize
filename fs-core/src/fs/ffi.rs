@@ -105,9 +105,12 @@ const _: () = assert!(std::mem::size_of::<FiemapBuf>() == 32 + FIEMAP_BATCH * 56
 
 /// Один вызов ioctl: до `count` экстентов, начиная с `start`.
 fn fiemap_range(file: &File, start: u64, length: u64, count: u32) -> io::Result<Vec<FiemapExtent>> {
-    // The kernel writes at most fm_extent_count slots, so the buffer must
-    // hold them all; the only caller passes exactly FIEMAP_BATCH.
-    debug_assert!(count as usize <= FIEMAP_BATCH);
+    // The kernel writes up to fm_extent_count extent slots, so the fixed
+    // buffer must hold them all; the only caller passes exactly FIEMAP_BATCH.
+    assert!(
+        count as usize <= FIEMAP_BATCH,
+        "kernel writes count extent slots; the fixed buffer holds FIEMAP_BATCH"
+    );
 
     let mut buf = FiemapBuf {
         hdr: FiemapHeader {
