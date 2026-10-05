@@ -354,8 +354,14 @@ compress, sparse, optimize). During this project:
   trait with its linux, fake, and probe implementations after the rustix
   port (§7), plus the streaming walk. `fsdedup` keeps hashing, matching,
   dedup, the index, the pipeline, and the CLI.
-- The hashfile's `files` table and stat caching go behind `fs-core` so
-  sibling tools can reuse them; anchor tables stay fsdedup-private.
+- The hashfile is **one database file shared by the sibling tools**, with
+  layered ownership: `fs-core` owns the `files` table (identity and stat,
+  no per-tool state) and the `meta` table under namespaced keys
+  (`dedup.*`, `sparse.*`, ...); each tool owns its private tables —
+  `anchors` stays fsdedup-private, fssparse adds its own seen-state.
+  Schema versions are tracked per namespace; tools run serially per tree
+  (WAL plus a busy timeout), and file-row purges respect the union of
+  tools' seen-epochs so one tool cannot drop rows another still needs.
 - The split is structure, not semantics: the `fsdedup` binary, its CLI, and
   its tests behave exactly as before the move.
 
