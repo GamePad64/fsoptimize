@@ -46,8 +46,11 @@ pub fn to_latest(conn: &mut Connection) -> Result<(), Error> {
         // per hash (loser claims never even reached the writer), which made
         // `GROUP BY hash HAVING COUNT(*) > 1` permanently empty. Ownership
         // is the lowest rowid per hash: the writer is single-threaded FIFO,
-        // so insertion order == commit order == claim order. Rebuilding
-        // preserves relative insertion order, hence every v2 owner.
+        // so insertion order == commit order == claim order. The upgrade is
+        // order-insensitive: v2 stored at most one row per hash, so every
+        // copied row lands as its hash's only occurrence — still the owner
+        // under the min-rowid rule, whatever order the plain SELECT copies
+        // it in.
         M::up(
             "CREATE TABLE anchors_v3(
                  hash    INTEGER NOT NULL,
