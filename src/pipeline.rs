@@ -196,10 +196,20 @@ pub fn run<B: FsBackend, P: Progress>(
                 s.spawn(move || loop {
                     let p = match rx.lock().expect("pair channel mutex poisoned").recv() {
                         Ok(p) => p,
-                        Err(_) => break, // senders are gone
+                        Err(_) => break, // senders are gone: nothing left to drain
                     };
                     if ctx.stop.load(Relaxed) {
-                        break;
+                        // Invariant: drain-and-discard on stop, never exit.
+                        // The receivers must outlive the senders — a hash
+                        // worker blocked on a full pair channel wakes only
+                        // when a receiver takes an item, so a dedup stage
+                        // that quit on its first post-stop pair would turn
+                        // any stop into a deadlock the moment the dedup
+                        // and hashing worker counts diverge (Task 9's
+                        // `--dedup-jobs`). Discarding is correct: after a
+                        // stop nothing further may execute anyway, and the
+                        // hashing stage sheds its own queued work per file.
+                        continue;
                     }
                     if let Err(e) = try_dedup(ctx, &p) {
                         tracing::warn!(error = %e, "dedup attempt failed");
@@ -542,16 +552,16 @@ mod tests {
         Config {
             roots: vec![PathBuf::from("/")],
             dry_run,
-            // jobs = 1 sizing BOTH worker pools: большинство тестов
+            // jobs = 1 sizes BOTH worker pools: большинство тестов
             // проверяют точные, детерминированные счётчики, а
             // `insert_or_get` резолвит гонки по хешу, а не по файлу — при
             // нескольких потоках два идентичных файла могут расщепить
             // владение блоками и продедупить друг друга в обе стороны
             // (см. `dedup_race_with_multiple_jobs_stays_bounded` ниже,
-            // которая намеренно гоняет jobs = 2). В конвейере `jobs`
-            // задаёт и пул хеширования, и число воркеров дедупа: один
-            // воркер дедупа забирает пары в порядке отправки, поэтому
-            // покрытие региона детерминировано.
+            // которая намеренно гоняет jobs = 2). In the conveyor `jobs`
+            // sizes the hashing pool AND the dedup worker count: a single
+            // dedup worker takes pairs in send order, so region coverage
+            // stays deterministic.
             jobs: 1,
             block_size: BS,
             // anchor_rate = 1 индексирует каждый блок: тестам нужен
@@ -1155,6 +1165,97 @@ mod tests {
         // that never happened.
         let st = r.db.lookup(FileId { dev: 1, ino: 1 }).unwrap().unwrap();
         assert_eq!(st.status, 0, "a stopped file must not be marked done");
+    }
+
+    /// Index wrapper that arms the stop flag on the first `insert_or_get`:
+    /// the only way to reach the anchor loop with stop already armed
+    /// mid-file. The read-time wrapper (`StopMidFile`) arms it before the
+    /// loop ever runs, so it cannot tell a missing per-anchor check from a
+    /// present one.
+    struct StopOnFirstClaim {
+        inner: MemoryIndex,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Index for StopOnFirstClaim {
+        fn insert_or_get(&self, hash: u64, loc: Location) -> Option<Location> {
+            // The first claim stays legitimate; everything after it must
+            // stop before it can claim or pair.
+            let prev = self.inner.insert_or_get(hash, loc);
+            self.stop.store(true, Relaxed);
+            prev
+        }
+
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    #[test]
+    fn stop_armed_inside_the_anchor_loop_stops_before_the_next_anchor() {
+        // The per-anchor stop check is load-bearing: once stop is armed
+        // inside the anchor loop, no further anchor may be claimed or
+        // paired. The file's first two blocks are identical, so its second
+        // anchor WOULD pair against the first (candidates == 1) if the
+        // check went missing. ops stay empty either way — with
+        // drain-on-stop the dedup workers discard post-stop pairs — which
+        // is exactly why `candidates` is the asserted flip.
+        let mut data = pattern(7, BS as usize);
+        let block = data.clone();
+        data.extend_from_slice(&block); // block 1 duplicates block 0
+        data.extend(pattern(9, 6 * BS as usize));
+        let be = FakeBackend::new();
+        be.add_file("/dup", data, FileId { dev: 1, ino: 1 });
+
+        let r = rig();
+        let stats = Stats::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ix = StopOnFirstClaim {
+            inner: MemoryIndex::new(),
+            stop: Arc::clone(&stop),
+        };
+        let cands = candidates(&be, &[("/dup", 1)]);
+        let c = cfg(false);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let seeded = HashMap::from([(1u64, caps())]);
+                run(
+                    &be,
+                    &stores(&r),
+                    &c,
+                    &Modes::default(),
+                    Arc::new(CapsCache::new(seeded)),
+                    cands.into_iter(),
+                    &ix,
+                    &stats,
+                    &stop,
+                    &(),
+                )
+                .unwrap();
+                done_tx.send(()).unwrap();
+            });
+            // Generous timeout: a run that keeps claiming or pairing past
+            // the armed stop must fail here with a clear diagnosis.
+            let done = done_rx.recv_timeout(Duration::from_secs(30));
+            assert!(
+                done.is_ok(),
+                "the run hung after a stop armed inside the anchor loop"
+            );
+        });
+
+        assert_eq!(
+            stats.candidates.load(Relaxed),
+            0,
+            "no anchor after the first claim may pair"
+        );
+        assert!(be.ops().is_empty(), "no post-stop pair may execute");
+        assert_eq!(
+            stats.files_scanned.load(Relaxed),
+            1,
+            "the file was scanned before the stop armed"
+        );
     }
 
     fn warm_entry(ino: u64, path: &str) -> WalkEntry {
