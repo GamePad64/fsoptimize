@@ -119,7 +119,7 @@ pub fn ficlone(dst: &File, src: &File) -> io::Result<()> {
 /// Splits a path into its parent directory and bare file name, resolving
 /// a missing (or empty) parent to the cwd — the same convention
 /// `create_temp` uses for the sibling temporary.
-fn parent_dir(path: &Path) -> io::Result<(PathBuf, std::ffi::OsString)> {
+pub(crate) fn parent_dir(path: &Path) -> io::Result<(PathBuf, std::ffi::OsString)> {
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

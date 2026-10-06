@@ -118,11 +118,8 @@ pub(crate) fn swap_rewrite_steps(
                 // The exchange is atomic; the parent-directory fsync makes
                 // the NEW naming order durable across a power loss instead
                 // of leaving it to journal replay order.
-                let dir = orig
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-                File::open(&dir)?.sync_all()?;
+                let (dir, _) = ffi::parent_dir(orig)?;
+                File::open(dir)?.sync_all()?;
             }
             Step::OldRemoved => {
                 let path = temp_path(&temp).expect("steps run in order: TempCreated first");
@@ -133,14 +130,21 @@ pub(crate) fn swap_rewrite_steps(
     Ok(())
 }
 
-/// Reports and removes the temporaries of interrupted runs in `dir`.
-/// Returns how many were removed; each removal is logged (they are
-/// complete files, so removal loses nothing — the original or its
-/// rewritten replacement is under the real name). A failing entry (one
-/// that vanished mid-sweep, a prefix-named directory) is logged and
-/// skipped, never allowed to stop the sweep.
+/// Reports and removes the temporaries of interrupted runs under `dir`,
+/// recursing into subdirectories (leftovers are siblings of their original
+/// files, so they can sit anywhere in the tree). Returns how many were
+/// removed; each removal is logged (they are complete files, so removal
+/// loses nothing — the original or its rewritten replacement is under the
+/// real name). A failing entry (one that vanished mid-sweep, a
+/// prefix-named directory) is logged and skipped, never allowed to stop
+/// the sweep.
 pub fn sweep_leftovers(dir: &Path) -> io::Result<usize> {
     let mut removed = 0;
+    sweep_inner(dir, &mut removed)?;
+    Ok(removed)
+}
+
+fn sweep_inner(dir: &Path, removed: &mut usize) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = match entry {
             Ok(entry) => entry,
@@ -149,6 +153,11 @@ pub fn sweep_leftovers(dir: &Path) -> io::Result<usize> {
                 continue;
             }
         };
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            sweep_inner(&entry.path(), removed)?;
+            continue;
+        }
         let is_temp = entry
             .file_name()
             .to_str()
@@ -162,7 +171,7 @@ pub fn sweep_leftovers(dir: &Path) -> io::Result<usize> {
                     leftover = %entry.path().display(),
                     "removed a temporary left by an interrupted run"
                 );
-                removed += 1;
+                *removed += 1;
             }
             Err(e) => tracing::warn!(
                 leftover = %entry.path().display(),
@@ -171,7 +180,7 @@ pub fn sweep_leftovers(dir: &Path) -> io::Result<usize> {
             ),
         }
     }
-    Ok(removed)
+    Ok(())
 }
 
 fn temp_path(dir: &Path) -> PathBuf {
@@ -181,8 +190,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 fn create_temp(orig: &Path) -> io::Result<(PathBuf, File)> {
-    let dir = orig.parent().filter(|p| !p.as_os_str().is_empty());
-    let dir = dir.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let (dir, _) = ffi::parent_dir(orig)?;
     loop {
         let path = temp_path(&dir);
         // create_new refuses to clobber: the counter makes collisions

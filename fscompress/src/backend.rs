@@ -27,6 +27,29 @@ pub enum SkipKind {
     /// skip reason rather than fall back to a full copy — a full data copy
     /// defeats the purpose on large files).
     NoReflink,
+    /// A `.fscompress-tmp-*` path: our own temporary, from an interrupted
+    /// run or in flight under a concurrent one. Never compressible data.
+    OwnTemporary,
+    /// `--algo` has no per-file knob on this filesystem (spec section 2.2:
+    /// refuse, naming the property command to run instead). `reason` is
+    /// the report key and carries the remedy; `remedy` is the bare command
+    /// for the warning log.
+    AlgoRejected {
+        reason: &'static str,
+        remedy: &'static str,
+    },
+}
+
+/// The report's skip-reason key for a skip kind. The `AlgoRejected` key
+/// itself names the remedy, per spec section 2.2.
+pub fn reason_of(skip: &SkipKind) -> &'static str {
+    match skip {
+        SkipKind::Shared => "shared",
+        SkipKind::CompressionUnsupported => "compression-unsupported",
+        SkipKind::NoReflink => "no-reflink",
+        SkipKind::OwnTemporary => "own-temporary",
+        SkipKind::AlgoRejected { reason, .. } => reason,
+    }
 }
 
 /// Per-file result — one report counter each (spec section 5).

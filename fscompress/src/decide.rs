@@ -85,9 +85,12 @@ pub fn data_ranges(extents: &[Extent]) -> Vec<(u64, u64)> {
 /// rewrite.
 ///
 /// `algo_set` reports whether `--algo` was given. In v1 the verdict does
-/// not read it: the skip is unconditional and conversion is out of scope.
-/// The parameter stays in the signature because the backends branch on it
-/// after `plan` returns (compression requested vs plain defrag).
+/// not read it: the skip is unconditional and conversion is out of scope
+/// (spec section 2.5 as amended). The parameter stays in the signature for
+/// decision-layer stability; what actually branches on the algorithm is
+/// the orchestrator (it rejects `--algo` on filesystems without a per-file
+/// knob) and the backends (they read `FileCtx.algo` to build the ioctl or
+/// pick the ranges).
 pub fn plan(extents: &[Extent], algo_set: bool, skip_shared: bool) -> Decision {
     let _ = algo_set;
     if extents

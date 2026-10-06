@@ -60,17 +60,26 @@ fn main() -> ExitCode {
             print!("{}", render(&result.stats, &cfg, result.walk_errors));
             if result.stopped {
                 eprintln!("fscompress: interrupted; the filesystem is in a consistent state");
-                return ExitCode::from(130);
             }
-            if cfg.strict && (result.stats.skipped > 0 || result.walk_errors > 0) {
-                return ExitCode::from(2);
-            }
-            ExitCode::SUCCESS
+            ExitCode::from(exit_code(&cfg, &result))
         }
         Err(e) => {
             eprintln!("fscompress: {e:#}");
             ExitCode::from(1)
         }
+    }
+}
+
+/// The exit code of a completed run: 130 when interrupted, 2 when
+/// `--strict` and anything was skipped (or the walk errored), else 0.
+/// Fatal errors never reach this — they exit 1 from `main`.
+fn exit_code(cfg: &Config, result: &RunResult) -> u8 {
+    if result.stopped {
+        130
+    } else if cfg.strict && (result.stats.skipped > 0 || result.walk_errors > 0) {
+        2
+    } else {
+        0
     }
 }
 
@@ -151,6 +160,30 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
     }
 }
 
+/// Spec section 2.2: `--algo` has no per-file knob outside btrfs. Returns
+/// the report reason (which names the remedy) and the skip kind. `None`
+/// means the filesystem accepts `--algo` (or is skipped as unsupported
+/// before this check can matter).
+fn algo_rejection(kind: Kind) -> Option<(&'static str, SkipKind)> {
+    match kind {
+        Kind::Zfs => Some((
+            "algo-rejected-zfs (remedy: zfs set compression=<algo> <dataset>)",
+            SkipKind::AlgoRejected {
+                reason: "algo-rejected-zfs (remedy: zfs set compression=<algo> <dataset>)",
+                remedy: "zfs set compression=<algo> <dataset>",
+            },
+        )),
+        Kind::Bcachefs => Some((
+            "algo-rejected-bcachefs (remedy: bcachefs set-fs-option compress=<algo>)",
+            SkipKind::AlgoRejected {
+                reason: "algo-rejected-bcachefs (remedy: bcachefs set-fs-option compress=<algo>)",
+                remedy: "bcachefs set-fs-option compress=<algo>",
+            },
+        )),
+        Kind::Btrfs | Kind::Other => None,
+    }
+}
+
 /// What one file contributed to the report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Counted {
@@ -175,6 +208,20 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         reason,
         shared_bytes: 0,
     };
+    // Our own temporaries are never compressible data: a leftover from an
+    // interrupted run, or in flight under a concurrent one. They must not
+    // be walked into the decision layer, let alone rewritten.
+    if entry
+        .path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with(rewrite::TEMP_PREFIX))
+    {
+        tracing::warn!(
+            path = %entry.path.display(),
+            "skipping an fscompress temporary (leftover or in-flight)"
+        );
+        return skip("own-temporary");
+    }
     let kind = match fskind::detect(&entry.path) {
         Ok(kind) => kind,
         Err(e) => {
@@ -184,6 +231,26 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
     };
     if kind == Kind::Other {
         return skip("unsupported-fs");
+    }
+    // Spec section 2.2: --algo has no per-file knob outside btrfs; refuse
+    // the file naming the property command to run instead. The help text
+    // promises exactly this.
+    if cfg.algo.is_some() {
+        if let Some((reason, skip_kind)) = algo_rejection(kind) {
+            if let SkipKind::AlgoRejected { remedy, .. } = &skip_kind {
+                tracing::warn!(
+                    path = %entry.path.display(),
+                    remedy,
+                    "--algo has no per-file knob on this filesystem"
+                );
+            }
+            let shared_bytes = 0;
+            let _ = skip_kind;
+            return Counted::Skipped {
+                reason,
+                shared_bytes,
+            };
+        }
     }
 
     // Both routes need write access: the btrfs defrag ioctl, the swap's
@@ -254,6 +321,13 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         },
         Ok(Outcome::Skipped(SkipKind::CompressionUnsupported)) => skip("compression-unsupported"),
         Ok(Outcome::Skipped(SkipKind::NoReflink)) => skip("no-reflink"),
+        // These two are produced by the orchestrator's own early skips,
+        // never by a backend; the arms exist for exhaustiveness.
+        Ok(Outcome::Skipped(SkipKind::OwnTemporary)) => skip("own-temporary"),
+        Ok(Outcome::Skipped(SkipKind::AlgoRejected { reason, .. })) => Counted::Skipped {
+            reason,
+            shared_bytes: 0,
+        },
         Err(e) => {
             tracing::warn!(path = %entry.path.display(), error = %e, "rewrite failed");
             skip("io-error")
@@ -309,12 +383,14 @@ impl Stats {
     }
 }
 
-/// The result of one full run: counters plus the two exit-code inputs.
+/// The result of one full run: counters plus the exit-code inputs.
 #[derive(Debug)]
 pub struct RunResult {
     pub stats: Stats,
     pub stopped: bool,
     pub walk_errors: u64,
+    /// Leftover temporaries removed by the run-start sweep.
+    pub swept: usize,
 }
 
 /// Streams the walk through a rayon pool, one file at a time, and stops
@@ -323,6 +399,34 @@ pub struct RunResult {
 /// flag, not run configuration) and always hides the bar; dry-runs hide
 /// it too.
 fn run(cfg: &Config, no_progress: bool, stop: &AtomicBool) -> anyhow::Result<RunResult> {
+    // Leftover temporaries from an interrupted run: complete files under
+    // our recognizable prefix, swept before the walk so they are neither
+    // in the way nor counted as data. Best-effort per root — an
+    // un-sweepable root does not stop the run (the walk and the skip
+    // rules below still handle whatever remains).
+    let mut swept = 0usize;
+    for root in &cfg.paths {
+        // A file root has no directory to sweep; sweeping it would warn
+        // on every run of a legitimate invocation.
+        if !root.is_dir() {
+            continue;
+        }
+        match rewrite::sweep_leftovers(root) {
+            Ok(n) if n > 0 => {
+                tracing::info!(
+                    root = %root.display(),
+                    removed = n,
+                    "swept leftover temporaries from an interrupted run"
+                );
+                swept += n;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(root = %root.display(), error = %e, "cannot sweep for leftovers")
+            }
+        }
+    }
+
     let params = WalkParams {
         excludes: cfg.excludes.clone(),
         one_file_system: cfg.one_file_system,
@@ -374,6 +478,7 @@ fn run(cfg: &Config, no_progress: bool, stop: &AtomicBool) -> anyhow::Result<Run
         stats: stats.into_inner().unwrap(),
         stopped: stop.load(Relaxed),
         walk_errors: stream.stats().errors,
+        swept,
     })
 }
 
@@ -401,8 +506,13 @@ fn render(stats: &Stats, cfg: &Config, walk_errors: u64) -> String {
         format_bytes(stats.allocated_after)
     ));
     if stats.unshared > 0 {
+        let verb = if cfg.dry_run {
+            "sharing would break"
+        } else {
+            "sharing broken"
+        };
         out.push_str(&format!(
-            "sharing broken: {} became unshared (--skip-shared prevents this)\n",
+            "{verb}: {} became unshared (--skip-shared prevents this)\n",
             format_bytes(stats.unshared)
         ));
     }
@@ -503,16 +613,6 @@ mod tests {
             one_file_system: false,
             jobs: 2,
             strict,
-        }
-    }
-
-    fn exit_code(cfg: &Config, result: &RunResult) -> u8 {
-        if result.stopped {
-            130
-        } else if cfg.strict && (result.stats.skipped > 0 || result.walk_errors > 0) {
-            2
-        } else {
-            0
         }
     }
 
@@ -744,7 +844,106 @@ mod tests {
         assert!(out.contains("walk errors: 3"));
 
         cfg.dry_run = true;
-        assert!(render(&stats, &cfg, 0).starts_with("files would be rewritten: 1"));
+        let dry = render(&stats, &cfg, 0);
+        assert!(dry.starts_with("files would be rewritten: 1"));
+        // Spec section 5: dry-run uses "would" phrasing — the sharing line
+        // must not claim breakage that has not happened.
+        assert!(
+            dry.contains("sharing would break: 512 B became unshared"),
+            "{dry}"
+        );
+        assert!(!dry.contains("sharing broken:"), "{dry}");
+    }
+
+    #[test]
+    fn leftovers_are_swept_at_run_start() {
+        if skip_if_not_allowed("leftovers_are_swept_at_run_start") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let leftover = dir.path().join(".fscompress-tmp-424242-1");
+        std::fs::write(&leftover, b"complete temporary").unwrap();
+
+        let result = run(
+            &cfg(dir.path(), Some(Some(15)), false, false),
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            result.swept, 1,
+            "the run-start sweep must remove the leftover"
+        );
+        assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn our_own_temporaries_are_skipped_not_rewritten() {
+        // Deterministic without a filesystem: the prefix rule fires before
+        // detection, open, or anything else in `process_one`.
+        let temp = PathBuf::from("/mnt/data/.fscompress-tmp-77-3");
+        let entry = WalkEntry {
+            path: temp.clone(),
+            id: FileId { dev: 0, ino: 0 },
+            size: 22,
+            mtime_ns: 0,
+        };
+        let counted = process_one(
+            &cfg(Path::new("/mnt/data"), Some(Some(15)), false, false),
+            &entry,
+        );
+        assert_eq!(
+            counted,
+            Counted::Skipped {
+                reason: "own-temporary",
+                shared_bytes: 0,
+            },
+            "the temporary must be skipped with its own reason"
+        );
+    }
+
+    #[test]
+    fn leftovers_are_swept_from_subdirectories_too() {
+        if skip_if_not_allowed("leftovers_are_swept_from_subdirectories_too") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let leftover = sub.join(".fscompress-tmp-424242-2");
+        std::fs::write(&leftover, b"complete temporary").unwrap();
+
+        let result = run(
+            &cfg(dir.path(), Some(Some(15)), false, false),
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result.swept, 1, "the sweep recurses into subdirectories");
+        assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn algo_rejection_names_the_remedy_off_btrfs() {
+        match algo_rejection(Kind::Zfs) {
+            Some((reason, SkipKind::AlgoRejected { remedy, .. })) => {
+                assert!(reason.starts_with("algo-rejected-zfs"), "{reason}");
+                assert!(
+                    remedy.contains("zfs set compression=<algo> <dataset>"),
+                    "{remedy}"
+                );
+            }
+            other => panic!("zfs must reject --algo, got {other:?}"),
+        }
+        match algo_rejection(Kind::Bcachefs) {
+            Some((reason, SkipKind::AlgoRejected { remedy, .. })) => {
+                assert!(reason.starts_with("algo-rejected-bcachefs"), "{reason}");
+                assert!(remedy.contains("bcachefs set-fs-option"), "{remedy}");
+            }
+            other => panic!("bcachefs must reject --algo, got {other:?}"),
+        }
+        assert!(algo_rejection(Kind::Btrfs).is_none());
+        assert!(algo_rejection(Kind::Other).is_none());
     }
 
     use std::io::Write as _;
