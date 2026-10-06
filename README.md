@@ -393,6 +393,103 @@ disarms the shrink assertions on kernels that mark compressed extents
 without actually saving space. See
 `docs/superpowers/specs/2026-10-05-fscompress-design.md` for the design.
 
+## fsoptimize: holes, compression, and sharing in one ordered pass
+
+`fsoptimize` composes the three tools' libraries into a single invocation that
+takes a tree from any state to its optimal one: zero runs become holes, files
+are compressed under the filesystem's current properties, and identical content
+shares physical extents. It links `fsparse`, `fscompress`, and `fsdedup` — it is
+their composed form, not their wrapper: one walk, one shared hashfile, and phase
+transitions without re-walking or re-statting.
+
+The order is the whole point, and it is fixed: **sparse, then compress, then
+dedup**.
+
+1. **Sparse first.** Punching holes is a metadata operation that costs nothing,
+   and doing it first means the compress phase never wastes work compressing
+   zeros and the dedup phase never shares zero extents that are about to become
+   holes.
+2. **Compress second.** Compression rewrites data extents; holes survive it
+   untouched, because holes are not data.
+3. **Dedup last.** Sharing only makes sense on the final layout — compressed
+   extents can only be shared with identically compressed extents. Deduplicating
+   before compressing shares extents that the compress phase immediately splits,
+   undoing the work.
+
+Running the tools by hand in the wrong order is the failure mode fsoptimize
+exists to prevent: compress after dedup breaks the sharing it just built;
+dedup after nothing skips extents that compression was about to reshape.
+
+    fsoptimize --dry-run /mnt/data                 # the plan, and what sparse would release
+    fsoptimize /mnt/data                           # all three phases, in order
+    fsoptimize --phases dedup,sparse /mnt/data     # a subset; any order you name, canonical order enforced
+    fsoptimize --hashfile /var/cache/optimize.db /mnt/data
+    fsoptimize --algo zstd:15 --skip-shared /mnt/data
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `PATHS` | required | Directories or files to optimize |
+| `--dry-run` | off | The plan, plus the sparse phase's real no-write pass (see below); nothing is changed |
+| `--phases LIST` | `sparse,compress,dedup` | Comma-separated subset to run, in any order; the canonical order is enforced. Unknown names, empty items, and duplicates are rejected |
+| `--hashfile FILE` | none | One shared database: the sparse phase's unchanged-file cache and the dedup phase's anchors. Without it there is no warm behavior — an honest one-shot |
+| `--min-hole-size SZ` | filesystem block size, per file | Sparse phase: smallest zero run worth punching |
+| `--algo ALGO[:LEVEL]` | none | Compress phase: algorithm and level, e.g. `zstd:15`; btrfs only, same rules as fscompress. Absent: whatever the filesystem is configured with |
+| `--skip-shared` | off | Compress phase: leave files with shared extents alone and report them, instead of breaking the sharing |
+| `--min-match SZ` | `64K` | Dedup phase: ignore matches shorter than this |
+| `--block-size SZ` | `4K` | Dedup phase: hashing block size |
+| `--anchor-rate N` | `32` | Dedup phase: index one block in N; must be a power of two |
+| `--exclude GLOB` | none | Skip paths matching a glob; repeatable |
+| `--one-file-system` | off | Do not cross mount points |
+| `-j`, `--jobs N` | CPUs | Worker threads (feeds both of the dedup conveyor's stages) |
+| `--strict` | off | Exit 2 if anything was skipped, in any phase |
+| `-v`, `--verbose` | — | Increase log verbosity; repeatable |
+| `--no-progress` | off | Disable the per-phase progress spinners |
+
+Exit codes: `0` finished, `1` fatal error, `2` finished with skips under
+`--strict` (a skip in any phase counts — compress walk errors and dedup walk
+errors included), `130` interrupted. Usage errors also exit 2, with clap's
+usage message on stderr — the house convention; the message is what tells
+them apart.
+
+Each phase speaks its own tool's report. The compress phase's trade-off is
+the one number worth reading — `sharing broken: 41.0 MiB became unshared
+(--skip-shared prevents this)` — next to its allocation delta; a dry run
+says `sharing would break`. The dedup section closes with fsdedup's
+`index:` line, and `walk errors:` appears when the walk could not read
+something.
+
+### The fsoptimize dry run is the plan, plus sparse's honest pass
+
+`--dry-run` prints the plan — the selected phases in run order, one line each
+with what that phase will do — and then runs only the sparse phase, because
+fsparse carries a real no-write mode: its `would punch` / `would release`
+counts come from a pass that reads and changes nothing. The compress and dedup
+phases are not executed at all under `--dry-run` (their library entries have
+no end-to-end no-write mode yet — the leftover sweep, the epoch bump, the
+database creation), so their plan lines are the report until those modes
+exist. Nothing is created: with a `--hashfile` that does not exist yet, a dry
+run does not create it.
+
+### The fsoptimize hashfile
+
+`--hashfile` points both warm behaviors at one database: the sparse phase's
+unchanged-file cache and the dedup phase's anchor index coexist in it per the
+shared-database ownership rules. Keep it outside the tree you optimize — it is
+never walked (it is excluded by file identity, like fsparse's), but outside it
+stays clear of the churn entirely. With a warm hashfile, a second run is a
+near no-op: unchanged files are skipped by stat, already-compressed files are
+skipped by extent state, and already-shared extents are reported as such.
+
+### Building and testing fsoptimize
+
+    cargo test -p fsoptimize
+
+Same conventions, `FSOPTIMIZE_`-prefixed: `FSOPTIMIZE_TEST_DIR` relocates the
+btrfs fixtures, `FSOPTIMIZE_ALLOW_NO_BTRFS` skips the live tests. The suite
+also honors the underlying tools' gates (`FSCOMPRESS_ALLOW_NO_COMPRESSION`,
+`FSPARSE_ALLOW_NO_PUNCH`) where an assertion would depend on them. See
+`docs/superpowers/specs/2026-10-05-fsoptimize-design.md` for the design.
+
 ## Building and testing
 
     cargo build --release
@@ -415,7 +512,9 @@ are skipped, not failed.
 See `docs/superpowers/specs/2026-08-10-fsdedup-design.md`, and
 `docs/superpowers/specs/2026-10-05-sqlite-hashfile-conveyor-design.md` for the
 hashfile and the conveyor pipeline. `fsparse` is specified in
-`docs/superpowers/specs/2026-10-05-fsparse-design.md`.
+`docs/superpowers/specs/2026-10-05-fsparse-design.md`, `fscompress` in
+`docs/superpowers/specs/2026-10-05-fscompress-design.md`, and `fsoptimize` in
+`docs/superpowers/specs/2026-10-05-fsoptimize-design.md`.
 
 ## License
 
