@@ -23,17 +23,27 @@ pub enum Outcome {
     /// Under dry-run nothing is written and `allocated_after` equals
     /// `allocated_before`; the report phrases the class as "would
     /// compress".
+    ///
+    /// Careful with the wording for a plain btrfs defrag (no `--algo`): the
+    /// kernel may rewrite without compressing, so the report must not claim
+    /// compression the bytes do not show — the delta
+    /// `allocated_before -> allocated_after` is the honest signal.
     Compressed {
         logical: u64,
         allocated_before: u64,
         allocated_after: u64,
         /// Bytes that were shared before the rewrite: the sharing this file
         /// gave up (spec section 2.6 — compress everything, report it).
+        /// Counted from the BEFORE state — exact for the btrfs defrag path,
+        /// where everything rewritten was shared. The copy-then-swap
+        /// rewrite path (ZFS, bcachefs) must count before-vs-after
+        /// instead: only extents the rewrite actually privatized.
         unshared: u64,
     },
     /// Every data extent already carries the filesystem's compressed
     /// marker; a second run over the same tree lands here (spec section
-    /// 2.5).
+    /// 2.5, as amended: skipped regardless of the requested algorithm —
+    /// algorithm conversion is out of scope for v1).
     AlreadyCompressed,
     Skipped(SkipKind),
 }
