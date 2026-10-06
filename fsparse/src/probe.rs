@@ -70,6 +70,22 @@ impl Default for PunchSupport {
     }
 }
 
+/// The volume's filesystem name, where the platform reports one (macOS:
+/// `statfs` `f_fstypename`, the kernel's own string). `None` where it
+/// does not — on Linux the empirical probe alone decides, as always.
+/// Informational only: it enriches the unsupported skip's diagnosis; the
+/// probe, never this name, decides support (spec §3.1: unknown
+/// filesystems are probed like any other).
+pub fn filesystem_name(dir: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return fs_core::fs::os::macos::fs_type_name(dir).ok();
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 /// One real probe: an unnamed scratch file in `dir`, one real punch across
 /// the whole file. The entry is unnamed (`tempfile_in` removes it right
 /// away), so nothing is left behind even on failure. The range spans 1 MiB
@@ -87,9 +103,11 @@ fn probe_once(dir: &Path) -> io::Result<bool> {
 
     match punch_range(&file, 0, RANGE) {
         Ok(()) => Ok(true),
-        // The not-yet-ported platforms' punch primitive answers
-        // ErrorKind::Unsupported: "not available here" is exactly what
-        // this probe reports as `false` — the unsupported-class skip the
+        // ErrorKind::Unsupported covers both the not-yet-ported platforms'
+        // punch primitives (Windows until os-port task 3) and real
+        // filesystems whose punch answers EOPNOTSUPP — macOS decodes that
+        // to the same kind. "Not available here" is exactly what this
+        // probe reports as `false` — the unsupported-class skip the
         // report owes the user, never a fake verdict about the fs.
         Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(false),
         // Only "this ioctl is not available here" counts as missing

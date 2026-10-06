@@ -1,3 +1,9 @@
+// The suite drives the real Linux dedup machinery end to end (FIDEDUPERANGE,
+// FIEMAP, fallocate) — nothing on other targets to compose yet, so the file
+// is not even compiled there (os-port Task 1 review: it cannot build off
+// Linux, where the backend module does not exist).
+#![cfg(target_os = "linux")]
+
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::os::linux::fs::MetadataExt;

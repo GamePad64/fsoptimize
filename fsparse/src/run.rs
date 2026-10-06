@@ -16,7 +16,7 @@ use fs_core::walk::{self, WalkEntry, WalkParams, WalkStream};
 use rayon::prelude::*;
 
 use crate::cache::Cache;
-use crate::probe::PunchSupport;
+use crate::probe::{filesystem_name, PunchSupport};
 use crate::process::{self, Ctx, FileOutcome, RealPunch};
 
 /// Why a file was not processed.
@@ -236,12 +236,13 @@ fn process_entry(
                 error = %e,
                 "support probe failed; skipping"
             );
-            return Err(SkipReason::IoError);
+            return Err(skip_reason(&e));
         }
     };
     if !supported {
         tracing::warn!(
             path = %entry.path.display(),
+            fs = ?filesystem_name(&dir),
             "filesystem does not support punch-hole; skipping"
         );
         return Err(SkipReason::UnsupportedFs);
@@ -254,7 +255,7 @@ fn process_entry(
                 error = %e,
                 "cannot resolve the filesystem block size; skipping"
             );
-            return Err(SkipReason::IoError);
+            return Err(skip_reason(&e));
         }
     };
 
@@ -275,8 +276,22 @@ fn process_entry(
                 error = %e,
                 "processing failed; skipping"
             );
-            Err(SkipReason::IoError)
+            Err(skip_reason(&e))
         }
+    }
+}
+
+/// Which skip an `Err` from the probe, the block-size lookup, or the
+/// pipeline becomes: `ErrorKind::Unsupported` is the
+/// filesystem-lacks-the-API class (a platform primitive's loud refusal,
+/// a filesystem answering EOPNOTSUPP) and joins the unsupported-fs
+/// accounting — the loud skip the spec §2.4 owes the user — while
+/// everything else stays an honest I/O error.
+fn skip_reason(e: &io::Error) -> SkipReason {
+    if e.kind() == io::ErrorKind::Unsupported {
+        SkipReason::UnsupportedFs
+    } else {
+        SkipReason::IoError
     }
 }
 
@@ -305,6 +320,26 @@ fn block_size_for(dev: u64, dir: &Path, cache: &Mutex<HashMap<u64, u64>>) -> io:
     }
     cache.lock().unwrap().insert(dev, bs);
     Ok(bs)
+}
+
+// The skip classification is pure decision logic — every platform runs it.
+#[cfg(test)]
+mod skip_reason_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_errors_join_the_unsupported_fs_accounting() {
+        // What a platform punch primitive's loud refusal and a filesystem
+        // answering EOPNOTSUPP both look like after std decoding.
+        let e = io::Error::new(io::ErrorKind::Unsupported, "no punch here");
+        assert_eq!(skip_reason(&e), SkipReason::UnsupportedFs);
+    }
+
+    #[test]
+    fn other_errors_stay_io_errors() {
+        let e = io::Error::from_raw_os_error(5); // EIO
+        assert_eq!(skip_reason(&e), SkipReason::IoError);
+    }
 }
 
 // Live engine tests: real files, real permissions, a real punch — Linux.

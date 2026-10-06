@@ -2,16 +2,20 @@
 //! without changing content or size (spec §2.4).
 //!
 //! Linux punches with one `fallocate(FALLOC_FL_PUNCH_HOLE | KEEP_SIZE)`
-//! call. The other platforms answer `Err(Unsupported)` until their
-//! backends land (os-port tasks 2-3: `fcntl(F_PUNCHHOLE)` on macOS,
-//! `FSCTL_SET_ZERO_DATA` on Windows); the empirical probe reads that
-//! error as "punch is not available here" and every file reports the
-//! unsupported skip — loud, never a fake success.
+//! call; macOS with one `fcntl(F_PUNCHHOLE)` on an `fpunchhole_t` (os-port
+//! task 2) — same shape, same one-call contract (spec §3.1). Windows
+//! lands in task 3 (`FSCTL_SET_ZERO_DATA`); until then it answers
+//! `Err(Unsupported)`, as does any macOS filesystem without punch support
+//! — the empirical probe reads that error as "punch is not available
+//! here" and every file reports the unsupported skip: loud, never a fake
+//! success.
 
 use std::io;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsFd;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
 
 /// Punches a hole in `[offset, offset + len)` of `file`.
 ///
@@ -33,13 +37,46 @@ pub fn punch_range<F: AsFd>(file: &F, offset: u64, len: u64) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
-/// The not-yet-ported platforms: a loud refusal, never a fake punch.
-#[cfg(not(target_os = "linux"))]
+// The macOS flags are not in the vendored libc (`fpunchhole_t` is);
+// values from the macOS SDK's <sys/fcntl.h> as documented by fcntl(2)
+// ("F_PUNCHHOLE ... fp_flags: FP_PUNCHHOLE — deallocate the range;
+// FP_KEEP_SIZE — do not truncate when the hole reaches EOF"). Without
+// FP_PUNCHHOLE the call is a no-op probe of the filesystem; we always
+// punch for real.
+#[cfg(target_os = "macos")]
+const FP_PUNCHHOLE: libc::c_uint = 0x01;
+#[cfg(target_os = "macos")]
+const FP_KEEP_SIZE: libc::c_uint = 0x02;
+
+/// macOS: one `fcntl(fd, F_PUNCHHOLE, &fpunchhole_t)` — the F_PUNCHHOLE
+/// | FP_KEEP_SIZE pair's answer to Linux's punch-hole fallocate (spec
+/// §3.1). APFS and HFS+ service it; filesystems without punch support
+/// answer `EOPNOTSUPP`, which std decodes to `ErrorKind::Unsupported` —
+/// exactly what the probe classifies as "no punch here".
+#[cfg(target_os = "macos")]
+pub fn punch_range<F: AsFd>(file: &F, offset: u64, len: u64) -> io::Result<()> {
+    let fp = libc::fpunchhole_t {
+        fp_flags: FP_PUNCHHOLE | FP_KEEP_SIZE,
+        reserved: 0,
+        fp_offset: offset as libc::off_t,
+        fp_length: len as libc::off_t,
+    };
+    let r = unsafe { libc::fcntl(file.as_fd().as_raw_fd(), libc::F_PUNCHHOLE, &fp) };
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Windows (until os-port task 3) and any other target: a loud refusal,
+/// never a fake punch.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn punch_range<F>(_file: &F, _offset: u64, _len: u64) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "hole punching is not implemented on this platform yet; it lands with \
-         the platform backend (os-port tasks 2-3)",
+         the platform backend (os-port task 3)",
     ))
 }
 

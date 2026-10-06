@@ -527,6 +527,8 @@ fn format_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The live-write helpers (and their tests) are Linux-only.
+    #[cfg(target_os = "linux")]
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
 
@@ -540,6 +542,8 @@ mod tests {
     /// Directory for temporary files. Defaults to the current one (the
     /// repository lives on btrfs); overridden via an environment variable
     /// for machines whose cwd is not on btrfs.
+    // Serves the live btrfs tests below, which are Linux-only.
+    #[cfg(target_os = "linux")]
     fn test_dir() -> PathBuf {
         std::env::var_os("FSCOMPRESS_TEST_DIR")
             .map(PathBuf::from)
@@ -550,6 +554,7 @@ mod tests {
     /// environment variable — the same convention as fs-core's
     /// FSDEDUP_ALLOW_NO_DEDUP. The test filesystem here is btrfs, so by
     /// default the tests must run and fail for real if something is wrong.
+    #[cfg(target_os = "linux")]
     fn skip_if_not_allowed(test: &str) -> bool {
         if std::env::var_os("FSCOMPRESS_ALLOW_NO_BTRFS").is_some() {
             eprintln!(
@@ -566,6 +571,7 @@ mod tests {
     /// (Task 2 finding), which makes every file classify
     /// AlreadyCompressed — classification-specific assertions are skipped
     /// there, explicitly, by the same convention.
+    #[cfg(target_os = "linux")]
     fn classification_skipped(test: &str) -> bool {
         if std::env::var_os("FSCOMPRESS_ALLOW_NO_COMPRESSION").is_some() {
             eprintln!(
@@ -592,6 +598,7 @@ mod tests {
     }
 
     /// A fresh, not-yet-compressed file: 1 MiB of one byte, sync-waited.
+    #[cfg(target_os = "linux")]
     fn write_compressible(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
         let mut f = std::fs::File::create(&path).unwrap();
@@ -601,6 +608,7 @@ mod tests {
     }
 
     /// A deterministically pseudo-random (incompressible) 1 MiB file.
+    #[cfg(target_os = "linux")]
     fn write_incompressible(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
         let mut f = std::fs::File::create(&path).unwrap();

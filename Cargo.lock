@@ -317,6 +317,7 @@ name = "fs-core"
 version = "0.1.0"
 dependencies = [
  "globset",
+ "libc",
  "rusqlite",
  "rusqlite_migration",
  "rustix",
@@ -393,6 +394,7 @@ dependencies = [
  "clap",
  "fs-core",
  "indicatif",
+ "libc",
  "proptest",
  "rayon",
  "rusqlite",

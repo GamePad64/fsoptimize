@@ -184,6 +184,8 @@ mod tests {
         }
     }
 
+    // Reads st_mtime_nsec straight from the stat — unix semantics.
+    #[cfg(unix)]
     #[test]
     fn stream_yields_every_file_exactly_once_with_mtime() {
         let dir = tempfile::tempdir().unwrap();
@@ -241,6 +243,10 @@ mod tests {
         assert_eq!(st.stats().excluded, 1);
     }
 
+    // std's symlink creation is unix-only (Windows needs the unstable
+    // symlink_permutation); the walk behavior it pins is the family's
+    // unix contract.
+    #[cfg(unix)]
     #[test]
     fn symlinks_are_not_followed_and_not_collected() {
         let dir = tempfile::tempdir_in(test_root()).unwrap();
@@ -270,6 +276,8 @@ mod tests {
         assert_eq!(st.stats().hardlink_dups, 1);
     }
 
+    // Compares against st_dev/st_ino from the stat — unix semantics.
+    #[cfg(unix)]
     #[test]
     fn each_entry_carries_its_id_and_size() {
         use std::os::unix::fs::MetadataExt;

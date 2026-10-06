@@ -18,5 +18,11 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# macOS punch primitive (`fcntl(F_PUNCHHOLE)`, os-port task 2). The Linux
+# build stays on rustix and gains no libc dependency (plan global
+# constraint).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 proptest = "1"
