@@ -171,6 +171,104 @@ The realistic cost of deduplication is **fragmentation**: shared extents mean la
 writes trigger copy-on-write. `--min-match` exists to keep that in check — sharing
 small fragments costs more than the space it saves.
 
+## fsparse
+
+`fsparse` punches holes into runs of zero bytes inside existing files. A zero
+run in a regular file occupies real blocks on every reflink filesystem;
+`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE` deallocates the range without
+changing the file's length or content. Content-aware shrinking for files that
+refuse to: database dumps, VM images, archives written with zero padding.
+(util-linux's `fallocate --dig-holes` does this for one file; fsparse does it
+for a tree, with block-size awareness and reporting.)
+
+    fsparse /mnt/data
+    fsparse --dry-run /mnt/data            # report only, change nothing
+    fsparse --min-hole-size 64K /mnt/images
+    fsparse --hashfile /var/cache/fsparse.db /mnt/data
+
+Options:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--dry-run` | off | Report what would be punched; change nothing |
+| `--min-hole-size SZ` | filesystem block size, e.g. `4K`, resolved per file | Smallest zero run worth punching |
+| `--hashfile FILE` | none | Shared database for the unchanged-file cache (see "The fsparse hashfile" below); without it every file is re-read |
+| `--exclude GLOB` | none | Skip paths matching a glob; repeatable |
+| `--one-file-system` | off | Do not cross mount points |
+| `-j`, `--jobs N` | CPUs | Worker threads |
+| `--strict` | off | Exit 2 if anything was skipped |
+| `-v`, `--verbose` | — | Increase log verbosity; repeatable |
+| `--no-progress` | off | Disable the progress spinner (a byte counter — the walk streams, so there is no total to reach) |
+
+Exit codes: `0` finished, `1` fatal error, `2` finished with skips under
+`--strict`, `130` interrupted. Usage errors (unknown flags and the like) also
+exit 2, with clap's usage message on stderr — the house convention shared
+with fsdedup; the message is what tells them apart.
+
+The report for a real run:
+
+    holes punched: 3
+    space released: 384.0 KiB
+    files: processed 812, skipped 31 (skips by reason: unsupported-fs 30, io-error 1)
+
+A `--dry-run` speaks in woulds — `would punch:`, `would release:` — and the
+skip-by-reason breakdown appears only when something was skipped.
+
+### Shared and compressed extents are punched
+
+fsparse never skips a file for sharing extents. Punching a shared extent
+drops *this file's* reference to the physical data — no copy-on-write, no
+data movement; the sharers keep theirs. A shared extent full of zeros costs
+real space for every referencing file, while a hole costs nothing. Compressed
+extents (btrfs) are punched too: a compressed extent of zeros disappears
+entirely.
+
+### Idempotency and the fsparse hashfile
+
+After a punch the zero runs are holes and no longer appear in any data
+extent, so a second run finds nothing to punch and reads only the data
+regions that remain — idempotency is natural. Reading data extents is the
+only expensive part, and only the optional `--hashfile` removes it: a file
+whose size and mtime still match fsparse's own record is skipped without a
+single read. Without a hashfile, a run is an honest one-shot.
+
+The hashfile is the shared fsdedup database, and the ownership rule goes one
+way: the `files` table belongs to the dedup tool's contract and fsparse
+never masks it. fsparse keeps its own stat in its own `sparse_seen` table;
+when it meets a file dedup has never seen, it creates the identity row with
+the status left at its default. When dedup purges such a row (identity rows
+carry `last_seen_run = 0`, so dedup's next purge reaps them), the
+foreign-key cascade takes fsparse's cache row with it — an accepted
+degradation to re-reading, never to wrong results. fsparse's own purge runs
+only at the end of a *completed* run: rows for files an interrupted run
+never reached survive for the next one.
+
+A `--dry-run` consults the cache only read-only: opening a cache writes
+(WAL mode, schema stamp), so a hashfile that is not already at fsparse's
+schema — or that is missing — means the dry run goes cacheless and reads
+everything. A dry run never writes.
+
+Keep the hashfile outside the tree you scan, as with fsdedup. If it must
+live inside, it is safe: fsparse excludes the database and its SQLite
+sidecars (`-wal`, `-shm`, `-journal`) from the walk by identity (dev, ino),
+not by path, and never processes them.
+
+### Probing, thresholds, and the report's skips
+
+Whether a filesystem can punch holes is decided empirically, not by a
+filesystem allowlist: one real punch attempt per device, cached after the
+first. The cost is one transient scratch file in a walked directory (created
+unnamed, removed immediately) — it appears even under `--dry-run`, once per
+device. Files on filesystems without punch support are skipped with a
+reason, never half-processed; unreadable directories and vanished files
+surface in the report's io-error count (their details log at `debug`
+verbosity).
+
+A zero run is punched only if it is at least `--min-hole-size` and
+block-aligned; the default is the filesystem block size of each file, the
+same default util-linux uses. The kernel rounds punches to block boundaries
+anyway, so sub-block edges are trimmed before the threshold test.
+
 ## Building and testing
 
     cargo build --release
@@ -181,13 +279,19 @@ current directory; if it is not on a reflink filesystem, point them elsewhere:
 
     FSDEDUP_TEST_DIR=/mnt/btrfs cargo test
 
-Scenarios whose filesystem lacks dedup support are skipped, not failed.
+The fsparse live tests follow the same convention:
+
+    FSPARSE_TEST_DIR=/mnt/btrfs cargo test
+
+Scenarios whose filesystem lacks the required support (dedup, hole punching)
+are skipped, not failed.
 
 ## Design
 
 See `docs/superpowers/specs/2026-08-10-fsdedup-design.md`, and
 `docs/superpowers/specs/2026-10-05-sqlite-hashfile-conveyor-design.md` for the
-hashfile and the conveyor pipeline.
+hashfile and the conveyor pipeline. `fsparse` is specified in
+`docs/superpowers/specs/2026-10-05-fsparse-design.md`.
 
 ## License
 
