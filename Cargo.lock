@@ -335,6 +335,8 @@ dependencies = [
  "globset",
  "indicatif",
  "rayon",
+ "rustix",
+ "tempfile",
  "thiserror",
  "tracing",
  "tracing-subscriber",

@@ -1,0 +1,58 @@
+//! The per-file compression contract: what a filesystem backend answers.
+
+use std::fs::File;
+use std::io;
+
+use fs_core::fs::Extent;
+
+use crate::cli::Algo;
+
+/// Why a file was left alone. The report counts skips by reason (spec
+/// section 5); file-level errors travel as `Err`, not as `Skipped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipKind {
+    /// The file has shared extents and `--skip-shared` was given:
+    /// compression would break the sharing, and the run was told not to.
+    Shared,
+}
+
+/// Per-file result — one report counter each (spec section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The stored representation now uses the filesystem's compression.
+    /// Under dry-run nothing is written and `allocated_after` equals
+    /// `allocated_before`; the report phrases the class as "would
+    /// compress".
+    Compressed {
+        logical: u64,
+        allocated_before: u64,
+        allocated_after: u64,
+        /// Bytes that were shared before the rewrite: the sharing this file
+        /// gave up (spec section 2.6 — compress everything, report it).
+        unshared: u64,
+    },
+    /// Every data extent already carries the filesystem's compressed
+    /// marker; a second run over the same tree lands here (spec section
+    /// 2.5).
+    AlreadyCompressed,
+    Skipped(SkipKind),
+}
+
+/// Everything a backend needs to know about one file. The handle is open
+/// and its identity was verified against the walk's `FileId` by the
+/// orchestrator, so the backend acts on it without re-statting.
+pub struct FileCtx {
+    pub file: File,
+    pub size: u64,
+    pub extents: Vec<Extent>,
+    pub dry_run: bool,
+    pub algo: Option<(Algo, Option<i8>)>,
+    pub skip_shared: bool,
+}
+
+/// A filesystem that can recompress a file's stored representation.
+pub trait Backend {
+    /// Classify one file and — unless the context is a dry-run — make its
+    /// stored representation use the filesystem's compression.
+    fn process_file(&self, ctx: &FileCtx) -> io::Result<Outcome>;
+}

@@ -36,7 +36,7 @@ pub struct Args {
     pub min_size: u64,
 
     /// Skip paths matching this glob (repeatable)
-    #[arg(long = "exclude")]
+    #[arg(long = "exclude", value_name = "GLOB")]
     pub excludes: Vec<String>,
 
     /// Do not cross mount points
@@ -123,11 +123,6 @@ pub fn parse_algo(s: &str) -> Result<(Algo, Option<i8>), AlgoError> {
 /// Resolved run configuration: parsed algorithm, built glob set, defaulted
 /// worker count. Everything checkable without touching the filesystem is
 /// settled here, so a bad invocation dies before the walk starts.
-///
-/// The fields are complete now but get consumed only by the walk and the
-/// backends of the next tasks (spec section 3), which the compiler cannot
-/// see yet.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Config {
     pub paths: Vec<PathBuf>,
