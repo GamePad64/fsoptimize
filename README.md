@@ -13,6 +13,66 @@ a filesystem allowlist — but they have not been tested. Released OpenZFS has n
 today's ZFS as unsupported and skips it cleanly; a release that ships it will work
 with no code change.
 
+## Operating systems
+
+The family builds on Linux, macOS, and Windows, and every platform ships exactly
+what its filesystems can do — the dedup and punch probes try the real operation
+on a scratch file and decide per volume, never a filesystem-name allowlist.
+Whatever a volume cannot do is skipped loudly (`unsupported-fs` in the reports),
+never approximated.
+
+| Tool | Linux | macOS | Windows |
+|---|---|---|---|
+| fsdedup | btrfs, XFS, bcachefs via `FIDEDUPERANGE`; ZFS when its kernel ships it | wave 2 (whole-file `clonefile` mode) | **ReFS only**, via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`; other volumes refuse at startup |
+| fsparse | `fallocate(PUNCH_HOLE)` on reflink filesystems | `fcntl(F_PUNCHHOLE)` — APFS, HFS+ | `FSCTL_SET_ZERO_DATA` on sparse-capable volumes (NTFS, ReFS) |
+| fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite) | wave 2 (decmpfs) | wave 2 (`FSCTL_SET_COMPRESSION`) |
+| fsoptimize | all three phases | sparse phase only; the dedup phase refuses (no macOS capability probe in v1) and the compress phase skips | sparse phase only; the dedup phase follows the ReFS rule below |
+
+**fsdedup on Windows needs ReFS.** Block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`)
+is a ReFS feature — Windows Server 2016 or later, or a Dev Drive on Windows 11.
+The startup capability probe tries one real clone on a scratch file; a volume
+without block cloning (NTFS, exFAT, ...) answers it and the run refuses with
+"does not support block-sharing dedup" rather than pretending. On a ReFS volume
+the pipeline's existing alignment is exactly what the ioctl requires: clone
+offsets must sit on cluster boundaries, and the volume cluster size (4 KiB by
+default, 64 KiB at format time) is the block size the pipeline already aligns
+to. Ranges are chunked to 16 MiB, far under the 4 GiB single-clone cap; source
+and destination must live on the same volume.
+
+**fsparse on Windows** marks a file sparse (`FSCTL_SET_SPARSE`) before each
+deallocation (`FSCTL_SET_ZERO_DATA`) — on a non-sparse file that control code
+*writes* zeros instead of freeing them, so the mark is not optional. NTFS and
+ReFS punch; FAT/exFAT refuse the mark and the probe reports the volume
+unsupported.
+
+**fsparse on macOS** punches with `fcntl(F_PUNCHHOLE)` (APFS, HFS+). Extent
+discovery uses `lseek(SEEK_DATA)`/`SEEK_HOLE` where the filesystem provides
+them; where it does not, fsparse falls back to scanning whole files — holes
+read back as zeros and punch to nothing, so the result is correct at the cost
+of reading hole ranges. Whether APFS answers the seek pair is verified on real
+hardware as part of the macOS checklist; the fallback makes the answer correct
+either way.
+
+**Testing off Linux.** macOS runs the suite natively on the owner's Mac
+(`cargo build && cargo test`, with `FSPARSE_TEST_DIR`/`FSDEDUP_TEST_DIR`
+pointed at an APFS path). Windows is exercised through a Vagrant + libvirt
+guest: cross-compile on the Linux host with the GNU target — no MSVC toolchain
+is needed in the guest —
+
+    cargo build --release --target x86_64-pc-windows-gnu
+
+— copy the exe into the guest over the Vagrant share or ssh, and run the
+smoke lists against an NTFS volume (fsparse) and a ReFS volume (fsdedup;
+a Windows Server box, or a Dev Drive on Windows 11). The design doc's
+testing section (`docs/superpowers/specs/2026-10-06-os-port-design.md`, §5)
+covers the loop; the step-by-step smoke checklists accompany the os-port
+change.
+
+**Wave 2** (designed, not built): fscompress on macOS (decmpfs xattr +
+compressed resource fork) and Windows (`FSCTL_SET_COMPRESSION`), and fsdedup
+on macOS (whole-file identity → `clonefile` + rename swap). The per-OS
+behavior above is v1; see the design doc's wave-2 section for scope.
+
 ## How it works
 
 1. Walk the given paths and collect regular files.
@@ -522,6 +582,21 @@ The fsparse live tests follow the same convention:
 
 Scenarios whose filesystem lacks the required support (dedup, hole punching)
 are skipped, not failed.
+
+Platform code is compile-gated for every target on every change — no
+platform toolchain is needed for a check:
+
+    cargo check --target aarch64-apple-darwin --workspace
+    cargo check --target x86_64-pc-windows-gnu --workspace
+
+The macOS backend (`SEEK_DATA`/`SEEK_HOLE`, `F_PUNCHHOLE`) and the Windows
+backend (`FSCTL_GET_RETRIEVAL_POINTERS`, `FSCTL_SET_SPARSE`,
+`FSCTL_SET_ZERO_DATA`, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`) are written
+against their platforms' headers with their struct layouts pinned by
+compile-time assertions, so a bindings upgrade that moves a field fails
+the build instead of misreading an extent map. What a check cannot prove —
+that APFS answers the seek pair, that ReFS actually clones — is what the
+per-platform smoke lists above are for.
 
 ## Design
 
