@@ -179,8 +179,13 @@ pub fn from_hashfile(
     if let Some(caps) = caps {
         for root in &effective.roots {
             // `from_walk`, not `from_metadata`: on Windows std's metadata
-            // carries no identity, and a root whose device is not seeded
-            // just gets re-probed lazily — correct, but the seed is free.
+            // carries no identity, so `from_walk` opens the root instead —
+            // which succeeds for a file root but FAILS for a directory
+            // root (directories need FILE_FLAG_BACKUP_SEMANTICS, which
+            // std does not pass). A no-op seed is fine: the per-device
+            // cache then fills lazily from the conveyor's first probe on
+            // that device. On Unix `from_walk` is the plain stat, so the
+            // seed is free there, as it has always been.
             if let Ok(id) = std::fs::metadata(root).and_then(|md| FileId::from_walk(&md, root)) {
                 seeded.insert(id.dev, caps);
             }

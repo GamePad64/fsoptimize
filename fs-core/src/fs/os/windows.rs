@@ -274,8 +274,18 @@ fn volume_flags(file: &File) -> io::Result<u32> {
 /// ([`super::clone_region_legal`], refused here as the caller bug it
 /// would be), destination within EOF, same-file regions non-overlapping,
 /// both files on the same ReFS volume with matching Integrity Streams and
-/// matching sparseness. Everything the volume cannot do comes back as the
-/// unsupported class via [`classify_ioctl`].
+/// matching sparseness.
+///
+/// Errors surface RAW — deliberately unlike [`set_sparse`]/[`zero_data`],
+/// which classify through [`classify_ioctl`]. This call's consumers are
+/// the two places that match the raw codes themselves
+/// ([`super::win32_dedup_verdict`] for the backend, the capability
+/// probe's guard), and a pre-classified error would have its
+/// `raw_os_error()` erased — the codes 1/50 both match on would never
+/// arrive, and "volume without block cloning" would turn into a
+/// generic failure instead of the designed unsupported skip (the
+/// double-classification bug the task 4 review caught; this module is
+/// the one place the raw discipline differs, and now it says so).
 pub fn duplicate_extents(
     src: &File,
     src_off: u64,
@@ -310,7 +320,9 @@ pub fn duplicate_extents(
             0,
         )
     };
-    set_done(res).map_err(|e| classify_ioctl("FSCTL_DUPLICATE_EXTENTS_TO_FILE", e))
+    // No classify_ioctl here — see the doc comment above: the consumers
+    // match the raw codes, and a pre-classified error would blind them.
+    set_done(res)
 }
 
 /// One file offset as the `LARGE_INTEGER` the input structs carry — a
