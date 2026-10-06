@@ -34,7 +34,7 @@ Success criteria:
 ### 2.1 Library orchestration, not subprocess calls
 
 fsoptimize links `fs-core` plus the libraries of fscompress, fsparse, and
-fsdedup and runs the phases in one process: one shared hashfile, one shared
+fsdedup and runs the phases in one process: one shared
 hashfile, phase transitions without re-executing or re-parsing anything (amended 2026-10-06: v1 ships per-phase walks — each library entry walks the tree itself; the walk is metadata-cheap next to phase work, and the shared hashfile is what actually carries state between phases). The three
 dumb binaries remain for manual use; fsoptimize is their composed form, not
 their wrapper. This is what makes the cost/benefit accounting possible —
