@@ -1,0 +1,422 @@
+//! Per-file pipeline (spec §3): extents (FIEMAP) → read + scan per data
+//! extent → plan runs per extent → batch adjacent → punch → counters.
+//!
+//! Fragments are planned PER EXTENT (never across one): a run must never
+//! span an extent gap, or the planner would punch over real data. Batching
+//! adjacent plans back into single punch calls happens afterwards, at the
+//! file level — that is the only place adjacency across an extent boundary
+//! is allowed to matter.
+
+use std::fs::File;
+use std::io;
+use std::os::linux::fs::MetadataExt;
+use std::path::Path;
+
+use fs_core::fs::linux::LinuxBackend;
+use fs_core::fs::{read_exact_at, Extent, FsBackend};
+use fs_core::id::FileId;
+
+use crate::cache::{Cache, Verdict};
+use crate::punch::punch_range;
+use crate::zeros::{scan_buf, Runs};
+
+/// Where punches go: the real one calls the kernel; tests substitute a
+/// counter to pin the batching and the dry-run behavior.
+pub trait Punch: Send + Sync {
+    fn punch(&self, file: &File, offset: u64, len: u64) -> io::Result<()>;
+}
+
+/// The real puncher.
+pub struct RealPunch;
+
+impl Punch for RealPunch {
+    fn punch(&self, file: &File, offset: u64, len: u64) -> io::Result<()> {
+        punch_range(file, offset, len)
+    }
+}
+
+/// Data extents are read in pieces of at most this size; the results must
+/// not depend on it (plan review focus 1, pinned in `zeros`).
+pub const READ_CHUNK: u64 = 1 << 20;
+
+/// What one file contributed to the run report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileOutcome {
+    /// Punch calls made (adjacent runs batch into one call). Under
+    /// `dry_run` these are the calls that *would* be made.
+    pub runs: u64,
+    /// Bytes the punches released (or would release).
+    pub bytes_released: u64,
+    /// Data-extent bytes actually read (0 for a warm skip).
+    pub bytes_read: u64,
+    /// The cache said "unchanged since last processed": nothing was read.
+    pub warm: bool,
+}
+
+/// Everything the pipeline needs besides the file itself.
+pub struct Ctx<P: Punch> {
+    pub punch: P,
+    /// The filesystem block size (probed for the file's device).
+    pub block_size: u64,
+    /// Smallest zero run worth punching; 0 means "any aligned interior".
+    pub min_hole_size: u64,
+    pub dry_run: bool,
+}
+
+/// Merges adjacent planned runs — a zero run that reaches an extent's end
+/// and continues at the next extent's start becomes ONE punch call. Fewer
+/// ioctls, same holes. Takes sorted, non-overlapping runs.
+pub fn batch_adjacent(runs: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+    for &(off, len) in runs {
+        match out.last_mut() {
+            Some(last) if last.0.saturating_add(last.1) == off => last.1 += len,
+            _ => out.push((off, len)),
+        }
+    }
+    out
+}
+
+/// Processes one file. With a cache, a file unchanged since its last
+/// processing is skipped unread; otherwise the data extents are scanned,
+/// the planned runs are punched (unless `dry_run`), and the result is
+/// recorded.
+pub fn process_file<P: Punch>(
+    ctx: &Ctx<P>,
+    path: &Path,
+    cache: Option<(&Cache, i64)>,
+) -> io::Result<FileOutcome> {
+    let backend = LinuxBackend;
+    let file = backend.open_rw(path)?;
+
+    let id: FileId = backend.file_id(&file)?;
+    let size = backend.size(&file)?;
+    let mtime_ns = std::fs::metadata(path)?.st_mtime_nsec();
+    let path_str = path.to_string_lossy().into_owned();
+
+    if let Some((cache, epoch)) = cache {
+        if cache.check(id, size, mtime_ns).map_err(io::Error::other)? == Verdict::Warm {
+            // Unchanged since it was last processed: freshen the row's
+            // epoch so this run's purge does not forget a file the walk
+            // still sees — without reading a byte.
+            cache
+                .record(id, &path_str, size, mtime_ns, epoch)
+                .map_err(io::Error::other)?;
+            return Ok(FileOutcome {
+                warm: true,
+                ..FileOutcome::default()
+            });
+        }
+    }
+
+    // Plan per extent: fragments of one extent must never be merged with
+    // another's — between two extents there can be real data the planner
+    // cannot see, and a run spanning the gap would punch over it.
+    let extents: Vec<Extent> = backend
+        .extents(&file)?
+        .into_iter()
+        .filter(|e| e.flags.is_dedupable())
+        .collect();
+    let planner = Runs::new(ctx.block_size, ctx.min_hole_size);
+    let mut planned: Vec<(u64, u64)> = Vec::new();
+    let mut bytes_read = 0u64;
+    for extent in &extents {
+        let mut frags: Vec<(u64, u64)> = Vec::new();
+        let mut done = 0u64;
+        while done < extent.len {
+            let n = READ_CHUNK.min(extent.len - done) as usize;
+            let mut buf = vec![0u8; n];
+            read_exact_at(&backend, &file, &mut buf, extent.logical + done)?;
+            bytes_read += n as u64;
+            frags.extend(scan_buf(&buf, extent.logical + done));
+            done += n as u64;
+        }
+        planned.extend(planner.from_parts(&frags));
+    }
+
+    // Only now, with every extent planned independently, may adjacency
+    // across an extent boundary turn two plans into one call.
+    let batches = batch_adjacent(&planned);
+    let outcome = FileOutcome {
+        runs: batches.len() as u64,
+        bytes_released: batches.iter().map(|&(_, len)| len).sum(),
+        bytes_read,
+        warm: false,
+    };
+
+    if !ctx.dry_run {
+        for &(off, len) in &batches {
+            ctx.punch.punch(&file, off, len)?;
+        }
+        if let Some((cache, epoch)) = cache {
+            // Only a fully processed file is recorded; a dry run records
+            // nothing. The stat is taken AGAIN, after the punches: punching
+            // updates mtime, and the cache must remember the file as it is
+            // *now* — otherwise the next run would see a mismatch and
+            // re-read forever.
+            let now = std::fs::metadata(path)?;
+            cache
+                .record(
+                    id,
+                    &path_str,
+                    backend.size(&file)?,
+                    now.st_mtime_nsec(),
+                    epoch,
+                )
+                .map_err(io::Error::other)?;
+        }
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::io::Write;
+    use std::os::linux::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    const KIB: u64 = 1 << 10;
+
+    fn test_dir() -> PathBuf {
+        std::env::var("FSPARSE_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    /// Same explicit-skip convention as the punch tests: never gate these
+    /// by asking the code under test.
+    fn skip_if_punch_not_allowed(test: &str) -> bool {
+        if std::env::var_os("FSPARSE_ALLOW_NO_PUNCH").is_some() {
+            eprintln!(
+                "skip: {test} (FSPARSE_ALLOW_NO_PUNCH is set; this \
+                 filesystem is assumed to lack punch support)"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Counts punch calls; records the requested ranges.
+    struct CountingPunch {
+        calls: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl Punch for CountingPunch {
+        fn punch(&self, _file: &File, offset: u64, len: u64) -> io::Result<()> {
+            self.calls.lock().unwrap().push((offset, len));
+            Ok(())
+        }
+    }
+
+    /// `[64K A][128K zeros][64K B][128K zeros][64K C]` — two zero runs
+    /// separated by real data, so they can never batch together.
+    fn two_hole_file(dir: &Path) -> (PathBuf, Vec<u8>) {
+        let kib = KIB as usize;
+        let mut data = vec![0u8; 448 * kib];
+        data[..64 * kib].fill(b'A');
+        data[192 * kib..256 * kib].fill(b'B');
+        data[384 * kib..].fill(b'C');
+        let path = dir.join("two-holes");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&data).unwrap();
+        f.sync_all().unwrap();
+        (path, data)
+    }
+
+    /// What `du` reports, in bytes.
+    fn allocated(path: &Path) -> u64 {
+        std::fs::metadata(path).unwrap().st_blocks() as u64 * 512
+    }
+
+    fn ctx<P: Punch>(punch: P, dry_run: bool) -> Ctx<P> {
+        Ctx {
+            punch,
+            block_size: 4096,
+            min_hole_size: 4096,
+            dry_run,
+        }
+    }
+
+    #[test]
+    fn holes_appear_where_planned_and_content_and_size_survive() {
+        if skip_if_punch_not_allowed("holes_appear_where_planned_and_content_and_size_survive") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let (path, data) = two_hole_file(dir.path());
+
+        let ctx = ctx(
+            CountingPunch {
+                calls: Mutex::new(Vec::new()),
+            },
+            false,
+        );
+        let outcome = process_file(&ctx, &path, None).expect("the pipeline succeeds");
+
+        assert_eq!(outcome.runs, 2, "two separated runs, two punch calls");
+        assert_eq!(outcome.bytes_released, 256 * KIB);
+        assert_eq!(outcome.bytes_read, 448 * KIB, "all data extents are read");
+        assert_eq!(
+            *ctx.punch.calls.lock().unwrap(),
+            vec![(64 * KIB, 128 * KIB), (256 * KIB, 128 * KIB)],
+            "holes appear exactly where the zeros are"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), data, "content unchanged");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            data.len() as u64,
+            "size unchanged"
+        );
+    }
+
+    #[test]
+    fn a_real_punch_releases_the_blocks() {
+        if skip_if_punch_not_allowed("a_real_punch_releases_the_blocks") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let (path, data) = two_hole_file(dir.path());
+        let before = allocated(&path);
+
+        let outcome = process_file(&ctx(RealPunch, false), &path, None).unwrap();
+
+        assert_eq!(outcome.runs, 2);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            data.len() as u64,
+            "size unchanged"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), data, "content unchanged");
+        assert!(
+            before.saturating_sub(allocated(&path)) >= 128 * KIB,
+            "du must see the drop: {before} -> {}",
+            allocated(&path)
+        );
+    }
+
+    #[test]
+    fn dry_run_counts_without_punching_or_touching() {
+        if skip_if_punch_not_allowed("dry_run_counts_without_punching_or_touching") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let (path, data) = two_hole_file(dir.path());
+        let before = allocated(&path);
+
+        let ctx = ctx(
+            CountingPunch {
+                calls: Mutex::new(Vec::new()),
+            },
+            true,
+        );
+        let outcome = process_file(&ctx, &path, None).unwrap();
+
+        assert_eq!(outcome.runs, 2, "counts what would be punched");
+        assert_eq!(outcome.bytes_released, 256 * KIB);
+        assert!(
+            ctx.punch.calls.lock().unwrap().is_empty(),
+            "dry run never calls the puncher"
+        );
+        assert_eq!(allocated(&path), before, "dry run allocates nothing away");
+        assert_eq!(std::fs::read(&path).unwrap(), data, "content unchanged");
+    }
+
+    #[test]
+    fn second_run_without_cache_rereads_only_real_data() {
+        if skip_if_punch_not_allowed("second_run_without_cache_rereads_only_real_data") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let (path, data) = two_hole_file(dir.path());
+
+        let first = process_file(&ctx(RealPunch, false), &path, None).unwrap();
+        assert_eq!(first.runs, 2);
+
+        // Natural idempotency: the former zero ranges are holes now, so
+        // they are not data extents anymore — they are never read, and
+        // there is nothing left to punch.
+        let ctx = ctx(
+            CountingPunch {
+                calls: Mutex::new(Vec::new()),
+            },
+            false,
+        );
+        let second = process_file(&ctx, &path, None).unwrap();
+
+        assert_eq!(second.runs, 0, "nothing left to punch");
+        assert!(ctx.punch.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            second.bytes_read,
+            192 * KIB,
+            "only the three data regions are read; the former zero ranges are holes now"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), data, "content unchanged");
+    }
+
+    #[test]
+    fn warm_cache_skips_the_file_entirely() {
+        if skip_if_punch_not_allowed("warm_cache_skips_the_file_entirely") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let (path, data) = two_hole_file(dir.path());
+        let cache = Cache::open(&dir.path().join("h.db")).unwrap();
+        let epoch = cache.next_epoch().unwrap();
+
+        let first = process_file(&ctx(RealPunch, false), &path, Some((&cache, epoch))).unwrap();
+        assert_eq!(first.runs, 2, "the first run really punches");
+
+        let epoch2 = cache.next_epoch().unwrap();
+        let ctx = ctx(
+            CountingPunch {
+                calls: Mutex::new(Vec::new()),
+            },
+            false,
+        );
+        let second = process_file(&ctx, &path, Some((&cache, epoch2))).expect("the cache answers");
+
+        assert!(second.warm, "unchanged stat -> warm skip");
+        assert_eq!(second.bytes_read, 0, "a warm skip reads nothing");
+        assert!(ctx.punch.calls.lock().unwrap().is_empty());
+        // The warm skip freshens the row: it carries this run's epoch, so
+        // the end-of-run purge will not forget a file the walk still sees.
+        let conn = cache.db().pub_conn();
+        let stamped: i64 = conn
+            .query_row("SELECT epoch FROM sparse_seen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stamped, epoch2);
+        assert_eq!(std::fs::read(&path).unwrap(), data, "content unchanged");
+    }
+
+    #[test]
+    fn adjacent_runs_batch_into_one_call() {
+        assert_eq!(
+            batch_adjacent(&[(4096, 4096), (8192, 4096), (65536, 4096)]),
+            vec![(4096, 8192), (65536, 4096)]
+        );
+        assert!(batch_adjacent(&[]).is_empty());
+        assert_eq!(batch_adjacent(&[(0, 100)]), vec![(0, 100)]);
+    }
+
+    #[test]
+    fn runs_are_planned_per_extent_then_batched_across_boundaries() {
+        // The binding from the Task 3 review: the planner never sees
+        // fragments of two extents together. Two contiguous zero extents
+        // are planned independently — neither run knows the other — and
+        // batching is what joins them into one call.
+        let planner = Runs::new(4096, 4096);
+        let extent1 = planner.from_parts(&scan_buf(&[0u8; 8192], 0));
+        let extent2 = planner.from_parts(&scan_buf(&[0u8; 8192], 8192));
+        assert_eq!(extent1, vec![(0, 8192)]);
+        assert_eq!(extent2, vec![(8192, 8192)]);
+        assert_eq!(
+            batch_adjacent(&[extent1, extent2].concat()),
+            vec![(0, 16384)],
+            "adjacent per-extent plans batch into one punch call"
+        );
+    }
+}

@@ -4,7 +4,9 @@
 //! stay unit-testable, and `main` only wires the walk → punch pipeline
 //! together.
 
+pub mod cache;
 pub mod cli;
 pub mod probe;
+pub mod process;
 pub mod punch;
 pub mod zeros;

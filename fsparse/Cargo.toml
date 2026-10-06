@@ -7,6 +7,8 @@ license = "MIT"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+fs-core = { path = "../fs-core" }
+rusqlite = "0.40" # same pin as fs-core; features unify on its "bundled"
 rustix = { version = "1", features = ["fs", "std"] }
 tempfile = "3"
 thiserror = "2"
