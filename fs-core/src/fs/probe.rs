@@ -1,9 +1,9 @@
 //! Probes filesystem capabilities empirically rather than by the fs type.
 //!
-//! On Linux the verdict comes from one real FIDEDUPERANGE attempt; on the
-//! not-yet-ported platforms the probe answers `Err(Unsupported)` until its
-//! backend lands (os-port tasks 2-4) — a loud refusal, never a fabricated
-//! verdict about a filesystem nobody has measured.
+//! The verdict always comes from one real share attempt on a scratch file —
+//! FIDEDUPERANGE on Linux, FSCTL_DUPLICATE_EXTENTS_TO_FILE on Windows
+//! (os-port task 4). No filesystem allowlist: the measurement decides,
+//! exactly as the fsparse punch probe does.
 
 use std::io;
 use std::path::Path;
@@ -17,24 +17,25 @@ use crate::fs::Capabilities;
 ///
 /// Creates an unnamed temporary file in `dir`, writes two identical blocks,
 /// and tries to share them with each other. This settles, in one stroke,
-/// whether the fs supports FIDEDUPERANGE, whether our privileges suffice,
-/// and whether the kernel is too old — with no assumptions and no
-/// filesystem list in the code.
-///
-/// Off Linux this is `Err(Unsupported)`: there is no measured verdict to
-/// report until the platform's own probe lands.
+/// whether the fs supports block sharing (FIDEDUPERANGE / ReFS block
+/// cloning), whether our privileges suffice, and whether the kernel is too
+/// old — with no assumptions and no filesystem list in the code.
 pub fn probe(dir: &Path) -> io::Result<Capabilities> {
     #[cfg(target_os = "linux")]
     {
         probe_linux(dir)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        probe_windows(dir)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = dir;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the capability probe is not implemented on this platform yet; \
-             it lands with the platform backend (os-port tasks 2-4)",
+             it lands with the platform backend (os-port)",
         ))
     }
 }
@@ -85,6 +86,60 @@ fn probe_linux(dir: &Path) -> io::Result<Capabilities> {
                 Some(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOTTY)
             ) =>
         {
+            false
+        }
+        Err(e) => return Err(e),
+    };
+
+    Ok(Capabilities { dedup, block_size })
+}
+
+/// Windows: one real `FSCTL_DUPLICATE_EXTENTS_TO_FILE` attempt between two
+/// blocks of a scratch file. The regions `[0, bs)` and `[bs, 2bs)` share a
+/// file without overlapping — legal per the Block Cloning restrictions —
+/// so a ReFS volume answers success and NTFS (or anything else without
+/// block cloning) answers the unsupported class. `bs` is the volume
+/// cluster size (`fs_block_size`), which on ReFS *is* the clone
+/// granularity; the probe request is aligned to it by construction.
+#[cfg(target_os = "windows")]
+fn probe_windows(dir: &Path) -> io::Result<Capabilities> {
+    use crate::fs::os::windows as win;
+    use std::os::windows::fs::FileExt;
+
+    let block_size = win::fs_block_size(dir)?;
+    // Same refusal as the Linux arm: a bogus cluster size would misalign
+    // the probe request and everything built on `block_size` afterwards.
+    if block_size == 0 || !block_size.is_power_of_two() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("filesystem reported an unusable block size: {block_size}"),
+        ));
+    }
+    let bs = (block_size.max(4096)) as usize;
+
+    // Unnamed, so nothing is left behind even on a panic.
+    let file = tempfile::tempfile_in(dir)?;
+
+    let mut data = vec![0u8; bs];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    file.seek_write(&data, 0)?;
+    file.seek_write(&data, bs as u64)?;
+    file.sync_all()?;
+
+    let dedup = match win::duplicate_extents(&file, 0, &file, bs as u64, bs as u64) {
+        Ok(()) => true,
+        // Only "block cloning is not available here" counts as missing
+        // support — the same discipline as the Linux arm's OPNOTSUPP.
+        // The volume's own flag word goes to the log with the verdict:
+        // a false FILE_SUPPORTS_BLOCK_REFCOUNTING confirms NTFS-shaped
+        // refusals, a true one next to a refusal is worth reading twice.
+        Err(e) if crate::fs::os::win32_unsupported_volume_error(&e) => {
+            tracing::warn!(
+                block_refcounting = ?win::volume_block_refcounting(&file).ok(),
+                "block clone refused by the volume; marking dedup unsupported"
+            );
             false
         }
         Err(e) => return Err(e),

@@ -1,7 +1,6 @@
-//! The Windows backend (os-port task 3): sparse-file punching and
-//! retrieval-pointer discovery on NTFS/ReFS, per spec §3.2. Dedup stays a
-//! loud `Err(Unsupported)` until task 4 wires
-//! `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (ReFS block cloning).
+//! The Windows backend (os-port tasks 3-4): sparse-file punching and
+//! retrieval-pointer discovery per spec §3.2, plus ReFS block cloning
+//! (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) per spec §3.3.
 //!
 //! Every constant, struct and control code below is verified against the
 //! vendored windows-sys 0.61.2 sources (`Win32::System::Ioctl`,
@@ -26,6 +25,12 @@
 //!   (RETRIEVAL_POINTERS_BUFFER docs, `Lcn` member); the pure walk that
 //!   interprets the map lives in [`super`] (platform-free, unit-tested
 //!   everywhere), this module only performs the ioctl and parses bytes.
+//! - Block cloning (spec §3.3's verify-at-impl marker): the clone
+//!   granularity is the ReFS volume cluster size — 4 KiB by default,
+//!   64 KiB at format time (Block Cloning docs) — exactly the value
+//!   [`fs_block_size`] reports, so the pipeline's block-size alignment is
+//!   the required alignment, nothing new. The region cap (< 4 GiB) is
+//!   pinned in [`super::MAX_CLONE_REGION`]; the plan chunks at 16 MiB.
 //! - std maps only `ERROR_CALL_NOT_IMPLEMENTED` to
 //!   `ErrorKind::Unsupported` on Windows, so the ioctl error paths
 //!   classify `ERROR_NOT_SUPPORTED`/`ERROR_INVALID_FUNCTION` themselves
@@ -45,22 +50,27 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Ioctl::{
-    FILE_SET_SPARSE_BUFFER, FILE_ZERO_DATA_INFORMATION, FSCTL_GET_RETRIEVAL_POINTERS,
-    FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA, RETRIEVAL_POINTERS_BUFFER, RETRIEVAL_POINTERS_BUFFER_0,
+    DUPLICATE_EXTENTS_DATA, FILE_SET_SPARSE_BUFFER, FILE_ZERO_DATA_INFORMATION,
+    FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_SET_SPARSE,
+    FSCTL_SET_ZERO_DATA, RETRIEVAL_POINTERS_BUFFER, RETRIEVAL_POINTERS_BUFFER_0,
     STARTING_VCN_INPUT_BUFFER,
 };
-use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_SPARSE_FILES;
+use windows_sys::Win32::System::SystemServices::{
+    FILE_SUPPORTS_BLOCK_REFCOUNTING, FILE_SUPPORTS_SPARSE_FILES,
+};
 use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
 
 use crate::fs::os::{
-    flags_support_sparse_files, parse_retrieval_pointers, retrieval_extents, RetrievalMap,
+    clone_region_legal, flags_support_sparse_files, parse_retrieval_pointers, retrieval_extents,
+    win32_dedup_verdict, RetrievalMap,
 };
 use crate::fs::{DedupOutcome, Extent, FsBackend};
 use crate::id::FileId;
 
 /// The Windows backend: extent discovery via `FSCTL_GET_RETRIEVAL_POINTERS`,
 /// plain std reads; punching goes through the tool's punch primitive
-/// ([`set_sparse`] + [`zero_data`]), dedup waits for task 4.
+/// ([`set_sparse`] + [`zero_data`]); dedup is ReFS block cloning
+/// ([`duplicate_extents`], os-port task 4).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WindowsBackend;
 
@@ -100,23 +110,29 @@ impl FsBackend for WindowsBackend {
         h.seek_read(buf, offset)
     }
 
-    /// Range dedup on Windows is `FSCTL_DUPLICATE_EXTENTS_TO_FILE` — ReFS
-    /// block cloning, os-port task 4. Until then: the loud refusal, never a
-    /// fake success (NTFS has no block sharing to offer; skipping cleanly
-    /// is the only honest answer).
+    /// Range dedup via [`duplicate_extents`] (ReFS block cloning). The
+    /// ioctl shares-or-errors; it does not compare bytes — `Differs` is
+    /// unreachable from it, because the decision layer has already proven
+    /// the ranges identical (extend_match) before calling. Volume without
+    /// block cloning (NTFS and everything else) → `Unsupported`, the
+    /// normal skip.
     fn dedup(
         &self,
-        _src: &File,
-        _src_off: u64,
-        _dst: &File,
-        _dst_off: u64,
-        _len: u64,
+        src: &File,
+        src_off: u64,
+        dst: &File,
+        dst_off: u64,
+        len: u64,
     ) -> io::Result<DedupOutcome> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Windows range dedup (FSCTL_DUPLICATE_EXTENTS_TO_FILE, ReFS) \
-             lands with os-port task 4",
-        ))
+        if len == 0 {
+            // The contract's legitimate no-op (see the trait docs).
+            return Ok(DedupOutcome::Deduped(0));
+        }
+        match duplicate_extents(src, src_off, dst, dst_off, len) {
+            // All-or-nothing: the call shares exactly `len` bytes or fails.
+            Ok(()) => Ok(DedupOutcome::Deduped(len)),
+            Err(e) => win32_dedup_verdict(e),
+        }
     }
 }
 
@@ -211,6 +227,21 @@ pub fn volume_serial(path: &Path) -> io::Result<u32> {
 /// punch probe decides support — but it is the diagnosis behind a
 /// not-supported-here punch refusal.
 pub fn volume_sparse_files(file: &File) -> io::Result<bool> {
+    Ok(flags_support_sparse_files(volume_flags(file)?))
+}
+
+/// Whether the volume reports block cloning at all
+/// (`FILE_SUPPORTS_BLOCK_REFCOUNTING` — the fileapi.h flag table's own
+/// marker that `FSCTL_DUPLICATE_EXTENTS_TO_FILE` is a supported operation,
+/// spec §3.3's detection). Diagnostic like [`volume_sparse_files`]: the
+/// empirical dedup probe decides, the flag only explains a refusal.
+pub fn volume_block_refcounting(file: &File) -> io::Result<bool> {
+    Ok(volume_flags(file)? & FILE_SUPPORTS_BLOCK_REFCOUNTING != 0)
+}
+
+/// The `GetVolumeInformationByHandleW` flag word for the volume behind an
+/// open file handle (the detection call of spec §3.2/§3.3).
+fn volume_flags(file: &File) -> io::Result<u32> {
     let mut flags = 0u32;
     if unsafe {
         GetVolumeInformationByHandleW(
@@ -227,7 +258,66 @@ pub fn volume_sparse_files(file: &File) -> io::Result<bool> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(flags_support_sparse_files(flags))
+    Ok(flags)
+}
+
+/// Shares the byte range `[src_off, src_off + len)` of `src` into
+/// `[dst_off, dst_off + len)` of `dst`
+/// (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`, input `DUPLICATE_EXTENTS_DATA{...}`
+/// — the struct's `FileHandle` is the SOURCE; the destination is the
+/// `hDevice` the control code is issued against, per the docs).
+///
+/// The Block Cloning restrictions that remain the caller's job (the docs'
+/// "Restrictions and Remarks"): both regions cluster-aligned — `caps.
+/// block_size` on ReFS *is* the clone granularity, the volume cluster size
+/// (4 KiB default, 64 KiB at format time) — region below 4 GiB
+/// ([`super::clone_region_legal`], refused here as the caller bug it
+/// would be), destination within EOF, same-file regions non-overlapping,
+/// both files on the same ReFS volume with matching Integrity Streams and
+/// matching sparseness. Everything the volume cannot do comes back as the
+/// unsupported class via [`classify_ioctl`].
+pub fn duplicate_extents(
+    src: &File,
+    src_off: u64,
+    dst: &File,
+    dst_off: u64,
+    len: u64,
+) -> io::Result<()> {
+    if !clone_region_legal(len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "block clone region of {len} bytes exceeds the {}-byte maximum \
+                 (the caller must chunk)",
+                crate::fs::os::MAX_CLONE_REGION
+            ),
+        ));
+    }
+    let de = DUPLICATE_EXTENTS_DATA {
+        FileHandle: src.as_raw_handle(),
+        SourceFileOffset: offset_i64(src_off)?,
+        TargetFileOffset: offset_i64(dst_off)?,
+        // `len < 4 GiB` is checked above, so the i64 cast cannot wrap.
+        ByteCount: len as i64,
+    };
+    let res = unsafe {
+        device_io_control(
+            dst,
+            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+            std::ptr::from_ref(&de).cast(),
+            size_of::<DUPLICATE_EXTENTS_DATA>() as u32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    set_done(res).map_err(|e| classify_ioctl("FSCTL_DUPLICATE_EXTENTS_TO_FILE", e))
+}
+
+/// One file offset as the `LARGE_INTEGER` the input structs carry — a
+/// file whose offsets exceed `i64::MAX` does not exist on Windows.
+fn offset_i64(offset: u64) -> io::Result<i64> {
+    i64::try_from(offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflows i64"))
 }
 
 /// Marks `file` sparse (`FSCTL_SET_SPARSE`, input
@@ -283,12 +373,10 @@ pub fn zero_data(file: &File, offset: u64, len: u64) -> io::Result<()> {
     // LARGE_INTEGER fields: a file whose offsets exceed i64::MAX does not
     // exist on Windows.
     let end =
-        i64::try_from(offset.checked_add(len).ok_or_else(|| {
+        offset_i64(offset.checked_add(len).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "zero range overflows u64")
-        })?)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zero range overflows i64"))?;
-    let start = i64::try_from(offset)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflows i64"))?;
+        })?)?;
+    let start = offset_i64(offset)?;
     let zd = FILE_ZERO_DATA_INFORMATION {
         FileOffset: start,
         BeyondFinalZero: end,
@@ -531,4 +619,10 @@ const _: () = {
             == crate::fs::os::RETRIEVAL_HEADER_LEN
     );
     assert!(FILE_SUPPORTS_SPARSE_FILES == crate::fs::os::FILE_SUPPORTS_SPARSE_FILES);
+    assert!(FILE_SUPPORTS_BLOCK_REFCOUNTING == crate::fs::os::FILE_SUPPORTS_BLOCK_REFCOUNTING);
+    // Block cloning input: x64 HANDLE + three LARGE_INTEGERs.
+    assert!(size_of::<DUPLICATE_EXTENTS_DATA>() == 32);
+    assert!(std::mem::offset_of!(DUPLICATE_EXTENTS_DATA, SourceFileOffset) == 8);
+    assert!(std::mem::offset_of!(DUPLICATE_EXTENTS_DATA, TargetFileOffset) == 16);
+    assert!(std::mem::offset_of!(DUPLICATE_EXTENTS_DATA, ByteCount) == 24);
 };

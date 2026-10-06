@@ -178,7 +178,10 @@ pub fn from_hashfile(
     let mut seeded = HashMap::new();
     if let Some(caps) = caps {
         for root in &effective.roots {
-            if let Ok(id) = std::fs::metadata(root).and_then(|md| FileId::from_metadata(&md)) {
+            // `from_walk`, not `from_metadata`: on Windows std's metadata
+            // carries no identity, and a root whose device is not seeded
+            // just gets re-probed lazily — correct, but the seed is free.
+            if let Ok(id) = std::fs::metadata(root).and_then(|md| FileId::from_walk(&md, root)) {
                 seeded.insert(id.dev, caps);
             }
         }
@@ -239,7 +242,7 @@ pub fn probe_all(roots: &[PathBuf]) -> anyhow::Result<Capabilities> {
             .with_context(|| format!("capability probe failed for {}", root.display()))?;
         if !c.dedup {
             bail!(
-                "{} is on a filesystem that does not support FIDEDUPERANGE",
+                "{} is on a filesystem that does not support block-sharing dedup",
                 root.display()
             );
         }

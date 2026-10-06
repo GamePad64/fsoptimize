@@ -104,6 +104,13 @@ pub const LCN_HOLE: i64 = -1;
 /// turns an unsupported-class punch failure into a diagnosable one.
 pub const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x40;
 
+/// `FILE_SUPPORTS_BLOCK_REFCOUNTING` (0x08000000), the same flag table's
+/// marker that a volume shares clusters between files — the docs' own
+/// "indicates that FSCTL_DUPLICATE_EXTENTS_TO_FILE is a supported
+/// operation" (os-port task 4; windows-sys pins 134217728). Diagnostic
+/// like the sparse flag: the empirical dedup probe decides.
+pub const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
+
 /// Whether a `GetVolumeInformation*` flag word reports sparse-file
 /// support ([`FILE_SUPPORTS_SPARSE_FILES`]).
 pub fn flags_support_sparse_files(flags: u32) -> bool {
@@ -128,6 +135,38 @@ pub fn win32_unsupported_volume_error(e: &io::Error) -> bool {
         e.raw_os_error(),
         Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
     )
+}
+
+/// The largest region one block-clone call may carry: "The cloned region
+/// must be less than 4GB in length" (Block Cloning docs, Restrictions —
+/// ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE`). The dedup pipeline chunks at
+/// 16 MiB, three orders below; hitting this refusal is a chunking bug,
+/// not a filesystem answer.
+pub const MAX_CLONE_REGION: u64 = 4 << 30;
+
+/// Whether one block-clone request is legal by the backend's own
+/// constraints ([`MAX_CLONE_REGION`]). The rest of the Block Cloning
+/// restrictions — cluster-aligned start and end (the plan aligns to
+/// `caps.block_size`, which on ReFS *is* the clone granularity: the
+/// volume cluster size), destination within EOF, same-file non-overlap,
+/// same volume — are kernel-enforced and kernel-explained; duplicating
+/// them here would only risk disagreeing with the driver.
+pub fn clone_region_legal(len: u64) -> bool {
+    len < MAX_CLONE_REGION
+}
+
+/// The dedup verdict for one failed block-clone call: the "not available
+/// on this volume/filesystem" class ([`win32_unsupported_volume_error`])
+/// is the [`DedupOutcome::Unsupported`] skip — NTFS, and any volume
+/// without block cloning, is a normal outcome, never an error the user
+/// has to diagnose. Every other error surfaces unchanged (the raw code
+/// stays intact for the skip accounting and the logs).
+pub fn win32_dedup_verdict(e: io::Error) -> io::Result<crate::fs::DedupOutcome> {
+    if win32_unsupported_volume_error(&e) {
+        Ok(crate::fs::DedupOutcome::Unsupported)
+    } else {
+        Err(e)
+    }
 }
 
 /// One parsed `FSCTL_GET_RETRIEVAL_POINTERS` answer.
@@ -848,5 +887,57 @@ mod tests {
         assert!(!super::flags_support_sparse_files(0x01));
         assert!(!super::flags_support_sparse_files(0x80 | 0x01));
         assert!(!super::flags_support_sparse_files(0));
+    }
+
+    // --- block cloning (task 4 decision logic) ----------------------------
+
+    use super::{clone_region_legal, win32_dedup_verdict, MAX_CLONE_REGION};
+    use crate::fs::DedupOutcome;
+
+    #[test]
+    fn clone_regions_below_4gib_are_legal() {
+        // The docs' own cap: "The cloned region must be less than 4GB".
+        assert!(clone_region_legal(0));
+        assert!(clone_region_legal(16 << 20), "the pipeline's chunk size");
+        assert!(clone_region_legal(MAX_CLONE_REGION - 1));
+        assert!(
+            !clone_region_legal(MAX_CLONE_REGION),
+            "less than 4GB, not equal"
+        );
+        assert!(!clone_region_legal(MAX_CLONE_REGION + 1));
+    }
+
+    #[test]
+    fn a_refused_clone_volume_is_unsupported_not_an_error() {
+        // NTFS answers ERROR_NOT_SUPPORTED (50); drivers without the
+        // operation answer the NTSTATUS-borne ERROR_INVALID_FUNCTION (1).
+        // Both are the unsupported skip — a normal outcome, exactly what
+        // the pipeline's accounting expects.
+        for code in [1, 50] {
+            let verdict = win32_dedup_verdict(io::Error::from_raw_os_error(code)).unwrap();
+            assert_eq!(
+                verdict,
+                DedupOutcome::Unsupported,
+                "Win32 error {code} must classify as the unsupported skip"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_clone_with_other_errors_surfaces_them_unchanged() {
+        // Access denied, bad parameters: real errors, not skips — the
+        // error must travel through untouched. (The kind assertion uses a
+        // custom-built error because from_raw_os_error's kind comes from
+        // whichever platform's decode table the test runs on — code 5 is
+        // ERROR_ACCESS_DENIED on Windows and EIO on Linux.)
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let err = win32_dedup_verdict(denied).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), "denied");
+
+        // A raw OS error keeps its raw code for the skip accounting.
+        let bad = io::Error::from_raw_os_error(87);
+        let err = win32_dedup_verdict(bad).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(87));
     }
 }
