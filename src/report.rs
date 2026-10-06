@@ -77,10 +77,15 @@ impl Stats {
     pub fn classify(e: &std::io::Error) -> SkipReason {
         // Error kinds first — they are portable: `ErrorKind::Unsupported`
         // is what the not-yet-ported platforms' stubs answer (os-port
-        // tasks 2-4), and on Linux that same kind is what std decodes
-        // EOPNOTSUPP into, so the early return below is behavior-identical
-        // to the errno arm it replaces. `PermissionDenied` covers
-        // EACCES/EPERM ahead of the errno table.
+        // tasks 2-4). On Linux std decodes EOPNOTSUPP — and also ENOSYS —
+        // into that kind. ENOSYS never answers this tool's syscall surface
+        // (open, pread, fstat, the FIEMAP/FIDEDUPERANGE ioctls: a
+        // filesystem that cannot service an ioctl answers ENOTTY or
+        // EOPNOTSUPP), so the early return is behavior-identical to the
+        // errno arm it replaces here. The kind check stays ahead of the
+        // table anyway, so the Unsupported mapping is explicit and
+        // deliberate rather than an errno-table accident.
+        // `PermissionDenied` covers EACCES/EPERM ahead of the errno table.
         match e.kind() {
             std::io::ErrorKind::Unsupported => return SkipReason::Unsupported,
             std::io::ErrorKind::PermissionDenied => return SkipReason::Permission,
