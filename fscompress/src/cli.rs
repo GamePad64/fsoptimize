@@ -18,7 +18,9 @@ pub struct Args {
     #[arg(required = true)]
     pub paths: Vec<PathBuf>,
 
-    /// Report what would be recompressed without changing anything
+    /// Report what would be recompressed without changing anything (the
+    /// only exception: fscompress's own leftover .fscompress-tmp-*
+    /// temporaries are removed)
     #[arg(long)]
     pub dry_run: bool,
 

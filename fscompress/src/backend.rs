@@ -40,18 +40,6 @@ pub enum SkipKind {
     },
 }
 
-/// The report's skip-reason key for a skip kind. The `AlgoRejected` key
-/// itself names the remedy, per spec section 2.2.
-pub fn reason_of(skip: &SkipKind) -> &'static str {
-    match skip {
-        SkipKind::Shared => "shared",
-        SkipKind::CompressionUnsupported => "compression-unsupported",
-        SkipKind::NoReflink => "no-reflink",
-        SkipKind::OwnTemporary => "own-temporary",
-        SkipKind::AlgoRejected { reason, .. } => reason,
-    }
-}
-
 /// Per-file result — one report counter each (spec section 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -70,10 +58,12 @@ pub enum Outcome {
         allocated_after: u64,
         /// Bytes that were shared before the rewrite: the sharing this file
         /// gave up (spec section 2.6 — compress everything, report it).
-        /// Counted from the BEFORE state — exact for the btrfs defrag path,
-        /// where everything rewritten was shared. The copy-then-swap
-        /// rewrite path (ZFS, bcachefs) must count before-vs-after
-        /// instead: only extents the rewrite actually privatized.
+        /// Counted from the BEFORE state, and exact for both v1 routes:
+        /// the btrfs defrag rewrites every extent it is asked to, and the
+        /// copy-swap rewrite rewrites the whole data-range list — so
+        /// everything shared in PRE is precisely what the rewrite
+        /// privatized. Only a future route that rewrites a *subset* of
+        /// the ranges would have to count before-vs-after instead.
         unshared: u64,
     },
     /// Every data extent already carries the filesystem's compressed

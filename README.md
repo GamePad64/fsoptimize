@@ -258,7 +258,7 @@ removes.
 | Flag | Default | Meaning |
 |---|---|---|
 | `PATHS` | required | Directories or files to recompress |
-| `--dry-run` | off | Report what would change; change nothing |
+| `--dry-run` | off | Report what would change; changes nothing about your files — except removing the tool's own crash leftovers (`.fscompress-tmp-*`) |
 | `--algo ALGO[:LEVEL]` | none | Algorithm and level; btrfs only (see above) |
 | `--skip-shared` | off | Skip files with shared extents; report them instead |
 | `--min-size` | `0` | Skip files smaller than this, in bytes |
@@ -270,7 +270,11 @@ removes.
 | `--no-progress` | off | Disable the progress bar |
 
 Exit codes: `0` finished, `1` fatal error, `2` finished with skips under
-`--strict`, `130` interrupted by a signal.
+`--strict`, `130` interrupted by a signal. A dry run does the full
+detection pass and changes nothing about your files — a dry run removes
+only fscompress's own leftover `.fscompress-tmp-*` temporaries. A missing
+walk root is not fatal: it surfaces as walk errors in the report, matching
+fsdedup's shipped behavior.
 
 Filesystem support: btrfs (in-place ioctl; `--algo` accepted), ZFS and
 bcachefs (copy-swap rewrite; `--algo` rejected — see above). Files on any

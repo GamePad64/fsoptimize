@@ -57,7 +57,10 @@ fn main() -> ExitCode {
 
     match run(&cfg, args.no_progress, &stop) {
         Ok(result) => {
-            print!("{}", render(&result.stats, &cfg, result.walk_errors));
+            print!(
+                "{}",
+                render(&result.stats, &cfg, result.walk_errors, result.swept)
+            );
             if result.stopped {
                 eprintln!("fscompress: interrupted; the filesystem is in a consistent state");
             }
@@ -188,7 +191,6 @@ fn algo_rejection(kind: Kind) -> Option<(&'static str, SkipKind)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Counted {
     Rewritten {
-        logical: u64,
         allocated_before: u64,
         allocated_after: u64,
         unshared: u64,
@@ -301,12 +303,11 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
     };
     match backend_for(kind).process_file(&ctx) {
         Ok(Outcome::Compressed {
-            logical,
             allocated_before,
             allocated_after,
             unshared,
+            ..
         }) => Counted::Rewritten {
-            logical,
             allocated_before,
             allocated_after,
             unshared,
@@ -345,7 +346,6 @@ pub struct Stats {
     rewritten: u64,
     already: u64,
     skipped: u64,
-    logical: u64,
     allocated_before: u64,
     allocated_after: u64,
     unshared: u64,
@@ -359,13 +359,11 @@ impl Stats {
     fn record(&mut self, counted: &Counted) {
         match *counted {
             Counted::Rewritten {
-                logical,
                 allocated_before,
                 allocated_after,
                 unshared,
             } => {
                 self.rewritten += 1;
-                self.logical += logical;
                 self.allocated_before += allocated_before;
                 self.allocated_after += allocated_after;
                 self.unshared += unshared;
@@ -484,8 +482,9 @@ fn run(cfg: &Config, no_progress: bool, stop: &AtomicBool) -> anyhow::Result<Run
 
 /// The report, exactly per spec section 5, with dry-run "would" phrasing
 /// and the rewritten-vs-compressed distinction (no-algo plain defrags may
-/// not shrink — the delta line carries the honest numbers).
-fn render(stats: &Stats, cfg: &Config, walk_errors: u64) -> String {
+/// not shrink — the delta line carries the honest numbers). `swept` is
+/// the run-start leftover-sweep count, reported when nonzero.
+fn render(stats: &Stats, cfg: &Config, walk_errors: u64, swept: usize) -> String {
     let class = if cfg.algo.is_some() {
         "compressed"
     } else {
@@ -521,6 +520,9 @@ fn render(stats: &Stats, cfg: &Config, walk_errors: u64) -> String {
             "sharing preserved by --skip-shared: {}\n",
             format_bytes(stats.shared_preserved)
         ));
+    }
+    if swept > 0 {
+        out.push_str(&format!("removed {swept} leftover temporaries\n"));
     }
     if !stats.reasons.is_empty() {
         let reasons = stats
@@ -660,7 +662,6 @@ mod tests {
         if !classification_skipped("compressible_files_are_rewritten_and_counted") {
             assert_eq!(result.stats.rewritten, 2, "both files must be rewritten");
             assert_eq!(result.stats.already, 0);
-            assert_eq!(result.stats.logical, 2 << 20);
         }
         assert_eq!(result.stats.skipped, 0);
         assert_eq!(result.stats.rewritten + result.stats.already, 2);
@@ -820,7 +821,6 @@ mod tests {
     fn render_speaks_the_spec_phrasing() {
         let mut stats = Stats::default();
         stats.record(&Counted::Rewritten {
-            logical: 2 << 20,
             allocated_before: 2 << 20,
             allocated_after: 1 << 20,
             unshared: 512,
@@ -832,20 +832,21 @@ mod tests {
         });
 
         let mut cfg = cfg(Path::new("/x"), Some(Some(15)), false, false);
-        let out = render(&stats, &cfg, 0);
+        let out = render(&stats, &cfg, 0, 0);
         assert!(out.starts_with("files compressed: 1 (already compressed: 1, skipped: 1)\n"));
         assert!(out.contains("data: 2.0 MiB → 1.0 MiB allocated"));
         assert!(out.contains("sharing broken: 512 B became unshared"));
         assert!(out.contains("skips by reason: unsupported-fs 1"));
 
         cfg.algo = None;
-        let out = render(&stats, &cfg, 3);
+        let out = render(&stats, &cfg, 3, 0);
         assert!(out.starts_with("files rewritten: 1"));
         assert!(out.contains("walk errors: 3"));
 
         cfg.dry_run = true;
-        let dry = render(&stats, &cfg, 0);
+        let dry = render(&stats, &cfg, 0, 2);
         assert!(dry.starts_with("files would be rewritten: 1"));
+        assert!(dry.contains("removed 2 leftover temporaries"), "{dry}");
         // Spec section 5: dry-run uses "would" phrasing — the sharing line
         // must not claim breakage that has not happened.
         assert!(

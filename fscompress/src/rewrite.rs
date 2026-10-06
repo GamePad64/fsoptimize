@@ -75,57 +75,90 @@ pub(crate) fn swap_rewrite_steps(
     // after the swap, where it names the swapped-out ORIGINAL.
     let mut temp: Option<(PathBuf, File)> = None;
     let temp_path = |temp: &Option<(PathBuf, File)>| temp.as_ref().map(|(p, _)| p.clone());
+    // Set once the exchange succeeded: from then on the temporary path
+    // names the swapped-out ORIGINAL, which the error cleanup below must
+    // never delete (the next run's sweep owns it).
+    let mut exchanged = false;
 
-    for &step in steps {
-        match step {
-            Step::TempCreated => temp = Some(create_temp(orig)?),
-            Step::Cloned => {
-                let (_, tmp) = temp
-                    .as_ref()
-                    .expect("steps run in order: TempCreated first");
-                let src = File::open(orig)?;
-                ffi::ficlone(tmp, &src)?;
-            }
-            Step::RangesRewritten => {
-                let (_, tmp) = temp
-                    .as_ref()
-                    .expect("steps run in order: TempCreated first");
-                let src = File::open(orig)?;
-                for &(offset, len) in data_ranges {
-                    copy_range(&src, tmp, offset, len)?;
+    let run: io::Result<()> = (|| {
+        for &step in steps {
+            match step {
+                Step::TempCreated => temp = Some(create_temp(orig)?),
+                Step::Cloned => {
+                    let (_, tmp) = temp
+                        .as_ref()
+                        .expect("steps run in order: TempCreated first");
+                    let src = File::open(orig)?;
+                    ffi::ficlone(tmp, &src)?;
+                }
+                Step::RangesRewritten => {
+                    let (_, tmp) = temp
+                        .as_ref()
+                        .expect("steps run in order: TempCreated first");
+                    let src = File::open(orig)?;
+                    for &(offset, len) in data_ranges {
+                        copy_range(&src, tmp, offset, len)?;
+                    }
+                }
+                Step::Synced => {
+                    let (_, tmp) = temp
+                        .as_ref()
+                        .expect("steps run in order: TempCreated first");
+                    tmp.sync_all()?;
+                }
+                Step::MetadataCopied => {
+                    let path = temp_path(&temp).expect("steps run in order: TempCreated first");
+                    copy_metadata(orig, &path)?;
+                    // Sync once more so the copied metadata (mode, xattrs,
+                    // timestamps) is durable together with the data — after
+                    // this point nothing but the rename is pending.
+                    let (_, tmp) = temp
+                        .as_ref()
+                        .expect("steps run in order: TempCreated first");
+                    tmp.sync_all()?;
+                }
+                Step::Exchanged => {
+                    let path = temp_path(&temp).expect("steps run in order: TempCreated first");
+                    ffi::rename_exchange(orig, &path)?;
+                    exchanged = true;
+                    // The exchange is atomic; the parent-directory fsync makes
+                    // the NEW naming order durable across a power loss instead
+                    // of leaving it to journal replay order.
+                    let (dir, _) = ffi::parent_dir(orig)?;
+                    File::open(dir)?.sync_all()?;
+                }
+                Step::OldRemoved => {
+                    let path = temp_path(&temp).expect("steps run in order: TempCreated first");
+                    std::fs::remove_file(&path)?;
                 }
             }
-            Step::Synced => {
-                let (_, tmp) = temp
-                    .as_ref()
-                    .expect("steps run in order: TempCreated first");
-                tmp.sync_all()?;
-            }
-            Step::MetadataCopied => {
-                let path = temp_path(&temp).expect("steps run in order: TempCreated first");
-                copy_metadata(orig, &path)?;
-                // Sync once more so the copied metadata (mode, xattrs,
-                // timestamps) is durable together with the data — after
-                // this point nothing but the rename is pending.
-                let (_, tmp) = temp
-                    .as_ref()
-                    .expect("steps run in order: TempCreated first");
-                tmp.sync_all()?;
-            }
-            Step::Exchanged => {
-                let path = temp_path(&temp).expect("steps run in order: TempCreated first");
-                ffi::rename_exchange(orig, &path)?;
-                // The exchange is atomic; the parent-directory fsync makes
-                // the NEW naming order durable across a power loss instead
-                // of leaving it to journal replay order.
-                let (dir, _) = ffi::parent_dir(orig)?;
-                File::open(dir)?.sync_all()?;
-            }
-            Step::OldRemoved => {
-                let path = temp_path(&temp).expect("steps run in order: TempCreated first");
-                std::fs::remove_file(&path)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = run {
+        // Best-effort same-run cleanup: before the exchange the temporary
+        // is our partial clone — the process knows its path, so it does
+        // not have to wait for the next run's sweep. Cleanup errors are
+        // logged and never mask the original error. After a successful
+        // exchange the temporary path names the swapped-out ORIGINAL,
+        // which only the next run's sweep may remove.
+        if !exchanged {
+            if let Some((path, _)) = &temp {
+                match std::fs::remove_file(path) {
+                    Ok(()) => tracing::warn!(
+                        temporary = %path.display(),
+                        "removed the partial temporary after a failed rewrite"
+                    ),
+                    Err(cleanup) => tracing::warn!(
+                        temporary = %path.display(),
+                        error = %cleanup,
+                        "cannot remove the partial temporary; the next run's sweep will"
+                    ),
+                }
             }
         }
+        return Err(e);
     }
     Ok(())
 }
@@ -155,7 +188,15 @@ fn sweep_inner(dir: &Path, removed: &mut usize) -> io::Result<()> {
         };
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         if is_dir {
-            sweep_inner(&entry.path(), removed)?;
+            // A subdirectory that cannot be read is logged and skipped —
+            // like every other sweep failure, it never stops the sweep.
+            if let Err(e) = sweep_inner(&entry.path(), removed) {
+                tracing::warn!(
+                    dir = %entry.path().display(),
+                    error = %e,
+                    "cannot sweep a subdirectory"
+                );
+            }
             continue;
         }
         let is_temp = entry
