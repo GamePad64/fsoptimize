@@ -369,6 +369,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsoptimize"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fs-core",
+ "fscompress",
+ "fsdedup",
+ "fsparse",
+ "indicatif",
+ "signal-hook",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "fsparse"
 version = "0.1.0"
 dependencies = [

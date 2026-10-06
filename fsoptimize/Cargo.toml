@@ -1,0 +1,19 @@
+[package]
+name = "fsoptimize"
+version = "0.1.0"
+edition = "2021"
+description = "Whole-tree optimizer: composes fsparse, fscompress, and fsdedup in one ordered pass"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+fs-core = { path = "../fs-core" }
+fscompress = { path = "../fscompress" }
+fsdedup = { path = ".." }
+fsparse = { path = "../fsparse" }
+indicatif = "0.18"
+signal-hook = "0.4"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
