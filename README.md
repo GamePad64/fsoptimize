@@ -470,7 +470,14 @@ database creation), so their plan lines are the report until those modes
 exist. Nothing is created: with a `--hashfile` that does not exist yet, a dry
 run does not create it.
 
-### The fsoptimize hashfile
+### The dedup phase has hard requirements
+
+The dedup phase aborts the whole run with exit 1 when its target filesystem
+cannot deduplicate (btrfs, XFS, bcachefs, ReFS qualify; NTFS and others do
+not), or when the hashfile fingerprint disagrees with the current flags —
+and by then the sparse and compress phases have already run. If you are not
+sure the final volume qualifies, run `--phases sparse,compress` first and
+let the dedup phase run standalone once you are.
 
 `--hashfile` points both warm behaviors at one database: the sparse phase's
 unchanged-file cache and the dedup phase's anchor index coexist in it per the

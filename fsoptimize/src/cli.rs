@@ -165,8 +165,7 @@ impl Config {
         let min_match = fsparse::cli::parse_size(&args.min_match).map_err(ConfigError::MinMatch)?;
         let block_size =
             fsparse::cli::parse_size(&args.block_size).map_err(ConfigError::BlockSize)?;
-        let block_size =
-            u32::try_from(block_size).map_err(|_| ConfigError::BlockSizeTooLarge)?;
+        let block_size = u32::try_from(block_size).map_err(|_| ConfigError::BlockSizeTooLarge)?;
         let cfg = Config {
             paths: args.paths.clone(),
             dry_run: args.dry_run,
@@ -328,17 +327,23 @@ mod tests {
         assert!(cfg.strict);
         assert_eq!(cfg.verbose, 2);
         assert!(cfg.no_progress);
-        assert_eq!(cfg.paths, vec![PathBuf::from("/data"), PathBuf::from("/data2")]);
+        assert_eq!(
+            cfg.paths,
+            vec![PathBuf::from("/data"), PathBuf::from("/data2")]
+        );
     }
 
     #[test]
     fn phases_selection_is_validated_both_ways() {
         // Accepted: any subset, any order, reordered to canonical.
-        assert_eq!(parse(&["--phases", "dedup,sparse", "/data"]).phases, vec![
-            Phase::Sparse,
-            Phase::Dedup
-        ]);
-        assert_eq!(parse(&["--phases", "compress", "/data"]).phases, vec![Phase::Compress]);
+        assert_eq!(
+            parse(&["--phases", "dedup,sparse", "/data"]).phases,
+            vec![Phase::Sparse, Phase::Dedup]
+        );
+        assert_eq!(
+            parse(&["--phases", "compress", "/data"]).phases,
+            vec![Phase::Compress]
+        );
         assert_eq!(
             parse(&["--phases", "dedup,compress,sparse", "/data"]).phases,
             ALL
@@ -356,17 +361,35 @@ mod tests {
             parse(&["--algo", "zstd:-1", "/data"]).algo,
             Some((Algo::Zstd, Some(-1)))
         );
-        assert_eq!(parse(&["--algo", "lzo", "/data"]).algo, Some((Algo::Lzo, None)));
-        assert!(cli(&["--algo", "zlib:10", "/data"]).is_err(), "out-of-range level");
-        assert!(cli(&["--algo", "lzo:3", "/data"]).is_err(), "lzo takes no level");
-        assert!(cli(&["--algo", "garbage", "/data"]).is_err(), "unknown algorithm");
+        assert_eq!(
+            parse(&["--algo", "lzo", "/data"]).algo,
+            Some((Algo::Lzo, None))
+        );
+        assert!(
+            cli(&["--algo", "zlib:10", "/data"]).is_err(),
+            "out-of-range level"
+        );
+        assert!(
+            cli(&["--algo", "lzo:3", "/data"]).is_err(),
+            "lzo takes no level"
+        );
+        assert!(
+            cli(&["--algo", "garbage", "/data"]).is_err(),
+            "unknown algorithm"
+        );
     }
 
     #[test]
     fn dedup_parameters_are_validated_before_any_phase_runs() {
         assert!(cli(&["--anchor-rate", "31", "/data"]).is_err());
-        assert!(cli(&["--block-size", "3K", "/data"]).is_err(), "not a power of two");
-        assert!(cli(&["--min-match", "1K", "/data"]).is_err(), "below the block size");
+        assert!(
+            cli(&["--block-size", "3K", "/data"]).is_err(),
+            "not a power of two"
+        );
+        assert!(
+            cli(&["--min-match", "1K", "/data"]).is_err(),
+            "below the block size"
+        );
         assert!(
             cli(&["--block-size", "999999999G", "/data"]).is_err(),
             "does not fit in 32 bits"

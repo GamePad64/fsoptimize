@@ -205,7 +205,10 @@ mod tests {
                 list: "sparse,".to_owned()
             })
         );
-        assert!(matches!(parse_phases(","), Err(PhasesError::EmptyItem { .. })));
+        assert!(matches!(
+            parse_phases(","),
+            Err(PhasesError::EmptyItem { .. })
+        ));
     }
 
     #[test]

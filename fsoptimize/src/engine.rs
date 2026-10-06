@@ -284,7 +284,8 @@ impl PhaseDriver for RealDriver {
 /// The compress phase's configuration, mapped one to one from fsoptimize's
 /// flags. Split from the driver so the report renderer can borrow it for
 /// fscompress's own renderer (the compressed-vs-rewritten verb).
-pub fn compress_config(cfg: &Config) -> anyhow::Result<fscompress::cli::Config> {    Ok(fscompress::cli::Config {
+pub fn compress_config(cfg: &Config) -> anyhow::Result<fscompress::cli::Config> {
+    Ok(fscompress::cli::Config {
         paths: cfg.paths.clone(),
         // Under a dry run this phase is never reached; the flag is
         // delegated anyway (see the driver).
@@ -449,8 +450,8 @@ mod tests {
         };
         let mut driver = RecordingDriver::new();
         let stop = Arc::new(AtomicBool::new(false));
-        let reports = run_phases_with(&mut driver, &plan, &ctx(&cfg, stop))
-            .expect("the run must not fail");
+        let reports =
+            run_phases_with(&mut driver, &plan, &ctx(&cfg, stop)).expect("the run must not fail");
         assert_eq!(
             driver.calls,
             vec![Phase::Sparse, Phase::Compress, Phase::Dedup]
@@ -522,7 +523,10 @@ mod tests {
         let reports = run_with(&cfg, &mut driver);
         assert_eq!(driver.calls, vec![Phase::Sparse]);
         assert!(reports.interrupted);
-        assert!(reports.compress.is_none(), "an interrupted run starts nothing new");
+        assert!(
+            reports.compress.is_none(),
+            "an interrupted run starts nothing new"
+        );
     }
 
     // --- the real delegation, wired end to end on a plain fixture ---
@@ -546,10 +550,7 @@ mod tests {
         let mut driver = RealDriver;
         let reports = run_with(&cfg, &mut driver);
         assert!(reports.sparse.is_some(), "the sparse phase must run");
-        assert!(
-            reports.compress.is_some(),
-            "the compress phase must run"
-        );
+        assert!(reports.compress.is_some(), "the compress phase must run");
         assert!(!reports.interrupted);
         assert_eq!(
             std::fs::read(dir.path().join("a.bin")).unwrap(),
@@ -586,7 +587,11 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(super::exit_code(&cfg, &r), 0, "skips matter only under --strict");
+        assert_eq!(
+            super::exit_code(&cfg, &r),
+            0,
+            "skips matter only under --strict"
+        );
         assert_eq!(super::exit_code(&strict, &r), 2);
         // Compress skips and walk errors count too.
         let r = PhaseReports {

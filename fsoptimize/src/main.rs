@@ -59,9 +59,11 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    // Each phase shows its own native spinner (they run one after
-    // another, so they never fight for the line), honoring --no-progress;
-    // a dry run is quiet: it changes nothing and must not look busy.
+    // Each phase shows its own native spinner, honoring --no-progress.
+    // Known TTY wrinkle: this outer bar stays alive through the compress
+    // phase, so fscompress's own spinner can garble it on a TTY (finishing
+    // the outer bar early, or MultiProgress, is the future fix). A dry run
+    // is quiet: it changes nothing and must not look busy.
     let bar = (!cfg.no_progress && !cfg.dry_run).then(|| {
         let bar = ProgressBar::new_spinner();
         bar.set_style(
@@ -178,7 +180,9 @@ fn render_reports(cfg: &Config, reports: &engine::PhaseReports) -> String {
             "index: {} anchors over {}\n",
             d.stats.anchors.load(std::sync::atomic::Ordering::Relaxed),
             fsdedup::report::format_bytes(
-                d.stats.bytes_scanned.load(std::sync::atomic::Ordering::Relaxed)
+                d.stats
+                    .bytes_scanned
+                    .load(std::sync::atomic::Ordering::Relaxed)
             )
         ));
     }
@@ -237,7 +241,10 @@ mod tests {
         let dry = render_reports(&cfg, &reports);
         assert!(dry.contains("would punch: 3"), "{dry}");
         assert!(dry.contains("would release: 384.0 KiB"), "{dry}");
-        assert!(dry.contains("sparse files: processed 2, skipped 1"), "{dry}");
+        assert!(
+            dry.contains("sparse files: processed 2, skipped 1"),
+            "{dry}"
+        );
         assert!(!dry.contains("holes punched"), "{dry}");
 
         cfg.dry_run = false;
@@ -789,7 +796,10 @@ mod e2e {
             "/proc/version",
         ]);
         let reports = run_engine(&cfg, Arc::new(AtomicBool::new(false)));
-        let c = reports.compress.as_ref().expect("the compress phase must run");
+        let c = reports
+            .compress
+            .as_ref()
+            .expect("the compress phase must run");
         assert!(
             c.stats.skipped() >= 1,
             "the unsupported file must be skipped"
