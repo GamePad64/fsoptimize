@@ -336,6 +336,7 @@ dependencies = [
  "indicatif",
  "rayon",
  "rustix",
+ "signal-hook",
  "tempfile",
  "thiserror",
  "tracing",

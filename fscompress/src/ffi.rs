@@ -4,18 +4,18 @@
 //! request number and the level encoding were verified against the running
 //! kernel's UAPI headers (7.3) and against the kernel source
 //! (`fs/btrfs/fs.h` for the compression type enum, which is de-facto UAPI
-//! but lives outside `include/uapi/`). `FICLONE` and the `renameat2`
-//! binding follow `include/uapi/linux/fs.h` and glibc. The live tests in
-//! `btrfs` and `rewrite` fire the real calls.
+//! but lives outside `include/uapi/`). `FICLONE` follows
+//! `include/uapi/linux/fs.h`; the name swap uses rustix's safe
+//! `renameat_with`. The live tests in `btrfs` and `rewrite` fire the real
+//! calls.
 
-use std::ffi::CString;
 use std::fs::File;
 use std::io;
-use std::os::raw::{c_char, c_int, c_uint};
-use std::os::unix::ffi::OsStrExt;
+use std::os::raw::c_int;
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use rustix::fs::{open, renameat_with, Mode, OFlags, RenameFlags};
 use rustix::ioctl::{self, opcode, Direction, IntegerSetter, Setter};
 
 // _IOW(0x94, 16, struct btrfs_ioctl_defrag_range_args), sizeof == 48.
@@ -116,40 +116,35 @@ pub fn ficlone(dst: &File, src: &File) -> io::Result<()> {
 }
 
 // include/uapi/linux/fs.h.
-pub const RENAME_EXCHANGE: c_uint = 1 << 1;
-// fcntl.h: the "special fd" that resolves a path against the cwd.
-const AT_FDCWD: c_int = -100;
-
-// glibc's renameat2 (2.28+): rename with flags. Declared locally — rustix
-// has no renameat2 and the project does not depend on the libc crate; the
-// symbol links against the same glibc that std loads (verified:
-// `renameat2@@GLIBC_2.28` in libc.so.6, declared in <stdio.h>).
-extern "C" {
-    fn renameat2(
-        olddirfd: c_int,
-        oldpath: *const c_char,
-        newdirfd: c_int,
-        newpath: *const c_char,
-        flags: c_uint,
-    ) -> c_int;
+/// Splits a path into its parent directory and bare file name, resolving
+/// a missing (or empty) parent to the cwd — the same convention
+/// `create_temp` uses for the sibling temporary.
+fn parent_dir(path: &Path) -> io::Result<(PathBuf, std::ffi::OsString)> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a file path: {}", path.display()),
+        )
+    })?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    Ok((dir, name.to_os_string()))
 }
 
-/// `renameat2(RENAME_EXCHANGE)`: atomically swap the two directory
-/// entries. After the call, `a` names what `b` named and vice versa — the
-/// swap is one kernel step, so every observer sees either complete state,
-/// never a mix (the crash-safety contract of spec section 2.4 rests on
-/// this).
+/// `renameat2(RENAME_EXCHANGE)`, via rustix's safe `renameat_with`:
+/// atomically swap the two directory entries. After the call, `a` names
+/// what `b` named and vice versa — the swap is one kernel step, so every
+/// observer sees either complete state, never a mix (the crash-safety
+/// contract of spec section 2.4 rests on this). Each path is resolved
+/// against its own parent's directory fd, not the cwd.
 pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
-    let a = CString::new(a.as_os_str().as_bytes())?;
-    let b = CString::new(b.as_os_str().as_bytes())?;
-    // SAFETY: both paths are valid NUL-terminated C strings that outlive
-    // the call; AT_FDCWD resolves them against the cwd, which is how the
-    // caller passes them in.
-    let r = unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) };
-    if r != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    let (a_dir, a_name) = parent_dir(a)?;
+    let (b_dir, b_name) = parent_dir(b)?;
+    let a_fd = open(&a_dir, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+    let b_fd = open(&b_dir, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+    renameat_with(&a_fd, &a_name, &b_fd, &b_name, RenameFlags::EXCHANGE).map_err(io::Error::from)
 }
 
 #[cfg(test)]

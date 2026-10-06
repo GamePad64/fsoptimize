@@ -125,9 +125,10 @@ mod tests {
         }
     }
 
-    fn ctx(extents: Vec<Extent>, file: &std::fs::File) -> FileCtx {
+    fn ctx(extents: Vec<Extent>, file: &std::fs::File, path: &std::path::Path) -> FileCtx {
         let size = extents.iter().map(|e| e.len).sum();
         FileCtx {
+            path: path.to_path_buf(),
             file: file.try_clone().expect("fd clone"),
             size,
             extents,
@@ -206,7 +207,7 @@ mod tests {
         let f = std::fs::File::open(&path).unwrap();
 
         let exts = vec![extent(8192, core_ffi::FIEMAP_EXTENT_ENCODED)];
-        let outcome = Btrfs.process_file(&ctx(exts, &f)).unwrap();
+        let outcome = Btrfs.process_file(&ctx(exts, &f, &path)).unwrap();
         assert_eq!(outcome, Outcome::AlreadyCompressed);
     }
 
@@ -221,7 +222,7 @@ mod tests {
         let f = std::fs::File::open(&path).unwrap();
 
         let exts = vec![extent(8192, core_ffi::FIEMAP_EXTENT_SHARED)];
-        let mut c = ctx(exts, &f);
+        let mut c = ctx(exts, &f, &path);
         c.skip_shared = true;
         let outcome = Btrfs.process_file(&c).unwrap();
         assert_eq!(outcome, Outcome::Skipped(SkipKind::Shared));
@@ -240,7 +241,7 @@ mod tests {
         // Plain extents: the classifier must want to compress, and the
         // dry-run must not change the file.
         let exts = vec![extent(8192, core_ffi::FIEMAP_EXTENT_LAST)];
-        let mut c = ctx(exts, &f);
+        let mut c = ctx(exts, &f, &path);
         c.dry_run = true;
         c.algo = Some((Algo::Zstd, Some(15)));
         match Btrfs.process_file(&c).unwrap() {
@@ -310,7 +311,7 @@ mod tests {
             .open(&path)
             .unwrap();
         let exts = vec![extent(data.len() as u64, core_ffi::FIEMAP_EXTENT_LAST)];
-        let mut c = ctx(exts, &f);
+        let mut c = ctx(exts, &f, &path);
         c.algo = Some((Algo::Zstd, Some(15)));
         let outcome = Btrfs.process_file(&c).unwrap();
 
@@ -351,6 +352,7 @@ mod tests {
         let h = be.open_ro(&path).unwrap();
         let exts = be.extents(&h).unwrap();
         let c = FileCtx {
+            path: path.clone(),
             file: be.open_rw(&path).unwrap(),
             size: data.len() as u64,
             extents: exts,

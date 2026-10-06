@@ -104,10 +104,25 @@ pub(crate) fn swap_rewrite_steps(
             Step::MetadataCopied => {
                 let path = temp_path(&temp).expect("steps run in order: TempCreated first");
                 copy_metadata(orig, &path)?;
+                // Sync once more so the copied metadata (mode, xattrs,
+                // timestamps) is durable together with the data — after
+                // this point nothing but the rename is pending.
+                let (_, tmp) = temp
+                    .as_ref()
+                    .expect("steps run in order: TempCreated first");
+                tmp.sync_all()?;
             }
             Step::Exchanged => {
                 let path = temp_path(&temp).expect("steps run in order: TempCreated first");
                 ffi::rename_exchange(orig, &path)?;
+                // The exchange is atomic; the parent-directory fsync makes
+                // the NEW naming order durable across a power loss instead
+                // of leaving it to journal replay order.
+                let dir = orig
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+                File::open(&dir)?.sync_all()?;
             }
             Step::OldRemoved => {
                 let path = temp_path(&temp).expect("steps run in order: TempCreated first");
@@ -119,13 +134,21 @@ pub(crate) fn swap_rewrite_steps(
 }
 
 /// Reports and removes the temporaries of interrupted runs in `dir`.
-/// Returns how many were removed; each one is logged (they are complete
-/// files, so removal loses nothing — the original or its rewritten
-/// replacement is under the real name).
+/// Returns how many were removed; each removal is logged (they are
+/// complete files, so removal loses nothing — the original or its
+/// rewritten replacement is under the real name). A failing entry (one
+/// that vanished mid-sweep, a prefix-named directory) is logged and
+/// skipped, never allowed to stop the sweep.
 pub fn sweep_leftovers(dir: &Path) -> io::Result<usize> {
     let mut removed = 0;
     for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "cannot read a sweep entry");
+                continue;
+            }
+        };
         let is_temp = entry
             .file_name()
             .to_str()
@@ -133,12 +156,20 @@ pub fn sweep_leftovers(dir: &Path) -> io::Result<usize> {
         if !is_temp {
             continue;
         }
-        std::fs::remove_file(entry.path())?;
-        tracing::warn!(
-            leftover = %entry.path().display(),
-            "removed a temporary left by an interrupted run"
-        );
-        removed += 1;
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => {
+                tracing::warn!(
+                    leftover = %entry.path().display(),
+                    "removed a temporary left by an interrupted run"
+                );
+                removed += 1;
+            }
+            Err(e) => tracing::warn!(
+                leftover = %entry.path().display(),
+                error = %e,
+                "cannot remove a leftover temporary"
+            ),
+        }
     }
     Ok(removed)
 }

@@ -1,7 +1,9 @@
 //! The per-file compression contract: what a filesystem backend answers.
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 
 use fs_core::fs::Extent;
 
@@ -20,6 +22,11 @@ pub enum SkipKind {
     /// compression and the file's own policy forbids it: a skip with a
     /// name, not an error.
     CompressionUnsupported,
+    /// The filesystem has no reflink support, so the copy-swap rewrite
+    /// cannot clone the file (spec section 2.4: refuse with an explicit
+    /// skip reason rather than fall back to a full copy — a full data copy
+    /// defeats the purpose on large files).
+    NoReflink,
 }
 
 /// Per-file result — one report counter each (spec section 5).
@@ -58,6 +65,9 @@ pub enum Outcome {
 /// and its identity was verified against the walk's `FileId` by the
 /// orchestrator, so the backend acts on it without re-statting.
 pub struct FileCtx {
+    /// The path — the copy-swap route needs the NAME for the atomic
+    /// exchange (the fd follows the inode; the rename follows the name).
+    pub path: PathBuf,
     pub file: File,
     pub size: u64,
     pub extents: Vec<Extent>,
@@ -71,4 +81,10 @@ pub trait Backend {
     /// Classify one file and — unless the context is a dry-run — make its
     /// stored representation use the filesystem's compression.
     fn process_file(&self, ctx: &FileCtx) -> io::Result<Outcome>;
+}
+
+/// On-disk usage in bytes: `st_blocks` counts 512-byte sectors, and on the
+/// target filesystems it reflects the compressed allocation.
+pub fn allocated_bytes(md: &Metadata) -> u64 {
+    md.blocks() * 512
 }

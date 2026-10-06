@@ -17,6 +17,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 indicatif = "0.18"
 xattr = "0.2"
+signal-hook = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

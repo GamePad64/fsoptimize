@@ -1,5 +1,13 @@
 //! The per-file decision: rewrite, or leave alone. Pure logic over an
 //! extent map — no syscalls, fully unit-tested (spec sections 2.5, 2.6, 3).
+//!
+//! Hard links: the walk collapses hard-link groups to one inode, so the
+//! decision — and whichever route executes it — is per inode. Both routes
+//! sever the grouping: the btrfs defrag rewrites extents in place (the
+//! inode keeps its other names only while the kernel CoWs, which it does
+//! not for defrag), and the copy-swap rename gives the file a brand-new
+//! inode. The other names keep the old, still-shared inode: same content,
+//! one less alias. The report counts files (inodes visited), not names.
 
 use fs_core::fs::{ffi as core_ffi, Extent};
 
@@ -57,6 +65,18 @@ pub fn shared_bytes(extents: &[Extent]) -> u64 {
         .filter(|e| e.flags.contains(core_ffi::FIEMAP_EXTENT_SHARED))
         .map(|e| e.len)
         .sum()
+}
+
+/// The `(offset, len)` ranges of extents that carry data: the rewrite
+/// input of the copy-swap route. Holes stay holes because they are simply
+/// not in the list; data-less extents (inline tails) are excluded with
+/// them — the swap cannot rewrite what has no data block.
+pub fn data_ranges(extents: &[Extent]) -> Vec<(u64, u64)> {
+    extents
+        .iter()
+        .filter(|e| !carries_no_data(e))
+        .map(|e| (e.logical, e.len))
+        .collect()
 }
 
 /// The spec section 3 route order for one file: idempotency first (an
@@ -181,6 +201,23 @@ mod tests {
         let exts = vec![ext(4096, SHARED), ext(8192, 0), ext(1024, SHARED | LAST)];
         assert_eq!(shared_bytes(&exts), 5120);
         assert_eq!(shared_bytes(&[]), 0);
+    }
+
+    #[test]
+    fn data_ranges_keep_data_and_drop_holes_and_tails() {
+        let exts = vec![
+            ext(4096, 0),
+            ext(1 << 20, core_ffi::FIEMAP_EXTENT_UNWRITTEN),
+            ext(8192, core_ffi::FIEMAP_EXTENT_DATA_INLINE | LAST),
+            ext(
+                2048,
+                core_ffi::FIEMAP_EXTENT_ENCODED | core_ffi::FIEMAP_EXTENT_LAST,
+            ),
+        ];
+        // The logical offsets in `ext` are all 0, so only the lengths are
+        // distinguishable here.
+        assert_eq!(data_ranges(&exts), vec![(0, 4096), (0, 2048)]);
+        assert_eq!(data_ranges(&[]), vec![]);
     }
 
     #[test]
