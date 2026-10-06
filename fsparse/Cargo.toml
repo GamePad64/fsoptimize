@@ -1,0 +1,10 @@
+[package]
+name = "fsparse"
+version = "0.1.0"
+edition = "2021"
+description = "Punches holes into zero runs of existing files"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
