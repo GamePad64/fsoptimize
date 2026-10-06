@@ -1,11 +1,11 @@
 //! The optional shared-hashfile cache (spec §2.3): files already processed
 //! and unchanged since are skipped without a single read.
 //!
-//! Ownership: fsparse owns exactly one table (`sparse_seen`) and one meta
-//! key (`sparse.run_epoch`) in the shared hashfile. It never deletes
-//! `files` rows and never writes `dedup.*` keys. A dedup-side purge may
-//! cascade our rows away — an accepted degradation to re-read, never to
-//! wrongness.
+//! Ownership: fsparse owns exactly one table (`sparse_seen`) and its
+//! `sparse.*` meta keys. `sparse_seen` carries fsparse's OWN stat — the
+//! shared `files` row belongs to the dedup tool's contract, and fsparse
+//! must not mask it. A dedup-side purge may cascade our rows away — an
+//! accepted degradation to re-read, never to wrongness.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -13,17 +13,18 @@ use std::sync::Arc;
 use fs_core::db::Db;
 use fs_core::id::FileId;
 
-/// The `files.status` value meaning "finished": fsdedup's contract (0 is
-/// what a run in flight writes; only 1 may be trusted).
-const STATUS_DONE: i64 = 1;
+/// The schema version of `sparse_seen`. A mismatch on open drops and
+/// rebuilds the table: it is a disposable cache, and rebuild-from-zero is
+/// always safe.
+const SCHEMA_VERSION: &str = "1";
 
 /// Whether the pipeline must process a file or may skip it unread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// The files row is done and matches size + mtime_ns exactly, and
-    /// fsparse has processed this file before: skip unread.
+    /// fsparse has processed this file before and its own stat still
+    /// matches: skip unread.
     Warm,
-    /// Anything else — no row, changed stat, stale status, never processed.
+    /// Anything else — no row, changed stat, never processed.
     Process,
 }
 
@@ -39,12 +40,20 @@ impl Cache {
     /// a `files` row, our cache rows go with it, degrading to re-read.
     pub fn open(path: &Path) -> rusqlite::Result<Cache> {
         let db = Arc::new(Db::open(path)?);
-        db.pub_conn().execute_batch(
-            "CREATE TABLE IF NOT EXISTS sparse_seen (
-                 file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
-                 epoch   INTEGER NOT NULL
-             )",
-        )?;
+        // Schema guard: a table written by another fsparse version is
+        // dropped and rebuilt — never interpreted.
+        if db.get_meta("sparse.schema_version")?.as_deref() != Some(SCHEMA_VERSION) {
+            db.pub_conn().execute_batch(
+                "DROP TABLE IF EXISTS sparse_seen;
+                 CREATE TABLE sparse_seen (
+                     file_id  INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                     size     INTEGER NOT NULL,
+                     mtime_ns INTEGER NOT NULL,
+                     epoch    INTEGER NOT NULL
+                 );",
+            )?;
+            db.set_meta("sparse.schema_version", SCHEMA_VERSION)?;
+        }
         Ok(Cache { db })
     }
 
@@ -66,32 +75,35 @@ impl Cache {
         Ok(next)
     }
 
-    /// Warm only when the files row says "done" and matches size +
-    /// mtime_ns exactly AND fsparse has processed this file before. A
-    /// missing `files` row is a Process: `record` creates the identity so
-    /// the FK exists.
+    /// Warm only when fsparse's OWN record matches size + mtime_ns
+    /// exactly. The shared `files` row — including its status — is the
+    /// dedup tool's contract and plays no part here; the join through it
+    /// only translates (dev, ino) into the row id, and when dedup purges
+    /// the identity, the cascade takes our row with it (a Process, not an
+    /// error).
     pub fn check(&self, id: FileId, size: u64, mtime_ns: i64) -> rusqlite::Result<Verdict> {
-        let Some(st) = self.db.lookup(id)? else {
-            return Ok(Verdict::Process);
-        };
-        if st.status != STATUS_DONE || st.size != size as i64 || st.mtime_ns != mtime_ns {
-            return Ok(Verdict::Process);
-        }
-        let seen: rusqlite::Result<i64> = self.db.pub_conn().query_row(
-            "SELECT epoch FROM sparse_seen WHERE file_id = ?1",
-            [st.file_id],
-            |r| r.get(0),
+        let seen: rusqlite::Result<(i64, i64)> = self.db.pub_conn().query_row(
+            "SELECT s.size, s.mtime_ns
+             FROM sparse_seen s JOIN files f ON f.id = s.file_id
+             WHERE f.dev = ?1 AND f.ino = ?2",
+            [id.dev as i64, id.ino as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         );
         match seen {
-            Ok(_) => Ok(Verdict::Warm),
+            Ok((seen_size, seen_mtime)) if seen_size == size as i64 && seen_mtime == mtime_ns => {
+                Ok(Verdict::Warm)
+            }
+            Ok(_) => Ok(Verdict::Process),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Verdict::Process),
             Err(e) => Err(e),
         }
     }
 
-    /// Records a processed file: upserts the identity (first sight
-    /// included) and stamps the epoch, in that order — the FK needs the
-    /// `files` row to exist.
+    /// Records a processed file. The shared `files` row is created only
+    /// when MISSING, with `status` left at its DEFAULT 0 and never
+    /// otherwise touched: that row belongs to the dedup tool's contract,
+    /// and masking it would silently degrade the sibling's incremental
+    /// filter. fsparse's own stat lives in `sparse_seen`.
     pub fn record(
         &self,
         id: FileId,
@@ -100,12 +112,21 @@ impl Cache {
         mtime_ns: i64,
         epoch: i64,
     ) -> rusqlite::Result<()> {
-        self.db.upsert_file(id, path, size, mtime_ns, STATUS_DONE)?;
-        self.db.pub_conn().execute(
-            "INSERT INTO sparse_seen (file_id, epoch)
-             SELECT id, ?3 FROM files WHERE dev = ?1 AND ino = ?2
-             ON CONFLICT(file_id) DO UPDATE SET epoch = excluded.epoch",
-            rusqlite::params![id.dev as i64, id.ino as i64, epoch],
+        let conn = self.db.pub_conn();
+        conn.execute(
+            "INSERT INTO files (dev, ino, path, size, mtime_ns)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE NOT EXISTS (SELECT 1 FROM files WHERE dev = ?1 AND ino = ?2)",
+            rusqlite::params![id.dev as i64, id.ino as i64, path, size as i64, mtime_ns],
+        )?;
+        conn.execute(
+            "INSERT INTO sparse_seen (file_id, size, mtime_ns, epoch)
+             SELECT id, ?3, ?4, ?5 FROM files WHERE dev = ?1 AND ino = ?2
+             ON CONFLICT(file_id) DO UPDATE SET
+                 size = excluded.size,
+                 mtime_ns = excluded.mtime_ns,
+                 epoch = excluded.epoch",
+            rusqlite::params![id.dev as i64, id.ino as i64, size as i64, mtime_ns, epoch],
         )?;
         Ok(())
     }
@@ -160,14 +181,46 @@ mod tests {
     }
 
     #[test]
-    fn reprocess_on_stale_status_rows() {
-        // A row that does not say "done" must not be warm even with a
-        // matching stat: status 0 is what a crashed or concurrent writer
-        // leaves behind (fsdedup's status contract).
+    fn the_shared_files_row_is_never_masked() {
+        // THE ownership rule: dedup's row — its stat and its status — is
+        // none of fsparse's business. record() must not touch an existing
+        // row.
         let (_dir, c) = cache();
-        c.record(fid(12), "/a", 100, 1000, 1).unwrap();
-        c.db().upsert_file(fid(12), "/a", 100, 1000, 0).unwrap();
-        assert_eq!(c.check(fid(12), 100, 1000).unwrap(), Verdict::Process);
+        c.db()
+            .upsert_file(fid(20), "/dedup-view", 999, 5000, 1)
+            .unwrap();
+        c.record(fid(20), "/fsparse-view", 100, 1000, 1).unwrap();
+
+        let st = c.db().lookup(fid(20)).unwrap().unwrap();
+        assert_eq!(
+            (st.size, st.mtime_ns, st.status),
+            (999, 5000, 1),
+            "record must not overwrite the sibling's stat or status"
+        );
+
+        // Warm is decided by sparse_seen's own stat, not by the files row.
+        assert_eq!(c.check(fid(20), 100, 1000).unwrap(), Verdict::Warm);
+        assert_eq!(
+            c.check(fid(20), 999, 5000).unwrap(),
+            Verdict::Process,
+            "a stat that does not match OUR record is a Process, whatever the shared row says"
+        );
+    }
+
+    #[test]
+    fn the_shared_files_row_status_is_irrelevant_to_warmth() {
+        // Status 0 is what a crashed dedup run leaves behind; it must not
+        // make fsparse re-read a file it has itself already processed —
+        // and record() must not "fix" the status either.
+        let (_dir, c) = cache();
+        c.db().upsert_file(fid(21), "/a", 100, 1000, 0).unwrap();
+        c.record(fid(21), "/a", 100, 1000, 1).unwrap();
+        assert_eq!(
+            c.db().lookup(fid(21)).unwrap().unwrap().status,
+            0,
+            "record must not write a status into the shared row"
+        );
+        assert_eq!(c.check(fid(21), 100, 1000).unwrap(), Verdict::Warm);
     }
 
     #[test]
@@ -175,9 +228,10 @@ mod tests {
         let (_dir, c) = cache();
         assert_eq!(c.check(fid(13), 100, 1000).unwrap(), Verdict::Process);
         c.record(fid(13), "/a", 100, 1000, 1).unwrap();
-        // The identity was upserted so the FK exists; the second check is
-        // warm.
-        assert!(c.db().lookup(fid(13)).unwrap().is_some());
+        // The identity was created with status at its DEFAULT (0): fsparse
+        // never writes "done" into the shared row — that word belongs to
+        // dedup.
+        assert_eq!(c.db().lookup(fid(13)).unwrap().unwrap().status, 0);
         assert_eq!(c.check(fid(13), 100, 1000).unwrap(), Verdict::Warm);
     }
 
@@ -212,7 +266,8 @@ mod tests {
     #[test]
     fn dedup_purge_cascade_degrades_to_process() {
         // When dedup purges the files row, the FK cascade takes our
-        // sparse_seen row with it. The next check must degrade to Process,
+        // sparse_seen row with it — assert the row is REALLY gone, not
+        // just that the check degrades. The next check must be Process,
         // never error (plan global constraints).
         let (_dir, c) = cache();
         c.record(fid(16), "/a", 100, 1000, 1).unwrap();
@@ -223,11 +278,46 @@ mod tests {
             .pub_conn()
             .execute("DELETE FROM files WHERE id = ?1", [file_id])
             .unwrap();
+        let rows: i64 = c
+            .db()
+            .pub_conn()
+            .query_row("SELECT COUNT(*) FROM sparse_seen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            rows, 0,
+            "the FK cascade must take our row with the identity"
+        );
         assert_eq!(c.check(fid(16), 100, 1000).unwrap(), Verdict::Process);
 
         // Recording again recreates both rows.
         c.record(fid(16), "/a", 100, 1000, 1).unwrap();
         assert_eq!(c.check(fid(16), 100, 1000).unwrap(), Verdict::Warm);
+    }
+
+    #[test]
+    fn a_schema_mismatch_rebuilds_the_table() {
+        // sparse_seen is a disposable cache: a version other than the
+        // current one means drop and rebuild, never merge.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("h.db");
+        {
+            let c = Cache::open(&db_path).unwrap();
+            c.record(fid(30), "/old", 1, 1, 1).unwrap();
+        }
+        let c = Cache::open(&db_path).unwrap();
+        c.db().set_meta("sparse.schema_version", "999").unwrap();
+        drop(c);
+
+        let c = Cache::open(&db_path).unwrap();
+        assert_eq!(
+            c.check(fid(30), 1, 1).unwrap(),
+            Verdict::Process,
+            "the foreign-shape cache was rebuilt away"
+        );
+        assert_eq!(
+            c.db().get_meta("sparse.schema_version").unwrap().as_deref(),
+            Some(SCHEMA_VERSION)
+        );
     }
 
     #[test]

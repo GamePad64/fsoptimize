@@ -89,9 +89,16 @@ pub fn process_file<P: Punch>(
     let backend = LinuxBackend;
     let file = backend.open_rw(path)?;
 
-    let id: FileId = backend.file_id(&file)?;
-    let size = backend.size(&file)?;
-    let mtime_ns = std::fs::metadata(path)?.st_mtime_nsec();
+    // The held fd's own stat, not a path lookup: if the file was renamed
+    // between walk and processing, the stat must describe the inode we
+    // are actually holding.
+    let md = file.metadata()?;
+    let id = FileId {
+        dev: md.st_dev(),
+        ino: md.st_ino(),
+    };
+    let size = md.st_size();
+    let mtime_ns = md.st_mtime_nsec();
     let path_str = path.to_string_lossy().into_owned();
 
     if let Some((cache, epoch)) = cache {
@@ -150,19 +157,13 @@ pub fn process_file<P: Punch>(
         }
         if let Some((cache, epoch)) = cache {
             // Only a fully processed file is recorded; a dry run records
-            // nothing. The stat is taken AGAIN, after the punches: punching
-            // updates mtime, and the cache must remember the file as it is
-            // *now* — otherwise the next run would see a mismatch and
-            // re-read forever.
-            let now = std::fs::metadata(path)?;
+            // nothing. The stat is taken AGAIN — from the fd — after the
+            // punches: punching updates mtime, and the cache must remember
+            // the file as it is *now* — otherwise the next run would see a
+            // mismatch and re-read forever.
+            let now = file.metadata()?;
             cache
-                .record(
-                    id,
-                    &path_str,
-                    backend.size(&file)?,
-                    now.st_mtime_nsec(),
-                    epoch,
-                )
+                .record(id, &path_str, now.st_size(), now.st_mtime_nsec(), epoch)
                 .map_err(io::Error::other)?;
         }
     }
@@ -390,6 +391,37 @@ mod tests {
             .unwrap();
         assert_eq!(stamped, epoch2);
         assert_eq!(std::fs::read(&path).unwrap(), data, "content unchanged");
+    }
+
+    #[test]
+    fn dry_run_never_records() {
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let (path, _data) = two_hole_file(dir.path());
+        let cache = Cache::open(&dir.path().join("h.db")).unwrap();
+        let epoch = cache.next_epoch().unwrap();
+
+        let ctx = ctx(RealPunch, true);
+        let outcome = process_file(&ctx, &path, Some((&cache, epoch))).unwrap();
+
+        assert_eq!(outcome.runs, 2, "counts what would be punched");
+        let md = std::fs::metadata(&path).unwrap();
+        let id = FileId {
+            dev: md.st_dev(),
+            ino: md.st_ino(),
+        };
+        assert_eq!(
+            cache
+                .check(id, md.st_size() as u64, md.st_mtime_nsec())
+                .unwrap(),
+            Verdict::Process,
+            "a dry run must not make the next run warm"
+        );
+        let rows: i64 = cache
+            .db()
+            .pub_conn()
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "a dry run must not even create the identity row");
     }
 
     #[test]
