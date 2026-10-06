@@ -10,3 +10,6 @@ clap = { version = "4", features = ["derive"] }
 rustix = { version = "1", features = ["fs", "std"] }
 tempfile = "3"
 thiserror = "2"
+
+[dev-dependencies]
+proptest = "1"
