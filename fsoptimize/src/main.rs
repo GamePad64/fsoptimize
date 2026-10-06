@@ -316,16 +316,33 @@ mod e2e {
     }
 
     /// The sibling binaries, built by the same cargo run that builds
-    /// these tests (the workspace gate builds every bin before testing).
+    /// these tests. Primary resolution: the test binary's own directory's
+    /// grandparent — on default layouts that is `target/debug`, exactly
+    /// where this build put the bins (freshest possible). With a
+    /// redirected build dir (this machine's `build.build-dir`), the final
+    /// artifacts are hardlinked into the workspace's `target/debug` while
+    /// the test binary runs from the build dir, so the manifest-relative
+    /// path is the fallback there.
     fn sibling_bin(name: &str) -> PathBuf {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/debug")
-            .join(name);
-        assert!(
-            path.exists(),
-            "{name} is not built at {}; the workspace gates build it",
-            path.display()
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = exe.parent().and_then(Path::parent) {
+            candidates.push(dir.join(name));
+        }
+        candidates.push(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../target/debug")
+                .join(name),
         );
+        let path = candidates
+            .into_iter()
+            .find(|p| p.exists())
+            .unwrap_or_else(|| {
+                panic!(
+                    "{name} is not built next to the test binary or in the workspace target dir; \
+                     the workspace gates build it"
+                )
+            });
         path
     }
 
@@ -527,6 +544,10 @@ mod e2e {
 
         let cfg = cfg_for(&["--no-progress", dir.path().to_str().unwrap()]);
         let reports = run_engine(&cfg, Arc::new(AtomicBool::new(false)));
+        assert!(
+            reports.compress.is_some(),
+            "the compress phase must run (the ordering pin is self-contained on appliances where it is a no-op)"
+        );
         reports.dedup.expect("the dedup phase must run");
 
         // After the composed run, every data extent of both copies is
@@ -632,6 +653,76 @@ mod e2e {
         assert_eq!(snapshot(dir.path()), before, "nothing was changed");
     }
 
+    /// A progress sink that puts the stop flag up as soon as the first
+    /// file's bytes were counted — a deterministic mid-run stop, through
+    /// the real delegation.
+    struct StopOnFirstInc {
+        stop: Arc<AtomicBool>,
+        fired: std::sync::atomic::AtomicBool,
+    }
+
+    impl fsparse::run::Progress for StopOnFirstInc {
+        fn inc(&self, _bytes: u64) {
+            if !self.fired.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_midrun_stop_prints_the_partial_report_and_exits_130() {
+        if skip_if_not_allowed("a_midrun_stop_prints_the_partial_report_and_exits_130") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_root()).unwrap();
+        let data = random_bytes(256 * 1024);
+        for name in ["a.bin", "b.bin", "c.bin", "d.bin"] {
+            let mut f = File::create(dir.path().join(name)).unwrap();
+            f.write_all(&data).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink = StopOnFirstInc {
+            stop: Arc::clone(&stop),
+            fired: std::sync::atomic::AtomicBool::new(false),
+        };
+        let cfg = cfg_for(&["--no-progress", dir.path().to_str().unwrap()]);
+        let plan = Plan {
+            phases: cfg.phases.clone(),
+            paths: cfg.paths.clone(),
+            dry_run: cfg.dry_run,
+        };
+        let ctx = PhaseCtx {
+            cfg: &cfg,
+            stop: Arc::clone(&stop),
+            sparse_progress: &sink,
+            dedup_progress: &(),
+        };
+        let reports = engine::run_phases(&plan, &ctx).expect("the run must not fail");
+
+        // The stop landed inside the sparse phase: its partial counts are
+        // real (the first file was counted before the flag came up), the
+        // wet phases never started, the exit is 130.
+        assert!(reports.interrupted);
+        let s = reports
+            .sparse
+            .as_ref()
+            .expect("the sparse phase ran and was stopped mid-run");
+        assert!(
+            s.processed >= 1,
+            "the first file was counted before the stop landed"
+        );
+        assert!(reports.compress.is_none(), "nothing new starts");
+        assert!(reports.dedup.is_none(), "nothing new starts");
+        assert_eq!(engine::exit_code(&cfg, &reports), 130);
+        // The report half: the partial report prints (main prints it
+        // before the interrupted notice, also on 130).
+        let text = render_reports(&cfg, &reports);
+        assert!(text.contains("sparse files: processed"), "{text}");
+        assert!(text.contains("holes punched:"), "{text}");
+    }
+
     // --- routed: dedup walk errors are strict-skips ---
 
     #[test]
@@ -645,10 +736,18 @@ mod e2e {
         std::fs::create_dir(&locked).unwrap();
         std::fs::write(locked.join("secret.bin"), b"x").unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Restores the mode on every exit path, so the tempdir can be
+        // deleted even when an assertion below fails.
+        struct Perms(PathBuf);
+        impl Drop for Perms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _guard = Perms(locked.clone());
         // For root nothing is unreadable and the pin would be vacuous:
         // say so and skip, explicitly.
         if std::fs::read_dir(&locked).is_ok() {
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
             eprintln!(
                 "skip: the unreadable-dir pin (this user reads through 000 modes; running as root?)"
             );
@@ -658,6 +757,10 @@ mod e2e {
         let cfg = cfg_for(&["--no-progress", "--strict", dir.path().to_str().unwrap()]);
         let reports = run_engine(&cfg, Arc::new(AtomicBool::new(false)));
         let d = reports.dedup.as_ref().expect("the dedup phase must run");
+        // The locked directory independently triggers compress walk
+        // errors and fsparse io-error skips too; the dedup-specific
+        // attribution rests on this report field plus the engine's
+        // exit-code unit pin.
         assert!(
             d.walk_errors >= 1,
             "the locked directory must count as a dedup walk error"
@@ -669,7 +772,75 @@ mod e2e {
         );
         let text = render_reports(&cfg, &reports);
         assert!(text.contains("walk errors:"), "{text}");
+    }
 
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // --- routed: the compress skipped>0 arm ---
+
+    #[test]
+    fn strict_compress_counts_its_skips_toward_exit_two() {
+        // The compress skipped>0 -> 2 arm, reachable on every machine: a
+        // procfs file is an unsupported-fs skip for sure, no dependence
+        // on this appliance's encoding habits.
+        let cfg = cfg_for(&[
+            "--no-progress",
+            "--phases",
+            "compress",
+            "--strict",
+            "/proc/version",
+        ]);
+        let reports = run_engine(&cfg, Arc::new(AtomicBool::new(false)));
+        let c = reports.compress.as_ref().expect("the compress phase must run");
+        assert!(
+            c.stats.skipped() >= 1,
+            "the unsupported file must be skipped"
+        );
+        assert_eq!(engine::exit_code(&cfg, &reports), 2);
+    }
+
+    #[test]
+    fn strict_compress_skip_shared_rerun_after_dedup() {
+        if skip_if_not_allowed("strict_compress_skip_shared_rerun_after_dedup") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_root()).unwrap();
+        let data = random_bytes(MIB);
+        for name in ["a.bin", "b.bin"] {
+            let mut f = File::create(dir.path().join(name)).unwrap();
+            f.write_all(&data).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // The initial run produces the sharing: dedup alone, so the pair
+        // is shared but NOT compressed.
+        let cfg1 = cfg_for(&[
+            "--no-progress",
+            "--phases",
+            "dedup",
+            dir.path().to_str().unwrap(),
+        ]);
+        let r1 = run_engine(&cfg1, Arc::new(AtomicBool::new(false)));
+        r1.dedup.expect("the dedup phase must run");
+
+        // The rerun: compress only, leaving shared files alone, strict.
+        let cfg2 = cfg_for(&[
+            "--no-progress",
+            "--phases",
+            "compress",
+            "--skip-shared",
+            "--strict",
+            dir.path().to_str().unwrap(),
+        ]);
+        let r2 = run_engine(&cfg2, Arc::new(AtomicBool::new(false)));
+        let c = r2.compress.as_ref().expect("the compress phase must run");
+        // Both worlds agree here: the dedup-produced shares do not read
+        // all-encoded (fresh files do, which is why fscompress's own
+        // skip_shared test needs its classification gate), so the
+        // decision reaches the SkipShared arm — the pair is skipped, not
+        // rewritten, and --strict exits 2.
+        assert!(
+            c.stats.skipped() >= 2,
+            "the shared pair must be skip-shared, not rewritten"
+        );
+        assert_eq!(engine::exit_code(&cfg2, &r2), 2);
     }
 }
