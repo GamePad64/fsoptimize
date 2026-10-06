@@ -251,7 +251,11 @@ everything. A dry run never writes.
 Keep the hashfile outside the tree you scan, as with fsdedup. If it must
 live inside, it is safe: fsparse excludes the database and its SQLite
 sidecars (`-wal`, `-shm`, `-journal`) from the walk by identity (dev, ino),
-not by path, and never processes them.
+not by path, and never processes them. The exclusion is resolved when the
+run starts — a sidecar a *foreign* writer materializes afterwards (a
+concurrent dedup opening the same database and creating its own `-wal`
+beside it) is not covered, which is one more reason to keep the hashfile
+outside the tree.
 
 ### Probing, thresholds, and the report's skips
 

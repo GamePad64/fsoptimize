@@ -38,8 +38,12 @@ fn init_tracing(verbose: u8) {
         2 => "debug",
         _ => "trace",
     };
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(format!("fsparse={level}")));
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        // fs_core too: walk errors (unreadable directories, vanished
+        // files) log there, and the report's io-error count owes the
+        // user their detail.
+        tracing_subscriber::EnvFilter::new(format!("fsparse={level},fs_core={level}"))
+    });
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

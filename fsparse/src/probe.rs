@@ -77,8 +77,11 @@ fn probe_once(dir: &Path) -> io::Result<bool> {
     const RANGE: u64 = 1 << 20;
 
     let file = tempfile::tempfile_in(dir)?;
-    std::os::unix::fs::FileExt::write_all_at(&file, &[0u8; RANGE as usize], 0)?;
-    file.sync_all()?;
+    // No bytes are written: `set_len` maps no blocks, and a filesystem
+    // without punch support rejects the ioctl regardless of mapping state.
+    // Zero allocation matters on exactly the nearly-full filesystems where
+    // fsparse is most wanted.
+    file.set_len(RANGE)?;
 
     match punch_range(&file, 0, RANGE) {
         Ok(()) => Ok(true),

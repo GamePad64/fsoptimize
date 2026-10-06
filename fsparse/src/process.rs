@@ -39,6 +39,27 @@ impl Punch for RealPunch {
 /// not depend on it (plan review focus 1, pinned in `zeros`).
 pub const READ_CHUNK: u64 = 1 << 20;
 
+/// Whether an extent may be punched. fs-core's `ExtentFlags::is_dedupable`
+/// answers the hashing question ("is there data here worth anchoring?") and
+/// therefore rejects UNWRITTEN — but an unwritten extent is allocated
+/// blocks that read back as zeros, exactly what fsparse exists to release
+/// (fallocate'd VM disks, `preallocation=falloc` images). This predicate
+/// flips UNWRITTEN to allowed: reads on it return well-defined zeros, so
+/// the read+scan path handles it unchanged. fs-core's predicate stays
+/// untouched — the two tools' semantics legitimately differ. Still
+/// rejected: DELALLOC (dirty pages not yet in the extent — punching would
+/// drop real data), UNKNOWN (no location), DATA_ENCRYPTED, NOT_ALIGNED,
+/// and DATA_INLINE (real data living in the inode).
+fn punchable(extent: &Extent) -> bool {
+    use fs_core::fs::ffi;
+    const REJECT: u32 = ffi::FIEMAP_EXTENT_DELALLOC
+        | ffi::FIEMAP_EXTENT_UNKNOWN
+        | ffi::FIEMAP_EXTENT_DATA_ENCRYPTED
+        | ffi::FIEMAP_EXTENT_NOT_ALIGNED
+        | ffi::FIEMAP_EXTENT_DATA_INLINE;
+    extent.flags.0 & REJECT == 0
+}
+
 /// What one file contributed to the run report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FileOutcome {
@@ -142,7 +163,7 @@ pub fn process_file<P: Punch>(
     let extents: Vec<Extent> = backend
         .extents(&file)?
         .into_iter()
-        .filter(|e| e.flags.is_dedupable())
+        .filter(punchable)
         .collect();
     let planner = Runs::new(ctx.block_size, ctx.min_hole_size);
     let mut planned: Vec<(u64, u64)> = Vec::new();
@@ -505,6 +526,48 @@ mod tests {
         );
         assert!(batch_adjacent(&[]).is_empty());
         assert_eq!(batch_adjacent(&[(0, 100)]), vec![(0, 100)]);
+    }
+
+    #[test]
+    fn a_preallocated_range_is_punched() {
+        // fallocate'd (unwritten) extents are allocated blocks that read
+        // back as zeros — the purest punch candidate (fallocate'd VM disks,
+        // `preallocation=falloc` images). fs-core's `is_dedupable` rejects
+        // them, rightly for hashing ("no data there" — nothing to anchor);
+        // punching must not: they are exactly what this tool exists to
+        // release.
+        if skip_if_punch_not_allowed("a_preallocated_range_is_punched") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let path = dir.path().join("prealloc");
+        let kib = KIB as usize;
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&vec![b'A'; 64 * kib]).unwrap();
+        // Preallocate the middle: allocated blocks that read back as zeros.
+        rustix::fs::fallocate(&f, rustix::fs::FallocateFlags::empty(), 64 * KIB, 128 * KIB)
+            .expect("fallocate preallocation works");
+        use std::os::unix::fs::FileExt;
+        f.write_all_at(&vec![b'B'; 64 * kib], 192 * KIB).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        let before = allocated(&path);
+        let outcome = process_file(&ctx(RealPunch, false), &path, None, None).unwrap();
+
+        assert_eq!(outcome.runs, 1, "the preallocated zero run is planned");
+        assert_eq!(outcome.bytes_released, 128 * KIB);
+        assert!(
+            before.saturating_sub(allocated(&path)) >= 128 * KIB,
+            "the preallocated blocks must actually be released: {before} -> {}",
+            allocated(&path)
+        );
+        // Content unchanged: the preallocated zeros stay zeros, the data
+        // regions survive.
+        let mut content = vec![0u8; 256 * kib];
+        content[..64 * kib].fill(b'A');
+        content[192 * kib..].fill(b'B');
+        assert_eq!(std::fs::read(&path).unwrap(), content);
     }
 
     #[test]
