@@ -161,7 +161,9 @@ fscompress (single binary, no subcommand)
 ```
 fscompress [OPTIONS] <PATHS>...
 
-  --dry-run           report what would change; change nothing
+  --dry-run           report what would change; changes nothing about
+                      your files except removing the tool's own leftover
+                      temporaries (amended 2026-10-06, final review)
   --algo ALGO[:LEVEL] e.g. zstd:15, zstd:-1, zlib:9, lzo (btrfs only;
                       error elsewhere, §2.2)
   --skip-shared       do not touch files with shared extents (report instead)
@@ -182,8 +184,10 @@ compression".
 
 File-level failures (open, FIEMAP, ioctl, rewrite, swap) skip the file with
 a reason and a warning, matching fsdedup's skip classes; only tool-level
-failures (bad arguments, unopenable hashfile-equivalent — none here —,
-walk root missing) are fatal. `--strict` turns any skip into exit 2.
+failures (bad arguments, pool build, run error) are fatal — a missing walk
+root surfaces as walk errors, not a fatal (amended 2026-10-06 to match
+shipped behavior and fsdedup's own precedence). `--strict` turns any skip
+into exit 2.
 
 Report lines (all counter-based, dry-run uses "would" phrasing):
 
