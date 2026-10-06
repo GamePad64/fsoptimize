@@ -1,0 +1,167 @@
+//! Empirical per-device punch support probe (spec §3): does *this*
+//! filesystem actually implement `FALLOC_FL_PUNCH_HOLE`? The verdict comes
+//! from one real attempt, not from a filesystem-type allowlist — the same
+//! principle as fsdedup's capability probe, for the same reason (ZFS and
+//! others gain the ioctl without a change on our side).
+
+use std::collections::HashMap;
+use std::io;
+use std::os::linux::fs::MetadataExt;
+use std::path::Path;
+use std::sync::Mutex;
+
+use rustix::io::Errno;
+
+use crate::punch::punch_range;
+
+/// Per-device cache of probe verdicts. Only successful probes are cached:
+/// a failed probe is often specific to the directory (permissions), not to
+/// the whole device, and must not poison the device's entry — the error
+/// goes to the caller and lands in the regular skip accounting. Same shape
+/// and same reasoning as fsdedup's `CapsCache`.
+pub struct PunchSupport {
+    cache: Mutex<HashMap<u64, bool>>,
+    /// The probe itself, swappable so tests can count invocations.
+    probe: fn(&Path) -> io::Result<bool>,
+}
+
+impl PunchSupport {
+    pub fn new() -> Self {
+        Self {
+            cache: Mutex::new(HashMap::new()),
+            probe: probe_once,
+        }
+    }
+
+    /// Whether the filesystem holding `dir` supports punching holes. The
+    /// verdict is decided once per device: the first call creates a scratch
+    /// file in `dir` and punches it for real; later calls for the same
+    /// device are answered from the cache without touching the filesystem.
+    pub fn supported(&self, dir: &Path) -> io::Result<bool> {
+        let dev = std::fs::metadata(dir)?.st_dev();
+        if let Some(supported) = self.cache.lock().unwrap().get(&dev) {
+            return Ok(*supported);
+        }
+        // Probe without holding the lock: it creates a temp file and issues
+        // an ioctl, and another worker may be asking about a different
+        // device meanwhile. The race simply probes twice.
+        let supported = (self.probe)(dir)?;
+        self.cache.lock().unwrap().entry(dev).or_insert(supported);
+        Ok(supported)
+    }
+}
+
+impl Default for PunchSupport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One real probe: an unnamed scratch file in `dir`, one real punch across
+/// the whole file. The entry is unnamed (`tempfile_in` removes it right
+/// away), so nothing is left behind even on failure. The range spans 1 MiB
+/// so the punch stays block-aligned on any filesystem that has a block
+/// size dividing 1 MiB.
+fn probe_once(dir: &Path) -> io::Result<bool> {
+    const RANGE: u64 = 1 << 20;
+
+    let file = tempfile::tempfile_in(dir)?;
+    std::os::unix::fs::FileExt::write_all_at(&file, &[0u8; RANGE as usize], 0)?;
+    file.sync_all()?;
+
+    match punch_range(&file, 0, RANGE) {
+        Ok(()) => Ok(true),
+        // Only "this ioctl is not available here" counts as missing
+        // support. EINVAL is malformed arguments (misalignment, a zero
+        // length, a non-regular file), that is, our bug or a stat lie, not
+        // a filesystem property — swallowing it into `false` would quietly
+        // turn the tool into a no-op on a healthy fs (the fsdedup probe
+        // deliberately does the same for its ioctl).
+        Err(e)
+            if matches!(
+                Errno::from_io_error(&e),
+                Some(Errno::OPNOTSUPP | Errno::NOTTY)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use super::*;
+
+    fn test_dir() -> PathBuf {
+        std::env::var("FSPARSE_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    /// Probe invocations made through `counting_probe` in this process.
+    static PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Counts probe invocations; delegates to the real probe, whose
+    /// verdict (punch supported or not) is irrelevant to cache behavior.
+    fn counting_probe(dir: &Path) -> io::Result<bool> {
+        PROBE_CALLS.fetch_add(1, Relaxed);
+        probe_once(dir)
+    }
+
+    fn failing_probe(_dir: &Path) -> io::Result<bool> {
+        Err(io::Error::other("boom"))
+    }
+
+    fn prober(probe: fn(&Path) -> io::Result<bool>) -> PunchSupport {
+        PunchSupport {
+            cache: Mutex::new(HashMap::new()),
+            probe,
+        }
+    }
+
+    #[test]
+    fn second_call_is_served_from_the_cache() {
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let ps = prober(counting_probe);
+
+        let first = ps.supported(dir.path()).unwrap();
+        assert_eq!(PROBE_CALLS.load(Relaxed), 1, "the first call must probe");
+
+        let second = ps.supported(dir.path()).unwrap();
+        assert_eq!(second, first);
+        assert_eq!(
+            PROBE_CALLS.load(Relaxed),
+            1,
+            "the second call must not re-probe: the verdict is cached per device"
+        );
+    }
+
+    #[test]
+    fn probe_errors_are_not_cached() {
+        // An error is often specific to the directory (permissions), not to
+        // the whole device: it must propagate without poisoning the cache
+        // entry — the next call probes again.
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let mut ps = prober(failing_probe);
+        assert!(ps.supported(dir.path()).is_err());
+
+        ps.probe = probe_once;
+        assert!(
+            ps.supported(dir.path()).is_ok(),
+            "a failed probe must not have been cached for the device"
+        );
+    }
+
+    #[test]
+    fn probe_does_not_leave_files_behind() {
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let _ = PunchSupport::new().supported(dir.path()).unwrap();
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "the probe left debris behind: {left:?}");
+    }
+}

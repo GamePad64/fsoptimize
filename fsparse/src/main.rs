@@ -2,9 +2,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-mod cli;
-
-use cli::{Args, Config};
+use fsparse::cli::{Args, Config};
 
 fn main() -> ExitCode {
     let args = Args::parse();
