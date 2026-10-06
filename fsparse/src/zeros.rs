@@ -36,7 +36,11 @@ pub struct Runs {
 }
 
 impl Runs {
-    /// `block_size` must be positive: it is the alignment unit.
+    /// `block_size` must be positive: it is the alignment unit. Expect a
+    /// power of two — the probed filesystem block size, as fsdedup's
+    /// probe guarantees; the alignment arithmetic is only well-defined
+    /// where rounding an offset up stays in range, and a non-power-of-two
+    /// block size makes that harder to reason about near `u64::MAX`.
     pub fn new(block_size: u64, min_hole_size: u64) -> Self {
         assert!(block_size > 0, "block size must be positive");
         Self {
@@ -48,6 +52,11 @@ impl Runs {
     /// Plans the punchable runs from per-buffer zero-run fragments:
     /// merge abutting fragments, trim each run to its block-aligned
     /// interior, drop what is below the threshold.
+    ///
+    /// The fragments must all come from ONE extent — never pass fragments
+    /// spanning an extent gap. The merge treats a gap as if it were
+    /// abutting zero and would punch over whatever occupies it. Call this
+    /// once per extent, then batch the adjacent results at the file level.
     ///
     /// A `min_hole_size` of 0 (accepted by the config) means "any
     /// block-aligned interior is worth punching": the alignment is the
