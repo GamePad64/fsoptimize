@@ -399,8 +399,8 @@ without actually saving space. See
 takes a tree from any state to its optimal one: zero runs become holes, files
 are compressed under the filesystem's current properties, and identical content
 shares physical extents. It links `fsparse`, `fscompress`, and `fsdedup` — it is
-their composed form, not their wrapper: one walk, one shared hashfile, and phase
-transitions without re-walking or re-statting.
+their composed form, not their wrapper: one process, one shared hashfile, and
+phase transitions without re-executing or re-parsing anything.
 
 The order is the whole point, and it is fixed: **sparse, then compress, then
 dedup**.
@@ -474,11 +474,20 @@ run does not create it.
 
 `--hashfile` points both warm behaviors at one database: the sparse phase's
 unchanged-file cache and the dedup phase's anchor index coexist in it per the
-shared-database ownership rules. Keep it outside the tree you optimize — it is
-never walked (it is excluded by file identity, like fsparse's), but outside it
-stays clear of the churn entirely. With a warm hashfile, a second run is a
-near no-op: unchanged files are skipped by stat, already-compressed files are
-skipped by extent state, and already-shared extents are reported as such.
+shared-database ownership rules. Keep it outside the tree you optimize. The
+sparse phase excludes the hashfile from its own walk by file identity — a punch
+racing the database's writer would destroy pages — but the compress phase has
+no hashfile concept (its rewrite would happily swap the live SQLite file) and
+the dedup phase's walk has no exclusion either (it would hash the database into
+itself); outside the tree, no phase can touch it. With a warm hashfile, a
+second run is a near no-op: unchanged files are skipped by stat,
+already-compressed files are skipped by extent state, and already-shared
+extents are reported as such. One caveat, measured rather than hypothetical:
+on kernels whose rewritten files do not converge to already-compressed (this
+appliance is one — fscompress documents the quirk), a bare warm rerun's
+compress phase re-rewrites those files and breaks the sharing the previous
+dedup built; pass `--skip-shared` on warm reruns and the run is a true no-op
+with the sharing preserved.
 
 ### Building and testing fsoptimize
 
@@ -486,8 +495,8 @@ skipped by extent state, and already-shared extents are reported as such.
 
 Same conventions, `FSOPTIMIZE_`-prefixed: `FSOPTIMIZE_TEST_DIR` relocates the
 btrfs fixtures, `FSOPTIMIZE_ALLOW_NO_BTRFS` skips the live tests. The suite
-also honors the underlying tools' gates (`FSCOMPRESS_ALLOW_NO_COMPRESSION`,
-`FSPARSE_ALLOW_NO_PUNCH`) where an assertion would depend on them. See
+also honors `FSCOMPRESS_ALLOW_NO_COMPRESSION` where an assertion would depend
+on the kernel's compression classification. See
 `docs/superpowers/specs/2026-10-05-fsoptimize-design.md` for the design.
 
 ## Building and testing
