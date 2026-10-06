@@ -7,10 +7,12 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::os::linux::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+use fs_core::id::FileId;
 use fs_core::walk::{self, WalkEntry, WalkParams, WalkStream};
 use rayon::prelude::*;
 
@@ -118,6 +120,13 @@ pub struct Engine<'a> {
     /// A dry run passes `None`: it stamps nothing.
     pub epoch: Option<i64>,
     pub punch_support: &'a PunchSupport,
+    /// The hashfile's identities — the database file plus SQLite's
+    /// sidecars (`-wal`, `-shm`, `-journal`), where they exist (see
+    /// [`hashfile_ids`]). Never walked, even when they live inside the
+    /// tree: each holds punchable zero pages, and a punch racing the
+    /// database's writer would destroy pages. Matched by FileId — paths
+    /// are alias-unsafe. Empty when there is no hashfile.
+    pub hashfile_ids: Vec<FileId>,
     /// Byte-counter sink for the live progress display.
     pub progress: &'a dyn Progress,
     /// Worker threads for the walk (`-j/--jobs`).
@@ -146,6 +155,13 @@ pub fn run(engine: &Engine) -> io::Result<Summary> {
         (&mut stream).par_bridge().for_each(|entry: WalkEntry| {
             // Stop per file (spec §3): nothing new starts once the flag is up.
             if engine.stop.load(Relaxed) {
+                return;
+            }
+            // The hashfile itself — and its SQLite sidecars — are never
+            // processed, even when they live inside the tree. Not counted
+            // as a skip: they are not user files, and --strict must not
+            // fire for them.
+            if engine.hashfile_ids.contains(&entry.id) {
                 return;
             }
             match process_entry(engine, &block_sizes, &entry) {
@@ -188,22 +204,63 @@ fn build_pool(jobs: usize) -> io::Result<rayon::ThreadPool> {
         .map_err(io::Error::other)
 }
 
-/// One file: probe → block size → pipeline. `Err` = skip, with the reason.
+/// The identities of everything belonging to the hashfile: the database
+/// file plus SQLite's sidecars (`-wal`, `-shm`, `-journal`), where they
+/// exist. All of them are excluded from the walk — each holds punchable
+/// zero pages, and punching any part of a live database races its writer.
+/// Matched by FileId, never by path: paths are alias-unsafe.
+pub fn hashfile_ids(hashfile: &Path) -> Vec<FileId> {
+    ["", "-wal", "-shm", "-journal"]
+        .iter()
+        .filter_map(|suffix| {
+            let mut candidate = hashfile.as_os_str().to_os_string();
+            candidate.push(suffix);
+            let md = std::fs::metadata(Path::new(&candidate)).ok()?;
+            Some(FileId {
+                dev: md.st_dev(),
+                ino: md.st_ino(),
+            })
+        })
+        .collect()
+}
+
+/// One file: probe → block size → pipeline. `Err` = skip, with the reason;
+/// every skip logs why (`--strict` runs owe the user a diagnosis).
 fn process_entry(
     engine: &Engine,
     block_sizes: &Mutex<HashMap<u64, u64>>,
     entry: &WalkEntry,
 ) -> Result<FileOutcome, SkipReason> {
     let dir = probe_dir(&entry.path);
-    let supported = engine
-        .punch_support
-        .supported(&dir)
-        .map_err(|_| SkipReason::IoError)?;
+    let supported = match engine.punch_support.supported(&dir) {
+        Ok(supported) => supported,
+        Err(e) => {
+            tracing::warn!(
+                path = %entry.path.display(),
+                error = %e,
+                "support probe failed; skipping"
+            );
+            return Err(SkipReason::IoError);
+        }
+    };
     if !supported {
+        tracing::warn!(
+            path = %entry.path.display(),
+            "filesystem does not support punch-hole; skipping"
+        );
         return Err(SkipReason::UnsupportedFs);
     }
-    let block_size =
-        block_size_for(entry.id.dev, &dir, block_sizes).map_err(|_| SkipReason::IoError)?;
+    let block_size = match block_size_for(entry.id.dev, &dir, block_sizes) {
+        Ok(block_size) => block_size,
+        Err(e) => {
+            tracing::warn!(
+                path = %entry.path.display(),
+                error = %e,
+                "cannot resolve the filesystem block size; skipping"
+            );
+            return Err(SkipReason::IoError);
+        }
+    };
 
     let ctx = Ctx {
         punch: RealPunch,
@@ -211,12 +268,20 @@ fn process_entry(
         min_hole_size: engine.min_hole_size.unwrap_or(block_size),
         dry_run: engine.dry_run,
     };
-    // A dry run passes no epoch (nothing is stamped), but the cache is
-    // still consulted: warm files honestly report nothing-to-punch. The
-    // placeholder epoch is never written — every cache write in the
-    // pipeline is gated on `!dry_run`.
-    let cache = engine.cache.map(|c| (c, engine.epoch.unwrap_or(0)));
-    process::process_file(&ctx, &entry.path, cache).map_err(|_| SkipReason::IoError)
+    // The epoch travels as-is: `None` under a dry run (nothing is stamped)
+    // and every cache write in the pipeline requires both halves present.
+    // No placeholder, or a mistake could stamp a fake epoch.
+    match process::process_file(&ctx, &entry.path, engine.cache, engine.epoch) {
+        Ok(outcome) => Ok(outcome),
+        Err(e) => {
+            tracing::warn!(
+                path = %entry.path.display(),
+                error = %e,
+                "processing failed; skipping"
+            );
+            Err(SkipReason::IoError)
+        }
+    }
 }
 
 /// The directory a device probe can create its scratch file in: the file's
@@ -321,6 +386,7 @@ mod tests {
             cache: None,
             epoch: None,
             punch_support: &punch,
+            hashfile_ids: Vec::new(),
             progress: &(),
             jobs: 2,
             stop: stop_flag(false),
@@ -359,6 +425,7 @@ mod tests {
             cache: None,
             epoch: None,
             punch_support: &punch,
+            hashfile_ids: Vec::new(),
             progress: &(),
             jobs: 2,
             stop: stop_flag(false),
@@ -393,6 +460,7 @@ mod tests {
             cache: None,
             epoch: None,
             punch_support: &punch,
+            hashfile_ids: Vec::new(),
             progress: &(),
             jobs: 2,
             stop: stop_flag(true),
@@ -427,6 +495,7 @@ mod tests {
             cache: None,
             epoch: None,
             punch_support: &punch,
+            hashfile_ids: Vec::new(),
             progress: &(),
             jobs: 2,
             stop: stop_flag(false),
@@ -465,6 +534,7 @@ mod tests {
             cache: Some(&cache),
             epoch: Some(epoch1),
             punch_support: &punch,
+            hashfile_ids: Vec::new(),
             progress: &(),
             jobs: 2,
             stop: stop_flag(false),
@@ -483,6 +553,7 @@ mod tests {
             cache: Some(&cache),
             epoch: Some(epoch2),
             punch_support: &punch,
+            hashfile_ids: Vec::new(),
             progress: &(),
             jobs: 2,
             stop: stop_flag(false),
@@ -526,6 +597,7 @@ mod tests {
             cache: Some(&cache),
             epoch: Some(e2),
             punch_support: &punch,
+            hashfile_ids: Vec::new(),
             progress: &(),
             jobs: 2,
             stop: stop_flag(true),
@@ -548,6 +620,7 @@ mod tests {
             cache: Some(&cache),
             epoch: Some(e3),
             punch_support: &punch,
+            hashfile_ids: Vec::new(),
             progress: &(),
             jobs: 2,
             stop: stop_flag(false),
@@ -604,6 +677,7 @@ mod tests {
             cache: Some(&cache),
             epoch: Some(e1 + 1), // the shape the old main() handed over
             punch_support: &punch,
+            hashfile_ids: Vec::new(),
             progress: &(),
             jobs: 2,
             stop: stop_flag(false),
@@ -659,6 +733,7 @@ mod tests {
             cache: Some(&cache),
             epoch: None, // a dry run never bumps the epoch
             punch_support: &punch,
+            hashfile_ids: Vec::new(),
             progress: &(),
             jobs: 2,
             stop: stop_flag(false),
@@ -713,6 +788,7 @@ mod tests {
             cache: None,
             epoch: None,
             punch_support: &unsupported,
+            hashfile_ids: Vec::new(),
             progress: &(),
             jobs: 2,
             stop: stop_flag(false),
@@ -746,6 +822,7 @@ mod tests {
             cache: None,
             epoch: None,
             punch_support: &punch,
+            hashfile_ids: Vec::new(),
             progress: &progress,
             jobs: 2,
             stop: stop_flag(false),
@@ -772,5 +849,99 @@ mod tests {
             1,
             "a zero --jobs clamps to one worker, not a pool that never runs"
         );
+    }
+
+    #[test]
+    fn the_hashfile_inside_the_tree_is_never_walked() {
+        // The hashfile may live INSIDE the walked tree — it is a file like
+        // any other there. Its freelist/tail zero pages are punch bait, a
+        // punch racing dedup's writer would destroy pages (fsdedup spec
+        // §11.1), and the epoch bump touches the DB before the walk stats
+        // it — punching it would also set up a guaranteed stat-mismatch
+        // re-read loop. The database's SQLite sidecars (-wal, -shm) live
+        // beside it and are excluded with it. Excluded by FileId
+        // (dev, ino), never by path: paths are alias-unsafe.
+        if skip_if_punch_not_allowed("the_hashfile_inside_the_tree_is_never_walked") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let hash_path = tree.join("h.db");
+        let cache = Cache::open(&hash_path).unwrap();
+        let e1 = cache.next_epoch().unwrap();
+        let outside = FileId {
+            dev: 7,
+            ino: 424242,
+        };
+        cache.record(outside, "/elsewhere", 1, 1, e1).unwrap();
+
+        let (path, data) = one_hole_file(&tree, "a");
+        let punch = PunchSupport::new();
+        let ids = hashfile_ids(&hash_path);
+        assert!(
+            ids.len() >= 2,
+            "the fixture expects the sidecars to exist beside the database"
+        );
+        let db_id = ids[0];
+        let blocks_before = std::fs::metadata(&hash_path).unwrap().st_blocks();
+
+        let engine = Engine {
+            paths: std::slice::from_ref(&tree),
+            excludes: &[],
+            one_file_system: false,
+            min_hole_size: Some(4096),
+            dry_run: false,
+            cache: Some(&cache),
+            epoch: Some(e1),
+            punch_support: &punch,
+            hashfile_ids: ids,
+            progress: &(),
+            jobs: 2,
+            stop: stop_flag(false),
+        };
+        let summary = run(&engine).expect("the run succeeds");
+
+        assert_eq!(
+            summary.processed, 1,
+            "only the tree file is processed; the hashfile and its sidecars are never walked"
+        );
+        assert_eq!(summary.holes, 1);
+        assert_eq!(
+            summary.skipped(),
+            0,
+            "the exclusion is not a skip: --strict must not fire for the hashfile"
+        );
+        assert_eq!(
+            std::fs::metadata(&hash_path).unwrap().st_blocks(),
+            blocks_before,
+            "the hashfile loses no blocks to punching"
+        );
+        let conn = cache.db().pub_conn();
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok", "the database must come out untouched");
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sparse_seen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            rows, 2,
+            "exactly the fixture row and the processed tree file are recorded"
+        );
+        let hashfile_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sparse_seen s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE f.dev = ?1 AND f.ino = ?2",
+                [db_id.dev as i64, db_id.ino as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            hashfile_rows, 0,
+            "no cache row is ever recorded for the hashfile itself"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), data, "content unchanged");
     }
 }

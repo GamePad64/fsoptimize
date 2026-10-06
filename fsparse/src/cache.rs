@@ -66,6 +66,31 @@ impl Cache {
         &self.db
     }
 
+    /// Whether a dry run may consult this hashfile. Opening a cache for
+    /// real writes — `Db::open` sets WAL on the database and the schema
+    /// guard DROPs/reCREATEs `sparse_seen` on a version mismatch — so a
+    /// dry run, which must not write at all, may only consult a hashfile
+    /// already verifiably at fsparse's schema. The check is read-only; a
+    /// file that cannot be read as our database (missing, garbage, a
+    /// foreign schema, a hot WAL a read-only connection cannot join)
+    /// answers false, and the run goes on cacheless.
+    pub fn dry_run_usable(path: &Path) -> bool {
+        let conn = match rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            Ok(conn) => conn,
+            Err(_) => return false,
+        };
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = 'sparse.schema_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .map(|v| v == SCHEMA_VERSION)
+        .unwrap_or(false)
+    }
+
     /// This run's epoch: one bump per run, stamped into every record.
     /// `purge_stale` uses it to forget files that left the walk scope.
     pub fn next_epoch(&self) -> rusqlite::Result<i64> {
@@ -159,6 +184,39 @@ mod tests {
 
     fn fid(ino: u64) -> FileId {
         FileId { dev: 1, ino }
+    }
+
+    #[test]
+    fn a_dry_run_may_only_use_a_hashfile_already_at_our_schema() {
+        // A dry run must not write. Db::open sets WAL on the database and
+        // the schema guard DROPs/reCREATEs sparse_seen on a mismatch — so
+        // a hashfile that is not verifiably already at fsparse's schema
+        // means cacheless for a dry run (Task 5 re-review routing).
+        let dir = tempfile::tempdir().unwrap();
+
+        // A dedup-created hashfile: fs-core migrations only — no
+        // sparse.schema_version stamped yet.
+        let dedup_path = dir.path().join("dedup.db");
+        let _dedup = fs_core::db::Db::open(&dedup_path).unwrap();
+        assert!(
+            !Cache::dry_run_usable(&dedup_path),
+            "no sparse.schema_version: opening it would run the schema guard, i.e. write"
+        );
+
+        // After fsparse opened it once, the version is stamped and a dry
+        // run may consult it.
+        let cache = Cache::open(&dedup_path).unwrap();
+        cache.next_epoch().unwrap();
+        assert!(Cache::dry_run_usable(&dedup_path));
+
+        // Not a database at all.
+        let garbage = dir.path().join("garbage.db");
+        std::fs::write(&garbage, b"not a database").unwrap();
+        assert!(!Cache::dry_run_usable(&garbage));
+
+        // Missing file (covered again by main's own guard, but the probe
+        // must answer false, not error).
+        assert!(!Cache::dry_run_usable(&dir.path().join("absent.db")));
     }
 
     #[test]

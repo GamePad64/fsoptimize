@@ -69,10 +69,13 @@ fn run(cfg: &Config) -> std::io::Result<ExitCode> {
     // The cache of a dry run is consult-read-only: warm files count as
     // "already processed, nothing to punch", but nothing is written — no
     // epoch bump, no freshen, no record, no purge (the pipeline and the
-    // engine gate those on dry_run). A hashfile that does not exist yet is
-    // not created by a dry run: there would be nothing to consult anyway.
+    // engine gate those on dry_run). Opening a cache writes — Db::open
+    // sets WAL and the schema guard rebuilds the table on a mismatch —
+    // so a dry run consults only hashfiles already verifiably at
+    // fsparse's schema (the probe is read-only and covers the
+    // missing-file case) and runs cacheless otherwise.
     let cache = match &cfg.hashfile {
-        Some(p) if cfg.dry_run && !p.exists() => None,
+        Some(p) if cfg.dry_run && !Cache::dry_run_usable(p) => None,
         Some(p) => Some(Cache::open(p).map_err(io::Error::other)?),
         None => None,
     };
@@ -83,6 +86,17 @@ fn run(cfg: &Config) -> std::io::Result<ExitCode> {
         (Some(c), false) => Some(c.next_epoch().map_err(io::Error::other)?),
         _ => None,
     };
+    // The hashfile itself — and its SQLite sidecars — are never walked,
+    // even when they live inside the walked tree: their freelist/tail
+    // zero pages are punch bait, and a punch racing the database's writer
+    // would destroy pages. Excluded by FileId — paths are alias-unsafe.
+    // Resolved after the cache open, which is what creates the file on a
+    // first run.
+    let hashfile_ids = cfg
+        .hashfile
+        .as_deref()
+        .map(fsparse::run::hashfile_ids)
+        .unwrap_or_default();
     let punch_support = PunchSupport::new();
 
     // Progress (spec §4): a byte counter on a spinner — the walk streams,
@@ -112,6 +126,7 @@ fn run(cfg: &Config) -> std::io::Result<ExitCode> {
         cache: cache.as_ref(),
         epoch,
         punch_support: &punch_support,
+        hashfile_ids,
         progress,
         jobs: cfg.jobs,
         stop: Arc::clone(&stop),

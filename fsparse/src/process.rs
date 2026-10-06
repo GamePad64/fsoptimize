@@ -80,11 +80,15 @@ pub fn batch_adjacent(runs: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// Processes one file. With a cache, a file unchanged since its last
 /// processing is skipped unread; otherwise the data extents are scanned,
 /// the planned runs are punched (unless `dry_run`), and the result is
-/// recorded.
+/// recorded. The epoch travels as an `Option`: a dry run carries none
+/// (it records nothing), and every cache write requires both the cache
+/// and an epoch to be present — there is no placeholder value that could
+/// stamp a fake epoch into a row.
 pub fn process_file<P: Punch>(
     ctx: &Ctx<P>,
     path: &Path,
-    cache: Option<(&Cache, i64)>,
+    cache: Option<&Cache>,
+    epoch: Option<i64>,
 ) -> io::Result<FileOutcome> {
     // The cache decision comes first and needs no descriptor at all: a
     // warm-but-write-unprivileged file must report a warm skip, not an
@@ -98,16 +102,19 @@ pub fn process_file<P: Punch>(
     let mtime_ns = md.st_mtime_nsec();
     let path_str = path.to_string_lossy().into_owned();
 
-    if let Some((cache, epoch)) = cache {
+    if let Some(cache) = cache {
         if cache.check(id, size, mtime_ns).map_err(io::Error::other)? == Verdict::Warm {
             // Unchanged since it was last processed. Freshen the row's
             // epoch so this run's purge does not forget a file the walk
-            // still sees — but only in a run that writes: a dry run
-            // records nothing (Task 4 re-review routing).
+            // still sees — but only in a run that both writes and carries
+            // an epoch: a dry run records nothing (Task 4 re-review
+            // routing).
             if !ctx.dry_run {
-                cache
-                    .record(id, &path_str, size, mtime_ns, epoch)
-                    .map_err(io::Error::other)?;
+                if let Some(epoch) = epoch {
+                    cache
+                        .record(id, &path_str, size, mtime_ns, epoch)
+                        .map_err(io::Error::other)?;
+                }
             }
             return Ok(FileOutcome {
                 warm: true,
@@ -168,7 +175,7 @@ pub fn process_file<P: Punch>(
         for &(off, len) in &batches {
             ctx.punch.punch(&file, off, len)?;
         }
-        if let Some((cache, epoch)) = cache {
+        if let (Some(cache), Some(epoch)) = (cache, epoch) {
             // Only a fully processed file is recorded; a dry run records
             // nothing. The stat is taken AGAIN — from the fd — after the
             // punches: punching updates mtime, and the cache must remember
@@ -269,7 +276,7 @@ mod tests {
             },
             false,
         );
-        let outcome = process_file(&ctx, &path, None).expect("the pipeline succeeds");
+        let outcome = process_file(&ctx, &path, None, None).expect("the pipeline succeeds");
 
         assert_eq!(outcome.runs, 2, "two separated runs, two punch calls");
         assert_eq!(outcome.bytes_released, 256 * KIB);
@@ -296,7 +303,7 @@ mod tests {
         let (path, data) = two_hole_file(dir.path());
         let before = allocated(&path);
 
-        let outcome = process_file(&ctx(RealPunch, false), &path, None).unwrap();
+        let outcome = process_file(&ctx(RealPunch, false), &path, None, None).unwrap();
 
         assert_eq!(outcome.runs, 2);
         assert_eq!(
@@ -327,7 +334,7 @@ mod tests {
             },
             true,
         );
-        let outcome = process_file(&ctx, &path, None).unwrap();
+        let outcome = process_file(&ctx, &path, None, None).unwrap();
 
         assert_eq!(outcome.runs, 2, "counts what would be punched");
         assert_eq!(outcome.bytes_released, 256 * KIB);
@@ -347,7 +354,7 @@ mod tests {
         let dir = tempfile::tempdir_in(test_dir()).unwrap();
         let (path, data) = two_hole_file(dir.path());
 
-        let first = process_file(&ctx(RealPunch, false), &path, None).unwrap();
+        let first = process_file(&ctx(RealPunch, false), &path, None, None).unwrap();
         assert_eq!(first.runs, 2);
 
         // Natural idempotency: the former zero ranges are holes now, so
@@ -359,7 +366,7 @@ mod tests {
             },
             false,
         );
-        let second = process_file(&ctx, &path, None).unwrap();
+        let second = process_file(&ctx, &path, None, None).unwrap();
 
         assert_eq!(second.runs, 0, "nothing left to punch");
         assert!(ctx.punch.calls.lock().unwrap().is_empty());
@@ -381,7 +388,7 @@ mod tests {
         let cache = Cache::open(&dir.path().join("h.db")).unwrap();
         let epoch = cache.next_epoch().unwrap();
 
-        let first = process_file(&ctx(RealPunch, false), &path, Some((&cache, epoch))).unwrap();
+        let first = process_file(&ctx(RealPunch, false), &path, Some(&cache), Some(epoch)).unwrap();
         assert_eq!(first.runs, 2, "the first run really punches");
 
         let epoch2 = cache.next_epoch().unwrap();
@@ -391,7 +398,8 @@ mod tests {
             },
             false,
         );
-        let second = process_file(&ctx, &path, Some((&cache, epoch2))).expect("the cache answers");
+        let second =
+            process_file(&ctx, &path, Some(&cache), Some(epoch2)).expect("the cache answers");
 
         assert!(second.warm, "unchanged stat -> warm skip");
         assert_eq!(second.bytes_read, 0, "a warm skip reads nothing");
@@ -414,7 +422,7 @@ mod tests {
         let epoch = cache.next_epoch().unwrap();
 
         let ctx = ctx(RealPunch, true);
-        let outcome = process_file(&ctx, &path, Some((&cache, epoch))).unwrap();
+        let outcome = process_file(&ctx, &path, Some(&cache), Some(epoch)).unwrap();
 
         assert_eq!(outcome.runs, 2, "counts what would be punched");
         let md = std::fs::metadata(&path).unwrap();
@@ -447,7 +455,7 @@ mod tests {
         let epoch = cache.next_epoch().unwrap();
 
         // First, a real run records the file.
-        let first = process_file(&ctx(RealPunch, false), &path, Some((&cache, epoch))).unwrap();
+        let first = process_file(&ctx(RealPunch, false), &path, Some(&cache), Some(epoch)).unwrap();
         assert_eq!(first.runs, 2);
 
         // If we can still write it (root ignores permissions), this test
@@ -460,7 +468,7 @@ mod tests {
             .unwrap();
 
         let ctx = ctx(RealPunch, false);
-        let second = process_file(&ctx, &path, Some((&cache, epoch)))
+        let second = process_file(&ctx, &path, Some(&cache), Some(epoch))
             .expect("a warm skip must not require opening the file for writing");
         assert!(second.warm);
         assert_eq!(second.bytes_read, 0);
@@ -475,11 +483,11 @@ mod tests {
         let (path, _data) = two_hole_file(dir.path());
         let cache = Cache::open(&dir.path().join("h.db")).unwrap();
         let epoch1 = cache.next_epoch().unwrap();
-        process_file(&ctx(RealPunch, false), &path, Some((&cache, epoch1))).unwrap();
+        process_file(&ctx(RealPunch, false), &path, Some(&cache), Some(epoch1)).unwrap();
 
         let epoch2 = cache.next_epoch().unwrap();
         let ctx = ctx(RealPunch, true);
-        let outcome = process_file(&ctx, &path, Some((&cache, epoch2))).unwrap();
+        let outcome = process_file(&ctx, &path, Some(&cache), Some(epoch2)).unwrap();
         assert!(outcome.warm);
 
         let conn = cache.db().pub_conn();
