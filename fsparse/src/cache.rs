@@ -4,8 +4,12 @@
 //! Ownership: fsparse owns exactly one table (`sparse_seen`) and its
 //! `sparse.*` meta keys. `sparse_seen` carries fsparse's OWN stat — the
 //! shared `files` row belongs to the dedup tool's contract, and fsparse
-//! must not mask it. A dedup-side purge may cascade our rows away — an
-//! accepted degradation to re-read, never to wrongness.
+//! must not mask it. When dedup purges a `files` row — including an
+//! identity row that fsparse itself created for a file dedup never saw
+//! (such a row sits at the DEFAULT `last_seen_run = 0`, so dedup's very
+//! next end-of-run purge reaps it) — the FK cascade takes our cache row
+//! with it. That is an accepted degradation to re-read, never to
+//! wrongness.
 
 use std::path::Path;
 use std::sync::Arc;

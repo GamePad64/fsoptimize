@@ -86,13 +86,10 @@ pub fn process_file<P: Punch>(
     path: &Path,
     cache: Option<(&Cache, i64)>,
 ) -> io::Result<FileOutcome> {
-    let backend = LinuxBackend;
-    let file = backend.open_rw(path)?;
-
-    // The held fd's own stat, not a path lookup: if the file was renamed
-    // between walk and processing, the stat must describe the inode we
-    // are actually holding.
-    let md = file.metadata()?;
+    // The cache decision comes first and needs no descriptor at all: a
+    // warm-but-write-unprivileged file must report a warm skip, not an
+    // io-error from open_rw (Task 4 re-review routing).
+    let md = std::fs::metadata(path)?;
     let id = FileId {
         dev: md.st_dev(),
         ino: md.st_ino(),
@@ -103,18 +100,34 @@ pub fn process_file<P: Punch>(
 
     if let Some((cache, epoch)) = cache {
         if cache.check(id, size, mtime_ns).map_err(io::Error::other)? == Verdict::Warm {
-            // Unchanged since it was last processed: freshen the row's
+            // Unchanged since it was last processed. Freshen the row's
             // epoch so this run's purge does not forget a file the walk
-            // still sees — without reading a byte.
-            cache
-                .record(id, &path_str, size, mtime_ns, epoch)
-                .map_err(io::Error::other)?;
+            // still sees — but only in a run that writes: a dry run
+            // records nothing (Task 4 re-review routing).
+            if !ctx.dry_run {
+                cache
+                    .record(id, &path_str, size, mtime_ns, epoch)
+                    .map_err(io::Error::other)?;
+            }
             return Ok(FileOutcome {
                 warm: true,
                 ..FileOutcome::default()
             });
         }
     }
+
+    let backend = LinuxBackend;
+    let file = backend.open_rw(path)?;
+
+    // From here the held fd's own stat is authoritative — if the file was
+    // renamed between walk and processing, the identity must describe the
+    // inode we are actually holding. (The stat for the record is taken
+    // again after the punches.)
+    let md = file.metadata()?;
+    let id = FileId {
+        dev: md.st_dev(),
+        ino: md.st_ino(),
+    };
 
     // Plan per extent: fragments of one extent must never be merged with
     // another's — between two extents there can be real data the planner
@@ -422,6 +435,58 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 0, "a dry run must not even create the identity row");
+    }
+
+    #[test]
+    fn warm_skip_does_not_need_write_access() {
+        // The cache decision precedes open_rw: a file the user cannot
+        // write is still a warm skip, not an io-error.
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let (path, data) = two_hole_file(dir.path());
+        let cache = Cache::open(&dir.path().join("h.db")).unwrap();
+        let epoch = cache.next_epoch().unwrap();
+
+        // First, a real run records the file.
+        let first = process_file(&ctx(RealPunch, false), &path, Some((&cache, epoch))).unwrap();
+        assert_eq!(first.runs, 2);
+
+        // If we can still write it (root ignores permissions), this test
+        // cannot prove anything — bow out.
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            eprintln!("skip: warm_skip_does_not_need_write_access (running as root)");
+            return;
+        }
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o444))
+            .unwrap();
+
+        let ctx = ctx(RealPunch, false);
+        let second = process_file(&ctx, &path, Some((&cache, epoch)))
+            .expect("a warm skip must not require opening the file for writing");
+        assert!(second.warm);
+        assert_eq!(second.bytes_read, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), data, "content unchanged");
+    }
+
+    #[test]
+    fn dry_run_does_not_freshen_the_cache() {
+        // A dry run records nothing — including the warm-skip epoch
+        // freshen (Task 4 re-review routing).
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let (path, _data) = two_hole_file(dir.path());
+        let cache = Cache::open(&dir.path().join("h.db")).unwrap();
+        let epoch1 = cache.next_epoch().unwrap();
+        process_file(&ctx(RealPunch, false), &path, Some((&cache, epoch1))).unwrap();
+
+        let epoch2 = cache.next_epoch().unwrap();
+        let ctx = ctx(RealPunch, true);
+        let outcome = process_file(&ctx, &path, Some((&cache, epoch2))).unwrap();
+        assert!(outcome.warm);
+
+        let conn = cache.db().pub_conn();
+        let stamped: i64 = conn
+            .query_row("SELECT epoch FROM sparse_seen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stamped, epoch1, "a dry run must not rewrite the epoch");
     }
 
     #[test]

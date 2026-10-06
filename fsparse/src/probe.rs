@@ -33,6 +33,17 @@ impl PunchSupport {
         }
     }
 
+    /// A `PunchSupport` with the probe swapped — the test seam, same shape
+    /// as the pipeline's `Punch` trait: tests inject a stub verdict to pin
+    /// the skip accounting without needing a real unsupported filesystem.
+    #[cfg(test)]
+    pub(crate) fn with_probe(probe: fn(&Path) -> io::Result<bool>) -> Self {
+        Self {
+            cache: Mutex::new(HashMap::new()),
+            probe,
+        }
+    }
+
     /// Whether the filesystem holding `dir` supports punching holes. The
     /// verdict is decided once per device: the first call creates a scratch
     /// file in `dir` and punches it for real; later calls for the same
@@ -118,10 +129,7 @@ mod tests {
     }
 
     fn prober(probe: fn(&Path) -> io::Result<bool>) -> PunchSupport {
-        PunchSupport {
-            cache: Mutex::new(HashMap::new()),
-            probe,
-        }
+        PunchSupport::with_probe(probe)
     }
 
     #[test]
