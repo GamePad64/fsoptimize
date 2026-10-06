@@ -3,6 +3,7 @@ pub mod index;
 pub mod match_sql;
 pub mod pipeline;
 pub mod report;
+pub mod setup;
 pub mod stage;
 pub mod types;
 pub mod walk_filter;

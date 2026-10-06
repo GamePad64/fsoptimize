@@ -1,24 +1,18 @@
-use std::collections::HashMap;
-use std::os::linux::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
-use dashmap::DashMap;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use fs_core::db::{Db, DbWriter, Write};
 use fs_core::fs::linux::LinuxBackend;
-use fs_core::fs::probe::probe;
-use fs_core::fs::Capabilities;
 use fs_core::walk::{self, WalkParams};
-use fsdedup::config::{parse_size, Config, ConfigError};
-use fsdedup::index::sqlite::{PendingClaim, SqliteIndex};
-use fsdedup::pipeline::{self, CapsCache, Modes, Stores};
+use fsdedup::config::{parse_size, Config};
+use fsdedup::pipeline::{self, Modes, Stores};
 use fsdedup::report::{format_bytes, Progress, Stats};
+use fsdedup::setup::{self, StoresBundle};
 
 #[derive(Parser)]
 #[command(
@@ -148,19 +142,7 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
 
     let block_size = parse_size(&args.block_size).map_err(anyhow::Error::msg)?;
 
-    // The hashfile: the given path, or a temporary one that is deleted at
-    // exit (one-shot behavior). `_keep` must live to the end of `scan` —
-    // dropping it deletes the database under the run.
-    let (_keep, db_path): (Option<tempfile::NamedTempFile>, PathBuf) = match &args.hashfile {
-        Some(p) => (None, p.clone()),
-        None => {
-            let f = tempfile::NamedTempFile::new().context("cannot create a temporary hashfile")?;
-            let p = f.path().to_path_buf();
-            (Some(f), p)
-        }
-    };
-
-    let mut cfg = Config {
+    let cfg = Config {
         roots: args.paths.clone(),
         dry_run: args.dry_run,
         jobs: args.jobs.unwrap_or_else(default_jobs),
@@ -177,67 +159,20 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
         dedupe_only: args.dedupe_only,
     };
 
-    let db = Arc::new(
-        Db::open(&db_path)
-            .with_context(|| format!("cannot open the hashfile database {}", db_path.display()))?,
-    );
-
-    // Dedupe-only takes its inventory from the database, not the command
-    // line: populate the roots before validation, so an empty set there can
-    // only mean "the hashfile holds no files" — remapped into exactly that
-    // message below, instead of "no paths given".
-    if cfg.dedupe_only {
-        cfg.roots = db
-            .paths()
-            .context("cannot read the scanned files from the hashfile")?
-            .into_iter()
-            .map(PathBuf::from)
-            .collect();
-    }
-
-    cfg.validate().map_err(|e| {
-        if e == ConfigError::NoRoots && cfg.dedupe_only {
-            anyhow::anyhow!("the hashfile contains no scanned files; nothing to deduplicate")
-        } else {
-            e.into()
-        }
-    })?;
-
-    // Parameter memory (spec §6): committed anchors mean something only
-    // under the parameters and scope that produced them. The first run
-    // stores the fingerprint; every later run must repeat it, or delete the
-    // hashfile and rebuild. Dedupe-only skips the check: its roots were read
-    // back from this very database, and its parameters were checked by the
-    // scan run that filled it.
-    if !cfg.dedupe_only {
-        let fp = cfg.params_fingerprint();
-        match db
-            .get_meta("dedup.params")
-            .context("cannot read dedup.params from the hashfile")?
-        {
-            None => db
-                .set_meta("dedup.params", &fp)
-                .context("cannot store dedup.params in the hashfile")?,
-            Some(stored) if stored != fp => bail!(
-                "the hashfile {} was built with different parameters (meta key \
-                 dedup.params: stored {stored}, this run {fp}); delete the hashfile \
-                 to rebuild it",
-                db_path.display()
-            ),
-            Some(_) => {}
-        }
-    }
-
-    // Dedupe-only skips the probe: it hashes nothing, so the filesystem's
-    // block size is irrelevant, and its files' devices are probed lazily
-    // inside the conveyor (see `CapsCache`).
-    let caps = if cfg.dedupe_only {
-        None
-    } else {
-        let caps = probe_all(&cfg.roots)?;
-        cfg.validate_against_fs(caps.block_size)?;
-        Some(caps)
-    };
+    // The hashfile and everything the conveyor needs: database, roots,
+    // validation, fingerprint, epoch, pending window, writer, index,
+    // capabilities. The bundle must live to the end of `scan` — dropping
+    // it deletes a temporary hashfile under the run.
+    let bundle = setup::from_hashfile(args.hashfile.as_deref(), &cfg, cfg.dry_run)?;
+    let StoresBundle {
+        db,
+        writer,
+        index,
+        caps_cache,
+        epoch,
+        roots,
+        ..
+    } = bundle;
 
     // Прерывание безопасно в любой момент: файловая система консистентна
     // после каждого вызова ядра, поэтому достаточно взвести флаг — конвейер
@@ -276,53 +211,9 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
     // intermediate vector. `run` gets `&mut stream` (an Iterator), so the
     // stream — and its walk statistics — stay alive here for the report.
     // (Dedupe-only ignores the stream inside `run`: its inventory comes
-    // from the database.)
-    let mut stream = walk::WalkStream::new(&cfg.roots, &wp);
-
-    // Spec §5 ties the run-epoch bump to the walk: dedupe-only walks
-    // nothing, so it reuses the stored epoch. Nothing is stamped with it in
-    // this mode — stamping happens in the walk filter and the hashing stage
-    // — and nothing may be purged for not having been seen.
-    let epoch = if cfg.dedupe_only {
-        db.get_meta("dedup.run_epoch")
-            .context("cannot read the run epoch from the hashfile")?
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
-    } else {
-        db.run_epoch_bump().context("cannot stamp the run epoch")?
-    };
-
-    // The pinned eviction closure (Task 5): as each batch commits, every
-    // Anchor hash it contains leaves the pending window — strictly after
-    // the commit landed, never before.
-    let pending: Arc<DashMap<u64, PendingClaim>> = Arc::new(DashMap::new());
-    let pending_for_writer = Arc::clone(&pending);
-    let writer = DbWriter::spawn(
-        Arc::clone(&db),
-        Box::new(move |batch: &[Write]| {
-            for msg in batch {
-                if let Write::Anchor { hash, .. } = msg {
-                    pending_for_writer.remove(hash);
-                }
-            }
-        }),
-    );
-    let index = SqliteIndex::new(Arc::clone(&db), Arc::clone(&writer), pending)
-        .context("cannot open the anchor index")?;
-
-    // The roots are probed already (scan runs): seed their devices so the
-    // dedup stage does not re-probe them. Other devices (a file that crossed
-    // a filesystem boundary, or every file of a dedupe-only run) are probed
-    // lazily inside the conveyor.
-    let mut seeded = HashMap::new();
-    if let Some(caps) = caps {
-        for root in &cfg.roots {
-            if let Ok(md) = std::fs::metadata(root) {
-                seeded.insert(md.st_dev(), caps);
-            }
-        }
-    }
-    let caps_cache = Arc::new(CapsCache::new(seeded));
+    // from the database. Its roots are the bundle's, read back from the
+    // hashfile.)
+    let mut stream = walk::WalkStream::new(&roots, &wp);
 
     let stats = Stats::new();
     let backend = LinuxBackend;
@@ -394,58 +285,4 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::from(2));
     }
     Ok(ExitCode::SUCCESS)
-}
-
-/// Каталог, который стоит пробовать возможностями ФС для данного корня.
-///
-/// `probe` создаёт временный файл через `tempfile_in`, а это требует
-/// каталога. Корень-файл (`fsdedup scan a.bin b.bin`) сам каталогом не
-/// является, поэтому пробуем его родителя. Голое имя файла без явного
-/// каталога (`a.bin`) даёт `parent() == Some("")` — пустой путь, который
-/// `tempfile_in` не примет, поэтому такой случай тоже сводим к текущему
-/// каталогу.
-fn probe_dir(root: &Path) -> PathBuf {
-    if root.is_dir() {
-        return root.to_path_buf();
-    }
-    match root.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    }
-}
-
-/// Пробует каждый корень и требует, чтобы все они лежали на ФС с дедупом
-/// и одинаковым размером блока.
-fn probe_all(roots: &[PathBuf]) -> anyhow::Result<Capabilities> {
-    let mut acc: Option<Capabilities> = None;
-    for root in roots {
-        // `probe_dir` treats "not a directory" as "must be a file" and falls
-        // back to the parent — which also succeeds for a root that does not
-        // exist at all, since a missing path isn't a directory either. Reject
-        // that case up front, before `probe_dir` gets a chance to paper over
-        // it against the parent. `symlink_metadata` rather than `metadata` so
-        // a dangling symlink is caught here too, instead of silently
-        // resolving to "does not exist" deeper in the walk.
-        std::fs::symlink_metadata(root)
-            .with_context(|| format!("cannot access {}", root.display()))?;
-        let c = probe(&probe_dir(root))
-            .with_context(|| format!("capability probe failed for {}", root.display()))?;
-        if !c.dedup {
-            bail!(
-                "{} is on a filesystem that does not support FIDEDUPERANGE",
-                root.display()
-            );
-        }
-        match acc {
-            None => acc = Some(c),
-            Some(prev) if prev.block_size != c.block_size => bail!(
-                "paths span filesystems with different block sizes ({} and {}); \
-                 run fsdedup separately for each",
-                prev.block_size,
-                c.block_size
-            ),
-            _ => {}
-        }
-    }
-    Ok(acc.expect("Config::validate guarantees at least one root"))
 }
