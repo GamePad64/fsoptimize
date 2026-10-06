@@ -577,7 +577,7 @@ mod tests {
     use crate::types::{FileId, Location};
     use dashmap::DashMap;
     use fs_core::fs::fake::{FakeBackend, FakeHandle};
-    use fs_core::fs::{ffi, Capabilities, DedupOutcome, Extent, ExtentFlags};
+    use fs_core::fs::{Capabilities, DedupOutcome, Extent, ExtentFlags, FIEMAP_EXTENT_LAST};
     use fs_core::walk::WalkEntry;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -935,7 +935,7 @@ mod tests {
             logical: 0,
             physical: 1 << 40,
             len: data.len() as u64,
-            flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST),
+            flags: ExtentFlags(FIEMAP_EXTENT_LAST),
         }];
         be.set_extents("/a", shared.clone());
         be.set_extents("/b", shared);

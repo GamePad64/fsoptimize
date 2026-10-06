@@ -3,7 +3,6 @@
 //! stores without owning this binary; `main` calls the same entry.
 
 use std::collections::HashMap;
-use std::os::linux::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,6 +12,7 @@ use dashmap::DashMap;
 use fs_core::db::{Db, DbWriter, Write};
 use fs_core::fs::probe::probe;
 use fs_core::fs::Capabilities;
+use fs_core::id::FileId;
 
 use crate::config::{Config, ConfigError};
 use crate::index::sqlite::{PendingClaim, SqliteIndex};
@@ -178,8 +178,8 @@ pub fn from_hashfile(
     let mut seeded = HashMap::new();
     if let Some(caps) = caps {
         for root in &effective.roots {
-            if let Ok(md) = std::fs::metadata(root) {
-                seeded.insert(md.st_dev(), caps);
+            if let Ok(id) = std::fs::metadata(root).and_then(|md| FileId::from_metadata(&md)) {
+                seeded.insert(id.dev, caps);
             }
         }
     }

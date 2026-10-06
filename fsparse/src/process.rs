@@ -9,12 +9,14 @@
 
 use std::fs::File;
 use std::io;
-use std::os::linux::fs::MetadataExt;
 use std::path::Path;
 
-use fs_core::fs::linux::LinuxBackend;
-use fs_core::fs::{read_exact_at, Extent, FsBackend};
-use fs_core::id::FileId;
+use fs_core::fs::os::PlatformBackend;
+use fs_core::fs::{
+    read_exact_at, Extent, FsBackend, FIEMAP_EXTENT_DATA_ENCRYPTED, FIEMAP_EXTENT_DATA_INLINE,
+    FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_UNKNOWN,
+};
+use fs_core::id::{mtime_ns, FileId};
 
 use crate::cache::{Cache, Verdict};
 use crate::punch::punch_range;
@@ -51,12 +53,11 @@ pub const READ_CHUNK: u64 = 1 << 20;
 /// drop real data), UNKNOWN (no location), DATA_ENCRYPTED, NOT_ALIGNED,
 /// and DATA_INLINE (real data living in the inode).
 fn punchable(extent: &Extent) -> bool {
-    use fs_core::fs::ffi;
-    const REJECT: u32 = ffi::FIEMAP_EXTENT_DELALLOC
-        | ffi::FIEMAP_EXTENT_UNKNOWN
-        | ffi::FIEMAP_EXTENT_DATA_ENCRYPTED
-        | ffi::FIEMAP_EXTENT_NOT_ALIGNED
-        | ffi::FIEMAP_EXTENT_DATA_INLINE;
+    const REJECT: u32 = FIEMAP_EXTENT_DELALLOC
+        | FIEMAP_EXTENT_UNKNOWN
+        | FIEMAP_EXTENT_DATA_ENCRYPTED
+        | FIEMAP_EXTENT_NOT_ALIGNED
+        | FIEMAP_EXTENT_DATA_INLINE;
     extent.flags.0 & REJECT == 0
 }
 
@@ -115,16 +116,13 @@ pub fn process_file<P: Punch>(
     // warm-but-write-unprivileged file must report a warm skip, not an
     // io-error from open_rw (Task 4 re-review routing).
     let md = std::fs::metadata(path)?;
-    let id = FileId {
-        dev: md.st_dev(),
-        ino: md.st_ino(),
-    };
-    let size = md.st_size();
-    let mtime_ns = md.st_mtime_nsec();
+    let id = FileId::from_metadata(&md)?;
+    let size = md.len();
+    let mtime = mtime_ns(&md);
     let path_str = path.to_string_lossy().into_owned();
 
     if let Some(cache) = cache {
-        if cache.check(id, size, mtime_ns).map_err(io::Error::other)? == Verdict::Warm {
+        if cache.check(id, size, mtime).map_err(io::Error::other)? == Verdict::Warm {
             // Unchanged since it was last processed. Freshen the row's
             // epoch so this run's purge does not forget a file the walk
             // still sees — but only in a run that both writes and carries
@@ -133,7 +131,7 @@ pub fn process_file<P: Punch>(
             if !ctx.dry_run {
                 if let Some(epoch) = epoch {
                     cache
-                        .record(id, &path_str, size, mtime_ns, epoch)
+                        .record(id, &path_str, size, mtime, epoch)
                         .map_err(io::Error::other)?;
                 }
             }
@@ -144,7 +142,7 @@ pub fn process_file<P: Punch>(
         }
     }
 
-    let backend = LinuxBackend;
+    let backend = PlatformBackend;
     let file = backend.open_rw(path)?;
 
     // From here the held fd's own stat is authoritative — if the file was
@@ -152,10 +150,7 @@ pub fn process_file<P: Punch>(
     // inode we are actually holding. (The stat for the record is taken
     // again after the punches.)
     let md = file.metadata()?;
-    let id = FileId {
-        dev: md.st_dev(),
-        ino: md.st_ino(),
-    };
+    let id = FileId::from_metadata(&md)?;
 
     // Plan per extent: fragments of one extent must never be merged with
     // another's — between two extents there can be real data the planner
@@ -204,14 +199,15 @@ pub fn process_file<P: Punch>(
             // mismatch and re-read forever.
             let now = file.metadata()?;
             cache
-                .record(id, &path_str, now.st_size(), now.st_mtime_nsec(), epoch)
+                .record(id, &path_str, now.len(), mtime_ns(&now), epoch)
                 .map_err(io::Error::other)?;
         }
     }
     Ok(outcome)
 }
 
-#[cfg(test)]
+// Live pipeline: FIEMAP + fallocate on a real filesystem — Linux only.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

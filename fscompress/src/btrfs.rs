@@ -6,7 +6,7 @@
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
-use fs_core::fs::ffi as core_ffi;
+use fs_core::fs::os::linux::ffi as core_ffi;
 use rustix::io::Errno;
 
 use crate::backend::{Backend, FileCtx, Outcome, SkipKind};
@@ -105,7 +105,7 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
 
-    use fs_core::fs::linux::LinuxBackend;
+    use fs_core::fs::os::linux::LinuxBackend;
     use fs_core::fs::{Extent, ExtentFlags, FsBackend};
 
     use crate::fskind::{self, Kind};
@@ -206,7 +206,7 @@ mod tests {
             .unwrap();
         let f = std::fs::File::open(&path).unwrap();
 
-        let exts = vec![extent(8192, core_ffi::FIEMAP_EXTENT_ENCODED)];
+        let exts = vec![extent(8192, fs_core::fs::FIEMAP_EXTENT_ENCODED)];
         let outcome = Btrfs.process_file(&ctx(exts, &f, &path)).unwrap();
         assert_eq!(outcome, Outcome::AlreadyCompressed);
     }
@@ -221,7 +221,7 @@ mod tests {
             .unwrap();
         let f = std::fs::File::open(&path).unwrap();
 
-        let exts = vec![extent(8192, core_ffi::FIEMAP_EXTENT_SHARED)];
+        let exts = vec![extent(8192, fs_core::fs::FIEMAP_EXTENT_SHARED)];
         let mut c = ctx(exts, &f, &path);
         c.skip_shared = true;
         let outcome = Btrfs.process_file(&c).unwrap();
@@ -240,7 +240,7 @@ mod tests {
 
         // Plain extents: the classifier must want to compress, and the
         // dry-run must not change the file.
-        let exts = vec![extent(8192, core_ffi::FIEMAP_EXTENT_LAST)];
+        let exts = vec![extent(8192, fs_core::fs::FIEMAP_EXTENT_LAST)];
         let mut c = ctx(exts, &f, &path);
         c.dry_run = true;
         c.algo = Some((Algo::Zstd, Some(15)));
@@ -310,7 +310,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let exts = vec![extent(data.len() as u64, core_ffi::FIEMAP_EXTENT_LAST)];
+        let exts = vec![extent(data.len() as u64, fs_core::fs::FIEMAP_EXTENT_LAST)];
         let mut c = ctx(exts, &f, &path);
         c.algo = Some((Algo::Zstd, Some(15)));
         let outcome = Btrfs.process_file(&c).unwrap();

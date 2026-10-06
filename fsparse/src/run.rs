@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::linux::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -216,10 +215,7 @@ pub fn hashfile_ids(hashfile: &Path) -> Vec<FileId> {
             let mut candidate = hashfile.as_os_str().to_os_string();
             candidate.push(suffix);
             let md = std::fs::metadata(Path::new(&candidate)).ok()?;
-            Some(FileId {
-                dev: md.st_dev(),
-                ino: md.st_ino(),
-            })
+            FileId::from_metadata(&md).ok()
         })
         .collect()
 }
@@ -300,7 +296,7 @@ fn block_size_for(dev: u64, dir: &Path, cache: &Mutex<HashMap<u64, u64>>) -> io:
     if let Some(bs) = cache.lock().unwrap().get(&dev) {
         return Ok(*bs);
     }
-    let bs = fs_core::fs::ffi::fs_block_size(dir)? as u64;
+    let bs = fs_core::fs::os::fs_block_size(dir)? as u64;
     if bs == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -311,7 +307,8 @@ fn block_size_for(dev: u64, dir: &Path, cache: &Mutex<HashMap<u64, u64>>) -> io:
     Ok(bs)
 }
 
-#[cfg(test)]
+// Live engine tests: real files, real permissions, a real punch — Linux.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

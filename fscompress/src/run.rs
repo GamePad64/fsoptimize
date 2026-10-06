@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
+#[cfg(target_os = "linux")]
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -16,25 +17,36 @@ use anyhow::Context;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 
-use fs_core::fs::ffi as core_ffi;
-use fs_core::fs::linux::LinuxBackend;
+#[cfg(target_os = "linux")]
+use fs_core::fs::os::linux::ffi as core_ffi;
+use fs_core::fs::os::PlatformBackend;
 use fs_core::fs::FsBackend;
 use fs_core::id::FileId;
 use fs_core::walk::{WalkEntry, WalkParams, WalkStream};
 
-use crate::backend::{allocated_bytes, Backend, FileCtx, Outcome, SkipKind};
+#[cfg(target_os = "linux")]
+use crate::backend::allocated_bytes;
+use crate::backend::{Backend, FileCtx, Outcome, SkipKind};
+#[cfg(target_os = "linux")]
 use crate::btrfs::Btrfs;
 use crate::cli::Config;
-use crate::decide::{self, Decision};
+use crate::decide;
+#[cfg(target_os = "linux")]
+use crate::decide::Decision;
 use crate::fskind::{self, Kind};
 use crate::rewrite;
 
 /// The btrfs route: the kernel does the work in place (spec section 2.3).
 /// Every other known filesystem goes through the copy-swap rewrite (spec
 /// section 2.4) — the mechanism is filesystem-independent, only the
-/// detection routes to it.
+/// detection routes to it. Linux-only in v1: both routes are Linux
+/// mechanisms (the btrfs ioctl; FICLONE + renameat2), and off Linux
+/// `detect` answers only `Kind::Other`, which the orchestrator skips
+/// before any backend is chosen (os-port spec §1, §8).
+#[cfg(target_os = "linux")]
 struct SwapRewriteBackend;
 
+#[cfg(target_os = "linux")]
 impl Backend for SwapRewriteBackend {
     fn process_file(&self, ctx: &FileCtx) -> io::Result<Outcome> {
         match decide::plan(&ctx.extents, ctx.algo.is_some(), ctx.skip_shared) {
@@ -44,7 +56,7 @@ impl Backend for SwapRewriteBackend {
         }
         let allocated_before = allocated_bytes(&ctx.file.metadata()?);
         let ranges = decide::data_ranges(&ctx.extents);
-        match rewrite::swap_rewrite(&ctx.path, &ranges, ctx.dry_run) {
+        match crate::rewrite::swap::swap_rewrite(&ctx.path, &ranges, ctx.dry_run) {
             Ok(()) => {}
             // No reflink support: the copy-swap route refuses the file
             // with an explicit skip reason — a full data copy would defeat
@@ -72,6 +84,7 @@ impl Backend for SwapRewriteBackend {
 }
 
 /// The backend for a detected filesystem kind (spec section 3).
+#[cfg(target_os = "linux")]
 fn backend_for(kind: Kind) -> &'static dyn Backend {
     match kind {
         Kind::Btrfs => &Btrfs,
@@ -80,6 +93,14 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
         // before choosing a backend.
         Kind::Other => &SwapRewriteBackend,
     }
+}
+
+/// Off Linux `detect` answers only `Kind::Other` and the orchestrator
+/// skips it before choosing a backend; no compression backend exists in
+/// v1 (os-port spec §1, §8).
+#[cfg(not(target_os = "linux"))]
+fn backend_for(_kind: Kind) -> &'static dyn Backend {
+    unreachable!("no fscompress backend exists off Linux in v1")
 }
 
 /// Spec section 2.2: `--algo` has no per-file knob outside btrfs. Returns
@@ -186,7 +207,7 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
     // The walk-verify contract: identity is re-checked after the open, so
     // a file replaced between the walk and this point is skipped, not
     // rewritten under the wrong inode.
-    let actual = match LinuxBackend.file_id(&file) {
+    let actual = match PlatformBackend.file_id(&file) {
         Ok(id) => id,
         Err(e) => {
             tracing::warn!(path = %entry.path.display(), error = %e, "cannot stat");
@@ -203,7 +224,7 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         );
         return skip("changed");
     }
-    let extents = match LinuxBackend.extents(&file) {
+    let extents = match PlatformBackend.extents(&file) {
         Ok(e) => e,
         Err(e) => {
             tracing::warn!(path = %entry.path.display(), error = %e, "cannot read the extent map");
@@ -507,8 +528,10 @@ fn format_bytes(n: u64) -> String {
 mod tests {
     use super::*;
     use std::io::Write as _;
-    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
+
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::MetadataExt;
 
     use fs_core::walk::build_globset;
 
@@ -592,6 +615,8 @@ mod tests {
         path
     }
 
+    // Live-filesystem test (btrfs/FICLONE machinery): Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn compressible_files_are_rewritten_and_counted() {
         if skip_if_not_allowed("compressible_files_are_rewritten_and_counted") {
@@ -626,6 +651,8 @@ mod tests {
         );
     }
 
+    // Live-filesystem test (btrfs/FICLONE machinery): Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn incompressible_files_are_rewritten_without_shrink() {
         if skip_if_not_allowed("incompressible_files_are_rewritten_without_shrink")
@@ -648,6 +675,8 @@ mod tests {
         assert_eq!(result.stats.allocated_after, result.stats.allocated_before);
     }
 
+    // Live-filesystem test (btrfs/FICLONE machinery): Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_second_run_is_all_already() {
         if skip_if_not_allowed("a_second_run_is_all_already") {
@@ -668,6 +697,8 @@ mod tests {
         let _ = first;
     }
 
+    // Live-filesystem test (btrfs/FICLONE machinery): Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn skip_shared_preserves_sharing_and_reports_bytes() {
         if skip_if_not_allowed("skip_shared_preserves_sharing_and_reports_bytes")
@@ -710,6 +741,8 @@ mod tests {
         );
     }
 
+    // Live-filesystem test (btrfs/FICLONE machinery): Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn strict_exit_two_on_skips() {
         if skip_if_not_allowed("strict_exit_two_on_skips") {
@@ -729,6 +762,8 @@ mod tests {
         assert_eq!(exit_code(&cfg, &result), 0);
     }
 
+    // Live-filesystem test (btrfs/FICLONE machinery): Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_presettled_stop_flag_exits_130_without_touching_files() {
         if skip_if_not_allowed("a_presettled_stop_flag_exits_130_without_touching_files") {
@@ -751,6 +786,8 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), before);
     }
 
+    // Live-filesystem test (btrfs/FICLONE machinery): Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn dry_run_touches_nothing_and_still_reports() {
         if skip_if_not_allowed("dry_run_touches_nothing_and_still_reports") {
@@ -808,6 +845,8 @@ mod tests {
         assert!(!dry.contains("sharing broken:"), "{dry}");
     }
 
+    // Live-filesystem test (btrfs/FICLONE machinery): Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn leftovers_are_swept_at_run_start() {
         if skip_if_not_allowed("leftovers_are_swept_at_run_start") {
@@ -855,6 +894,8 @@ mod tests {
         );
     }
 
+    // Live-filesystem test (btrfs/FICLONE machinery): Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn leftovers_are_swept_from_subdirectories_too() {
         if skip_if_not_allowed("leftovers_are_swept_from_subdirectories_too") {

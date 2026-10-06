@@ -3,13 +3,17 @@
 use std::io;
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
 use rustix::fs::statfs;
 
 /// `statfs(2)` `f_type` magics: btrfs and bcachefs from
 /// `include/uapi/linux/magic.h`, ZFS from OpenZFS's `include/sys/fs/zfs.h`
 /// (the module is out of tree, so its magic is not in the UAPI headers).
+#[cfg(target_os = "linux")]
 const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+#[cfg(target_os = "linux")]
 const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
+#[cfg(target_os = "linux")]
 const BCACHEFS_SUPER_MAGIC: i64 = 0xCA45_1A4E;
 
 /// The filesystems fscompress can rewrite, and the catch-all.
@@ -23,6 +27,7 @@ pub enum Kind {
 
 impl Kind {
     /// Maps a `statfs(2)` `f_type` magic to a Kind.
+    #[cfg(target_os = "linux")]
     fn from_magic(magic: i64) -> Self {
         match magic {
             BTRFS_SUPER_MAGIC => Self::Btrfs,
@@ -40,12 +45,23 @@ impl Kind {
 /// caller skips them like every other unsupported filesystem; a failing
 /// stat (missing path, EACCES) is an `Err` and a per-file skip for the
 /// orchestrator.
+#[cfg(target_os = "linux")]
 pub fn detect(path: &Path) -> io::Result<Kind> {
     let fs = statfs(path)?;
     Ok(Kind::from_magic(fs.f_type as i64))
 }
 
-#[cfg(test)]
+/// Off Linux no compression backend exists in v1 (os-port spec §1, §8):
+/// every filesystem answers [`Kind::Other`], which the orchestrator turns
+/// into the per-file `unsupported-fs` skip. The wave-2 macOS/Windows
+/// routes will replace this arm together with their backends.
+#[cfg(not(target_os = "linux"))]
+pub fn detect(_path: &Path) -> io::Result<Kind> {
+    Ok(Kind::Other)
+}
+
+// Live statfs tests: the magic table they pin is Linux's `f_type`.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::path::PathBuf;

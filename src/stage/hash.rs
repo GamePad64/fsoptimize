@@ -64,7 +64,10 @@ mod tests {
     use super::*;
     use crate::types::{FileId, FileRef};
     use fs_core::fs::fake::FakeBackend;
-    use fs_core::fs::{ffi, Extent, ExtentFlags, FsBackend};
+    use fs_core::fs::{
+        Extent, ExtentFlags, FsBackend, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_LAST,
+        FIEMAP_EXTENT_UNWRITTEN,
+    };
 
     const BS: u32 = 4096;
 
@@ -155,19 +158,19 @@ mod tests {
                     logical: 0,
                     physical: 1 << 20,
                     len: 4 * BS as u64,
-                    flags: ExtentFlags(ffi::FIEMAP_EXTENT_UNWRITTEN),
+                    flags: ExtentFlags(FIEMAP_EXTENT_UNWRITTEN),
                 },
                 Extent {
                     logical: 4 * BS as u64,
                     physical: 1 << 21,
                     len: 2 * BS as u64,
-                    flags: ExtentFlags(ffi::FIEMAP_EXTENT_DATA_INLINE),
+                    flags: ExtentFlags(FIEMAP_EXTENT_DATA_INLINE),
                 },
                 Extent {
                     logical: 6 * BS as u64,
                     physical: 1 << 22,
                     len: 2 * BS as u64,
-                    flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST),
+                    flags: ExtentFlags(FIEMAP_EXTENT_LAST),
                 },
             ],
         );
@@ -198,7 +201,7 @@ mod tests {
                 logical: 0,
                 physical: 1 << 20,
                 len: 8 * BS as u64,
-                flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST),
+                flags: ExtentFlags(FIEMAP_EXTENT_LAST),
             }],
         );
         let got = run(&be, &file, 0);
@@ -214,7 +217,7 @@ mod tests {
                 logical: 0,
                 physical: 4096 * 1000,
                 len: 4 * BS as u64,
-                flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST),
+                flags: ExtentFlags(FIEMAP_EXTENT_LAST),
             }],
         );
         let got = run(&be, &file, 0);
@@ -236,7 +239,7 @@ mod tests {
                 logical: 1000,
                 physical: 1 << 20,
                 len: 8 * BS as u64 - 1000,
-                flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST),
+                flags: ExtentFlags(FIEMAP_EXTENT_LAST),
             }],
         );
         let got = run(&be, &file, 0);

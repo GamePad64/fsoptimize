@@ -281,7 +281,10 @@ mod tests {
 /// back from the data, the dry run's no-write promise, and the stop flag.
 /// The environment gates follow the family's convention (fscompress's
 /// suite): skip only explicitly, and honor the appliance's own gates.
-#[cfg(test)]
+// The end-to-end suite drives the real Linux phases (FIEMAP, fallocate,
+// the btrfs ioctls); on other targets there is nothing live to compose
+// yet, so the module is built where the machinery is.
+#[cfg(all(test, target_os = "linux"))]
 mod e2e {
     use std::fs::File;
     use std::os::linux::fs::MetadataExt as LinuxMetadataExt; // st_blocks
@@ -292,9 +295,11 @@ mod e2e {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
-    use fs_core::fs::ffi;
-    use fs_core::fs::linux::LinuxBackend;
-    use fs_core::fs::FsBackend;
+    use fs_core::fs::os::linux::LinuxBackend;
+    use fs_core::fs::{
+        FsBackend, FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_MERGED,
+        FIEMAP_EXTENT_SHARED,
+    };
 
     use super::*;
     use crate::plan::Plan;
@@ -449,7 +454,7 @@ mod e2e {
     /// differently between two otherwise identical trees, which is the
     /// documented nondeterminism of this comparison.
     fn end_state(path: &Path) -> (u64, Vec<(u64, u64, u32)>) {
-        const REPORTING: u32 = ffi::FIEMAP_EXTENT_LAST | ffi::FIEMAP_EXTENT_MERGED;
+        const REPORTING: u32 = FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_MERGED;
         let be = LinuxBackend;
         let h = be.open_ro(path).unwrap();
         let md = std::fs::metadata(path).unwrap();
@@ -571,7 +576,7 @@ mod e2e {
             assert!(!exts.is_empty(), "{name}: no extents");
             for e in &exts {
                 assert!(
-                    e.flags.contains(ffi::FIEMAP_EXTENT_SHARED),
+                    e.flags.contains(FIEMAP_EXTENT_SHARED),
                     "{name}: extent at {} is not shared (flags {:#x})",
                     e.logical,
                     e.flags.0
@@ -584,7 +589,7 @@ mod e2e {
             if !compression_classification_skipped() {
                 for e in &exts {
                     assert!(
-                        e.flags.contains(ffi::FIEMAP_EXTENT_ENCODED),
+                        e.flags.contains(FIEMAP_EXTENT_ENCODED),
                         "{name}: shared extent at {} is not the compress phase's output (flags {:#x})",
                         e.logical,
                         e.flags.0

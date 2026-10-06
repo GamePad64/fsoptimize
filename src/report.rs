@@ -73,22 +73,42 @@ impl Stats {
         !self.skips.lock().unwrap().is_empty()
     }
 
-    /// Раскладывает ошибку ввода-вывода по причинам пропуска.
+    /// Sorts an I/O error into a skip reason.
     pub fn classify(e: &std::io::Error) -> SkipReason {
-        use rustix::io::Errno;
-        match fs_core::fs::ffi::errno_of(e) {
-            Some(Errno::ACCESS | Errno::PERM) => SkipReason::Permission,
-            Some(Errno::ROFS) => SkipReason::ReadOnly,
-            Some(Errno::TXTBSY | Errno::BUSY) => SkipReason::Busy,
-            Some(Errno::OPNOTSUPP | Errno::NOTTY) => SkipReason::Unsupported,
-            Some(Errno::NOENT | Errno::STALE) => SkipReason::Vanished,
-            // EINVAL — невыровненный или иначе некорректный запрос к ядру.
-            // EBADE FIDEDUPERANGE возвращает, когда длина не выровнена и
-            // диапазон не упирается в конец файла-цели (см. fs/linux.rs).
-            // Оба — баг вызывающего, а не свойство ФС или диска.
-            Some(Errno::INVAL | Errno::BADE) => SkipReason::Internal,
-            _ => SkipReason::Io,
+        // Error kinds first — they are portable: `ErrorKind::Unsupported`
+        // is what the not-yet-ported platforms' stubs answer (os-port
+        // tasks 2-4), and on Linux that same kind is what std decodes
+        // EOPNOTSUPP into, so the early return below is behavior-identical
+        // to the errno arm it replaces. `PermissionDenied` covers
+        // EACCES/EPERM ahead of the errno table.
+        match e.kind() {
+            std::io::ErrorKind::Unsupported => return SkipReason::Unsupported,
+            std::io::ErrorKind::PermissionDenied => return SkipReason::Permission,
+            _ => {}
         }
+        #[cfg(target_os = "linux")]
+        let reason = {
+            use rustix::io::Errno;
+            match fs_core::fs::os::linux::ffi::errno_of(e) {
+                Some(Errno::ACCESS | Errno::PERM) => SkipReason::Permission,
+                Some(Errno::ROFS) => SkipReason::ReadOnly,
+                Some(Errno::TXTBSY | Errno::BUSY) => SkipReason::Busy,
+                Some(Errno::OPNOTSUPP | Errno::NOTTY) => SkipReason::Unsupported,
+                Some(Errno::NOENT | Errno::STALE) => SkipReason::Vanished,
+                // EINVAL — a misaligned or otherwise malformed request to
+                // the kernel. FIDEDUPERANGE answers EBADE when the length
+                // is unaligned and the range does not end at the target
+                // file's EOF (see os/linux.rs). Both are caller bugs, not
+                // filesystem or disk properties.
+                Some(Errno::INVAL | Errno::BADE) => SkipReason::Internal,
+                _ => SkipReason::Io,
+            }
+        };
+        // Off Linux there is no errno table: whatever the kind check
+        // above did not recognize honestly stays an I/O error.
+        #[cfg(not(target_os = "linux"))]
+        let reason = SkipReason::Io;
+        reason
     }
 
     pub fn render(&self, dry_run: bool) -> String {
@@ -166,6 +186,21 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering::Relaxed;
 
+    #[test]
+    fn unsupported_kind_is_classified_as_unsupported() {
+        // What the stub backends of the not-yet-ported platforms answer
+        // (and what EOPNOTSUPP decodes to on Linux): the unsupported skip,
+        // never a silent pass.
+        let e = std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "stub platform: not implemented",
+        );
+        assert_eq!(Stats::classify(&e), SkipReason::Unsupported);
+    }
+
+    // The errno table (and the raw values it is pinned against) is
+    // Linux's; `Errno::BADE` and friends do not exist off it.
+    #[cfg(target_os = "linux")]
     #[test]
     fn errno_is_classified() {
         use rustix::io::Errno;

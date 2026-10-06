@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 
-use fs_core::fs::linux::LinuxBackend;
+use fs_core::fs::os::PlatformBackend;
 use fs_core::walk::{self, WalkParams, WalkStream};
 
 use fscompress::run as fscompress_run;
@@ -261,7 +261,7 @@ impl PhaseDriver for RealDriver {
             dedupe_only: false,
         };
         pipeline::run(
-            &LinuxBackend,
+            &PlatformBackend,
             &stores,
             &dedup_cfg,
             &modes,

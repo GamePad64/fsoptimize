@@ -9,7 +9,10 @@
 //! inode. The other names keep the old, still-shared inode: same content,
 //! one less alias. The report counts files (inodes visited), not names.
 
-use fs_core::fs::{ffi as core_ffi, Extent};
+use fs_core::fs::{
+    Extent, FIEMAP_EXTENT_DATA_COMPRESSED, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DELALLOC,
+    FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_SHARED, FIEMAP_EXTENT_UNKNOWN, FIEMAP_EXTENT_UNWRITTEN,
+};
 
 /// What should happen to one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,10 +42,10 @@ pub enum Decision {
 /// metadata, unwritten and delalloc ranges have no stored representation
 /// yet. They neither block the compressed verdict nor carry its flag.
 fn carries_no_data(e: &Extent) -> bool {
-    const NO_DATA: u32 = core_ffi::FIEMAP_EXTENT_DATA_INLINE
-        | core_ffi::FIEMAP_EXTENT_UNWRITTEN
-        | core_ffi::FIEMAP_EXTENT_UNKNOWN
-        | core_ffi::FIEMAP_EXTENT_DELALLOC;
+    const NO_DATA: u32 = FIEMAP_EXTENT_DATA_INLINE
+        | FIEMAP_EXTENT_UNWRITTEN
+        | FIEMAP_EXTENT_UNKNOWN
+        | FIEMAP_EXTENT_DELALLOC;
     e.flags.0 & NO_DATA != 0
 }
 
@@ -52,8 +55,7 @@ fn carries_no_data(e: &Extent) -> bool {
 /// 2014-extension bit `FIEMAP_EXTENT_DATA_COMPRESSED` is honored for
 /// filesystems that set it.
 fn is_compressed(e: &Extent) -> bool {
-    e.flags.contains(core_ffi::FIEMAP_EXTENT_ENCODED)
-        || e.flags.contains(core_ffi::FIEMAP_EXTENT_DATA_COMPRESSED)
+    e.flags.contains(FIEMAP_EXTENT_ENCODED) || e.flags.contains(FIEMAP_EXTENT_DATA_COMPRESSED)
 }
 
 /// Sum of extent lengths shared with other files: the sharing a rewrite
@@ -62,7 +64,7 @@ fn is_compressed(e: &Extent) -> bool {
 pub fn shared_bytes(extents: &[Extent]) -> u64 {
     extents
         .iter()
-        .filter(|e| e.flags.contains(core_ffi::FIEMAP_EXTENT_SHARED))
+        .filter(|e| e.flags.contains(FIEMAP_EXTENT_SHARED))
         .map(|e| e.len)
         .sum()
 }
@@ -112,12 +114,14 @@ pub fn plan(extents: &[Extent], algo_set: bool, skip_shared: bool) -> Decision {
 mod tests {
     use super::*;
 
-    const ENCODED: u32 = core_ffi::FIEMAP_EXTENT_ENCODED;
-    const COMPRESSED_BIT: u32 = core_ffi::FIEMAP_EXTENT_DATA_COMPRESSED;
-    const SHARED: u32 = core_ffi::FIEMAP_EXTENT_SHARED;
-    const INLINE: u32 = core_ffi::FIEMAP_EXTENT_DATA_INLINE;
-    const UNWRITTEN: u32 = core_ffi::FIEMAP_EXTENT_UNWRITTEN;
-    const LAST: u32 = core_ffi::FIEMAP_EXTENT_LAST;
+    const ENCODED: u32 = FIEMAP_EXTENT_ENCODED;
+    const COMPRESSED_BIT: u32 = FIEMAP_EXTENT_DATA_COMPRESSED;
+    const SHARED: u32 = FIEMAP_EXTENT_SHARED;
+    const INLINE: u32 = FIEMAP_EXTENT_DATA_INLINE;
+    const UNWRITTEN: u32 = FIEMAP_EXTENT_UNWRITTEN;
+    use fs_core::fs::FIEMAP_EXTENT_LAST;
+
+    const LAST: u32 = FIEMAP_EXTENT_LAST;
 
     fn ext(len: u64, flags: u32) -> Extent {
         Extent {
@@ -210,12 +214,9 @@ mod tests {
     fn data_ranges_keep_data_and_drop_holes_and_tails() {
         let exts = vec![
             ext(4096, 0),
-            ext(1 << 20, core_ffi::FIEMAP_EXTENT_UNWRITTEN),
-            ext(8192, core_ffi::FIEMAP_EXTENT_DATA_INLINE | LAST),
-            ext(
-                2048,
-                core_ffi::FIEMAP_EXTENT_ENCODED | core_ffi::FIEMAP_EXTENT_LAST,
-            ),
+            ext(1 << 20, FIEMAP_EXTENT_UNWRITTEN),
+            ext(8192, FIEMAP_EXTENT_DATA_INLINE | LAST),
+            ext(2048, FIEMAP_EXTENT_ENCODED | FIEMAP_EXTENT_LAST),
         ];
         // The logical offsets in `ext` are all 0, so only the lengths are
         // distinguishable here.

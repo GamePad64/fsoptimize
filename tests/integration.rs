@@ -9,7 +9,7 @@ use std::sync::Arc;
 use dashmap::DashMap;
 use fs_core::db::{Db, DbWriter, Write as DbWrite};
 use fsdedup::config::Config;
-use fsdedup::fs::linux::LinuxBackend;
+use fsdedup::fs::os::linux::LinuxBackend;
 use fsdedup::fs::probe::probe;
 use fsdedup::fs::{Capabilities, Extent, FsBackend};
 use fsdedup::index::memory::MemoryIndex;

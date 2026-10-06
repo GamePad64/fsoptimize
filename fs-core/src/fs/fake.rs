@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::fs::{ffi, DedupOutcome, Extent, ExtentFlags, FsBackend};
+use crate::fs::{DedupOutcome, Extent, ExtentFlags, FsBackend, FIEMAP_EXTENT_LAST};
 use crate::id::FileId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +55,7 @@ impl FakeBackend {
             logical: 0,
             physical,
             len: data.len() as u64,
-            flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST),
+            flags: ExtentFlags(FIEMAP_EXTENT_LAST),
         }];
         inner
             .files
@@ -82,7 +82,10 @@ impl FakeBackend {
 }
 
 fn not_found() -> io::Error {
-    io::Error::from(rustix::io::Errno::NOENT)
+    // Errno-shaped (ENOENT) so the callers' skip classification sees the
+    // same thing the real backends produce; the raw number is 2 on every
+    // supported platform.
+    io::Error::from_raw_os_error(2)
 }
 
 impl FsBackend for FakeBackend {
@@ -149,7 +152,8 @@ impl FsBackend for FakeBackend {
 
         let (s, d, l) = (src_off as usize, dst_off as usize, len as usize);
         if s + l > a.len() || d + l > b.len() {
-            return Err(io::Error::from(rustix::io::Errno::INVAL));
+            // EINVAL, errno-shaped like `not_found` above (22 everywhere).
+            return Err(io::Error::from_raw_os_error(22));
         }
         // Mirrors the kernel's behavior: compare the bytes, and only on a
         // match declare the operation performed.

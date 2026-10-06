@@ -1,10 +1,17 @@
 //! The punch primitive: turn a byte range of an existing file into a hole
 //! without changing content or size (spec §2.4).
+//!
+//! Linux punches with one `fallocate(FALLOC_FL_PUNCH_HOLE | KEEP_SIZE)`
+//! call. The other platforms answer `Err(Unsupported)` until their
+//! backends land (os-port tasks 2-3: `fcntl(F_PUNCHHOLE)` on macOS,
+//! `FSCTL_SET_ZERO_DATA` on Windows); the empirical probe reads that
+//! error as "punch is not available here" and every file reports the
+//! unsupported skip — loud, never a fake success.
 
 use std::io;
-use std::os::fd::AsFd;
 
-use rustix::fs::{fallocate, FallocateFlags};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
 
 /// Punches a hole in `[offset, offset + len)` of `file`.
 ///
@@ -13,7 +20,10 @@ use rustix::fs::{fallocate, FallocateFlags};
 /// file's size and every byte outside the range stay as they were. The
 /// callers own two invariants from the design (spec §2.2): the range is
 /// block-aligned, and only all-zero runs are ever punched.
+#[cfg(target_os = "linux")]
 pub fn punch_range<F: AsFd>(file: &F, offset: u64, len: u64) -> io::Result<()> {
+    use rustix::fs::{fallocate, FallocateFlags};
+
     fallocate(
         file,
         FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
@@ -23,7 +33,19 @@ pub fn punch_range<F: AsFd>(file: &F, offset: u64, len: u64) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
-#[cfg(test)]
+/// The not-yet-ported platforms: a loud refusal, never a fake punch.
+#[cfg(not(target_os = "linux"))]
+pub fn punch_range<F>(_file: &F, _offset: u64, _len: u64) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "hole punching is not implemented on this platform yet; it lands with \
+         the platform backend (os-port tasks 2-3)",
+    ))
+}
+
+// Live-fallocate tests: they exist to prove a real punch on a real
+// filesystem, which only exists on Linux today.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

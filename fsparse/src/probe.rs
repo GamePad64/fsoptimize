@@ -6,10 +6,10 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::linux::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Mutex;
 
+#[cfg(target_os = "linux")]
 use rustix::io::Errno;
 
 use crate::punch::punch_range;
@@ -49,7 +49,9 @@ impl PunchSupport {
     /// file in `dir` and punches it for real; later calls for the same
     /// device are answered from the cache without touching the filesystem.
     pub fn supported(&self, dir: &Path) -> io::Result<bool> {
-        let dev = std::fs::metadata(dir)?.st_dev();
+        let dev = std::fs::metadata(dir)
+            .and_then(|md| fs_core::id::FileId::from_metadata(&md))
+            .map(|id| id.dev)?;
         if let Some(supported) = self.cache.lock().unwrap().get(&dev) {
             return Ok(*supported);
         }
@@ -85,12 +87,18 @@ fn probe_once(dir: &Path) -> io::Result<bool> {
 
     match punch_range(&file, 0, RANGE) {
         Ok(()) => Ok(true),
+        // The not-yet-ported platforms' punch primitive answers
+        // ErrorKind::Unsupported: "not available here" is exactly what
+        // this probe reports as `false` — the unsupported-class skip the
+        // report owes the user, never a fake verdict about the fs.
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(false),
         // Only "this ioctl is not available here" counts as missing
-        // support. EINVAL is malformed arguments (misalignment, a zero
-        // length, a non-regular file), that is, our bug or a stat lie, not
-        // a filesystem property — swallowing it into `false` would quietly
-        // turn the tool into a no-op on a healthy fs (the fsdedup probe
-        // deliberately does the same for its ioctl).
+        // support. (EINVAL is malformed arguments — misalignment, a zero
+        // length, a non-regular file — that is, our bug or a stat lie, not
+        // a filesystem property; swallowing it into `false` would quietly
+        // turn the tool into a no-op on a healthy fs. The fsdedup probe
+        // deliberately does the same for its ioctl.)
+        #[cfg(target_os = "linux")]
         Err(e)
             if matches!(
                 Errno::from_io_error(&e),

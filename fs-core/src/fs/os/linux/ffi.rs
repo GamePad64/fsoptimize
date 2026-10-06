@@ -31,22 +31,9 @@ const _: () = assert!(FIDEDUPERANGE == 0xC018_9436);
 
 pub const FIEMAP_FLAG_SYNC: u32 = 0x0001;
 
-pub const FIEMAP_EXTENT_LAST: u32 = 0x0001;
-pub const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0002;
-pub const FIEMAP_EXTENT_DELALLOC: u32 = 0x0004;
-pub const FIEMAP_EXTENT_ENCODED: u32 = 0x0008;
-pub const FIEMAP_EXTENT_DATA_ENCRYPTED: u32 = 0x0080;
-pub const FIEMAP_EXTENT_NOT_ALIGNED: u32 = 0x0100;
-pub const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x0200;
-pub const FIEMAP_EXTENT_DATA_TAIL: u32 = 0x0400;
-pub const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x0800;
-pub const FIEMAP_EXTENT_MERGED: u32 = 0x1000;
-pub const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
-/// The 2014 fiemap extension "the extent data is stored compressed"
-/// (ocfs2-devel patch series; not in mainline `include/uapi/linux/fiemap.h`
-/// today, where this table stops at 0x2000). btrfs marks its compressed
-/// extents with `FIEMAP_EXTENT_ENCODED` instead — fscompress honors both.
-pub const FIEMAP_EXTENT_DATA_COMPRESSED: u32 = 0x0040;
+// The extent-flag bits are the family's shared vocabulary and live in
+// `crate::fs`; the ioctl layer below just reads and passes them through.
+pub(crate) use crate::fs::FIEMAP_EXTENT_LAST;
 
 pub const FILE_DEDUPE_RANGE_SAME: i32 = 0;
 pub const FILE_DEDUPE_RANGE_DIFFERS: i32 = 1;

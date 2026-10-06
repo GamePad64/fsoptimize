@@ -1,14 +1,15 @@
 //! The copy-then-atomic-swap rewrite (spec section 2.4): the safe path for
 //! filesystems that compress on write (ZFS, bcachefs; the mechanics run on
-//! any reflink filesystem with renameat2).
+//! any reflink filesystem with renameat2). Linux-only in v1 (os-port spec
+//! §1, §8) — the mechanism is FICLONE plus `renameat2(RENAME_EXCHANGE)`.
 //!
 //! Crash-safety contract: the original path resolves to a COMPLETE file at
 //! every step boundary — before the swap it is untouched, the swap itself
-//! is one atomic kernel step between two complete files, and afterwards the
-//! old inode only ever exists under the temporary name. The worst case of
-//! a kill at any point is a leftover temporary with the recognizable
-//! [`TEMP_PREFIX`], which a later run's [`sweep_leftovers`] reports and
-//! removes.
+//! is one atomic kernel step between two complete files, and afterwards
+//! the old inode only ever exists under the temporary name. The worst case
+//! of a kill at any point is a leftover temporary with the recognizable
+//! [`crate::rewrite::TEMP_PREFIX`], which a later run's
+//! [`crate::rewrite::sweep_leftovers`] reports and removes.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -18,9 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::ffi;
 
-/// Every temporary this backend creates starts with this prefix; a later
-/// run's [`sweep_leftovers`] reports and removes them.
-pub const TEMP_PREFIX: &str = ".fscompress-tmp-";
+use super::TEMP_PREFIX;
 
 /// The protocol steps in order. Crate-visible so the crash tests can stop
 /// at every boundary.
@@ -56,7 +55,6 @@ pub(crate) const ALL_STEPS: [Step; 7] = [
 
 /// Rewrites `orig` in place per spec section 2.4: clone, rewrite the data
 /// ranges, sync, copy metadata, atomically swap, drop the old inode.
-/// `dry_run` does nothing.
 pub fn swap_rewrite(orig: &Path, data_ranges: &[(u64, u64)], dry_run: bool) -> io::Result<()> {
     if dry_run {
         return Ok(());
@@ -169,61 +167,6 @@ pub(crate) fn swap_rewrite_steps(
 /// removed; each removal is logged (they are complete files, so removal
 /// loses nothing — the original or its rewritten replacement is under the
 /// real name). A failing entry (one that vanished mid-sweep, a
-/// prefix-named directory) is logged and skipped, never allowed to stop
-/// the sweep.
-pub fn sweep_leftovers(dir: &Path) -> io::Result<usize> {
-    let mut removed = 0;
-    sweep_inner(dir, &mut removed)?;
-    Ok(removed)
-}
-
-fn sweep_inner(dir: &Path, removed: &mut usize) -> io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => {
-                tracing::warn!(dir = %dir.display(), error = %e, "cannot read a sweep entry");
-                continue;
-            }
-        };
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir {
-            // A subdirectory that cannot be read is logged and skipped —
-            // like every other sweep failure, it never stops the sweep.
-            if let Err(e) = sweep_inner(&entry.path(), removed) {
-                tracing::warn!(
-                    dir = %entry.path().display(),
-                    error = %e,
-                    "cannot sweep a subdirectory"
-                );
-            }
-            continue;
-        }
-        let is_temp = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.starts_with(TEMP_PREFIX));
-        if !is_temp {
-            continue;
-        }
-        match std::fs::remove_file(entry.path()) {
-            Ok(()) => {
-                tracing::warn!(
-                    leftover = %entry.path().display(),
-                    "removed a temporary left by an interrupted run"
-                );
-                *removed += 1;
-            }
-            Err(e) => tracing::warn!(
-                leftover = %entry.path().display(),
-                error = %e,
-                "cannot remove a leftover temporary"
-            ),
-        }
-    }
-    Ok(())
-}
-
 fn temp_path(dir: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Relaxed);
@@ -355,7 +298,6 @@ fn system_time(secs: i64, nsecs: i64) -> std::time::SystemTime {
         base - Duration::new(0, nsecs.unsigned_abs() as u32)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,7 +407,7 @@ mod tests {
             // A later run sweeps the leftover away; the victim file itself
             // (no temp prefix) survives the sweep.
             let before_sweep = leftovers(dir.path());
-            let removed = sweep_leftovers(dir.path()).unwrap();
+            let removed = crate::rewrite::sweep_leftovers(dir.path()).unwrap();
             assert_eq!(removed, before_sweep, "the sweep reports what it removed");
             assert_eq!(
                 leftovers(dir.path()),
@@ -496,7 +438,7 @@ mod tests {
         std::fs::write(dir.path().join("real-file"), b"keep").unwrap();
         // Not our prefix: ".fscompress-tmp2-..." has no dash before the 2.
         std::fs::write(dir.path().join(".fscompress-tmp2-1"), b"keep too").unwrap();
-        let removed = sweep_leftovers(dir.path()).unwrap();
+        let removed = crate::rewrite::sweep_leftovers(dir.path()).unwrap();
         assert_eq!(removed, 1);
         assert!(!dir.path().join(".fscompress-tmp-999-7").exists());
         assert!(dir.path().join("real-file").exists());

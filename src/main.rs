@@ -7,7 +7,7 @@ use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 
-use fs_core::fs::linux::LinuxBackend;
+use fs_core::fs::os::PlatformBackend;
 use fs_core::walk::{self, WalkParams};
 use fsdedup::config::{parse_size, Config};
 use fsdedup::pipeline::{self, Modes, Stores};
@@ -217,7 +217,7 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
     let mut stream = walk::WalkStream::new(&roots, &wp);
 
     let stats = Stats::new();
-    let backend = LinuxBackend;
+    let backend = PlatformBackend;
     let modes = Modes {
         scan_only: cfg.scan_only,
         dedupe_only: cfg.dedupe_only,

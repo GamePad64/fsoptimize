@@ -240,7 +240,7 @@ mod tests {
     use super::*;
     use crate::types::{FileId, FileRef, Location, Match};
     use fs_core::fs::fake::FakeBackend;
-    use fs_core::fs::{ffi, ExtentFlags, FsBackend};
+    use fs_core::fs::{ExtentFlags, FsBackend, FIEMAP_EXTENT_LAST};
 
     const BS: u32 = 4096;
 
@@ -272,7 +272,7 @@ mod tests {
             logical,
             physical,
             len,
-            flags: ExtentFlags(ffi::FIEMAP_EXTENT_LAST),
+            flags: ExtentFlags(FIEMAP_EXTENT_LAST),
         }
     }
 

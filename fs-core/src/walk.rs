@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::os::linux::fs::MetadataExt;
 use std::path::PathBuf;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -134,9 +133,13 @@ impl Iterator for WalkStream {
                 continue;
             }
 
-            let id = FileId {
-                dev: md.st_dev(),
-                ino: md.st_ino(),
+            let id = match FileId::from_metadata(&md) {
+                Ok(id) => id,
+                Err(e) => {
+                    tracing::debug!(path = %entry.path().display(), error = %e, "no file identity");
+                    self.stats.errors += 1;
+                    continue;
+                }
             };
             if !self.seen.insert(id) {
                 // A hard link to an already-counted inode: the data is the same.
@@ -148,7 +151,7 @@ impl Iterator for WalkStream {
                 path: entry.path().to_path_buf(),
                 id,
                 size: md.len(),
-                mtime_ns: md.st_mtime_nsec(),
+                mtime_ns: crate::id::mtime_ns(&md),
             });
         }
     }
@@ -189,7 +192,8 @@ mod tests {
         let got: Vec<WalkEntry> = st.by_ref().collect();
         assert_eq!(got.len(), 1);
         let md = std::fs::metadata(&got[0].path).unwrap();
-        assert_eq!(got[0].mtime_ns, md.st_mtime_nsec());
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(got[0].mtime_ns, md.mtime_nsec());
         assert_eq!(got[0].size, 8192);
         assert_eq!(st.stats().hardlink_dups, 0);
     }
@@ -268,7 +272,7 @@ mod tests {
 
     #[test]
     fn each_entry_carries_its_id_and_size() {
-        use std::os::linux::fs::MetadataExt;
+        use std::os::unix::fs::MetadataExt;
 
         let dir = tempfile::tempdir_in(test_root()).unwrap();
         let p = write(dir.path(), "x.bin", 12345);
@@ -276,8 +280,8 @@ mod tests {
 
         let got: Vec<WalkEntry> =
             WalkStream::new(&[dir.path().to_path_buf()], &params(0, &[])).collect();
-        assert_eq!(got[0].id.dev, md.st_dev());
-        assert_eq!(got[0].id.ino, md.st_ino());
+        assert_eq!(got[0].id.dev, md.dev());
+        assert_eq!(got[0].id.ino, md.ino());
         assert_eq!(got[0].size, 12345);
     }
 

@@ -1,3 +1,8 @@
+//! The Linux backend: FIEMAP for the extent map, FIDEDUPERANGE for dedup.
+//! The ioctl layer it sits on lives in the [`ffi`] submodule.
+
+pub mod ffi;
+
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::linux::fs::MetadataExt;
@@ -6,7 +11,7 @@ use std::path::Path;
 
 use rustix::io::Errno;
 
-use crate::fs::{ffi, DedupOutcome, Extent, ExtentFlags, FsBackend};
+use crate::fs::{DedupOutcome, Extent, ExtentFlags, FsBackend};
 use crate::id::FileId;
 
 /// A backend on top of the Linux VFS: FIEMAP for the extent map,

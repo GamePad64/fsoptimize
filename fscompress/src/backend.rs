@@ -2,8 +2,10 @@
 
 use std::fs::{File, Metadata};
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use fs_core::fs::Extent;
 
@@ -98,6 +100,17 @@ pub trait Backend {
 
 /// On-disk usage in bytes: `st_blocks` counts 512-byte sectors, and on the
 /// target filesystems it reflects the compressed allocation.
+#[cfg(unix)]
 pub fn allocated_bytes(md: &Metadata) -> u64 {
     md.blocks() * 512
+}
+
+/// Windows placeholder: std's metadata carries no allocation figure, and
+/// the real answer (`GetFileInformationByHandleEx` compression/compression
+/// sizes) lands with the Windows backend in wave 2. Never reached in v1 —
+/// off Linux every file reports the unsupported skip before any backend
+/// call — and `len()` keeps the signature honest rather than pretending.
+#[cfg(windows)]
+pub fn allocated_bytes(md: &Metadata) -> u64 {
+    md.len()
 }

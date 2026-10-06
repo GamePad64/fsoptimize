@@ -1,8 +1,17 @@
+//! Probes filesystem capabilities empirically rather than by the fs type.
+//!
+//! On Linux the verdict comes from one real FIDEDUPERANGE attempt; on the
+//! not-yet-ported platforms the probe answers `Err(Unsupported)` until its
+//! backend lands (os-port tasks 2-4) — a loud refusal, never a fabricated
+//! verdict about a filesystem nobody has measured.
+
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use crate::fs::{ffi, Capabilities};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileExt;
+
+use crate::fs::Capabilities;
 
 /// Probes filesystem capabilities empirically rather than by the fs type.
 ///
@@ -11,7 +20,29 @@ use crate::fs::{ffi, Capabilities};
 /// whether the fs supports FIDEDUPERANGE, whether our privileges suffice,
 /// and whether the kernel is too old — with no assumptions and no
 /// filesystem list in the code.
+///
+/// Off Linux this is `Err(Unsupported)`: there is no measured verdict to
+/// report until the platform's own probe lands.
 pub fn probe(dir: &Path) -> io::Result<Capabilities> {
+    #[cfg(target_os = "linux")]
+    {
+        probe_linux(dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the capability probe is not implemented on this platform yet; \
+             it lands with the platform backend (os-port tasks 2-4)",
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux(dir: &Path) -> io::Result<Capabilities> {
+    use crate::fs::os::linux::ffi;
+
     let block_size = ffi::fs_block_size(dir)?;
     // A 0 in `stx_blksize` would divide by zero in downstream alignment
     // arithmetic, and a non-power-of-two value would misalign the very probe
@@ -62,7 +93,10 @@ pub fn probe(dir: &Path) -> io::Result<Capabilities> {
     Ok(Capabilities { dedup, block_size })
 }
 
-#[cfg(test)]
+// Live-FIDEDUPERANGE tests: the empirical probe they exercise exists on
+// Linux only (off-Linux targets answer Err(Unsupported) by design, which
+// is exactly what `expect` here must not swallow).
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

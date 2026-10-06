@@ -1,6 +1,5 @@
 pub mod fake;
-pub mod ffi;
-pub mod linux;
+pub mod os;
 pub mod probe;
 
 use std::io;
@@ -8,7 +7,33 @@ use std::path::Path;
 
 use crate::id::FileId;
 
-/// Extent flags as reported by FIEMAP.
+/// Extent-flag bits, spoken by every backend of the family.
+///
+/// The values are FIEMAP's (`include/uapi/linux/fiemap.h`), but the
+/// vocabulary is portable: the Linux backend passes the kernel's bits
+/// through, and the macOS and Windows backends (os-port tasks 2-4) map
+/// their filesystems' own extent state onto these same bits, so the
+/// shared predicates below — and each tool's `is_dedupable`/`punchable` —
+/// read extents identically on every platform.
+pub const FIEMAP_EXTENT_LAST: u32 = 0x0001;
+pub const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0002;
+pub const FIEMAP_EXTENT_DELALLOC: u32 = 0x0004;
+pub const FIEMAP_EXTENT_ENCODED: u32 = 0x0008;
+pub const FIEMAP_EXTENT_DATA_ENCRYPTED: u32 = 0x0080;
+pub const FIEMAP_EXTENT_NOT_ALIGNED: u32 = 0x0100;
+pub const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x0200;
+pub const FIEMAP_EXTENT_DATA_TAIL: u32 = 0x0400;
+pub const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x0800;
+pub const FIEMAP_EXTENT_MERGED: u32 = 0x1000;
+pub const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
+/// The 2014 fiemap extension "the extent data is stored compressed"
+/// (ocfs2-devel patch series; not in mainline `include/uapi/linux/fiemap.h`
+/// today, where this table stops at 0x2000). btrfs marks its compressed
+/// extents with `FIEMAP_EXTENT_ENCODED` instead — fscompress honors both.
+pub const FIEMAP_EXTENT_DATA_COMPRESSED: u32 = 0x0040;
+
+/// Extent flags as reported by the platform backend (see the constants
+/// above for the shared vocabulary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ExtentFlags(pub u32);
 
@@ -23,12 +48,12 @@ impl ExtentFlags {
     /// (it lives in metadata, there is nothing to share), unknown location,
     /// delayed writes, and encrypted or unaligned extents.
     pub fn is_dedupable(self) -> bool {
-        const REJECT: u32 = ffi::FIEMAP_EXTENT_UNWRITTEN
-            | ffi::FIEMAP_EXTENT_DATA_INLINE
-            | ffi::FIEMAP_EXTENT_UNKNOWN
-            | ffi::FIEMAP_EXTENT_DELALLOC
-            | ffi::FIEMAP_EXTENT_DATA_ENCRYPTED
-            | ffi::FIEMAP_EXTENT_NOT_ALIGNED;
+        const REJECT: u32 = FIEMAP_EXTENT_UNWRITTEN
+            | FIEMAP_EXTENT_DATA_INLINE
+            | FIEMAP_EXTENT_UNKNOWN
+            | FIEMAP_EXTENT_DELALLOC
+            | FIEMAP_EXTENT_DATA_ENCRYPTED
+            | FIEMAP_EXTENT_NOT_ALIGNED;
         self.0 & REJECT == 0
     }
 }
