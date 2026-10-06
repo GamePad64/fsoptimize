@@ -14,6 +14,12 @@ pub enum SkipKind {
     /// The file has shared extents and `--skip-shared` was given:
     /// compression would break the sharing, and the run was told not to.
     Shared,
+    /// The filesystem refused to compress this file — on btrfs, an inode
+    /// with the `compression=no` property answers the compressing defrag
+    /// with `EOPNOTSUPP` (verified live in Task 2). The user asked for
+    /// compression and the file's own policy forbids it: a skip with a
+    /// name, not an error.
+    CompressionUnsupported,
 }
 
 /// Per-file result — one report counter each (spec section 5).

@@ -6,5 +6,6 @@
 pub mod backend;
 pub mod btrfs;
 pub mod cli;
+pub mod decide;
 pub mod ffi;
 pub mod fskind;

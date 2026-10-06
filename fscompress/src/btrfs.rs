@@ -6,53 +6,17 @@
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
-use fs_core::fs::{ffi as core_ffi, Extent};
+use fs_core::fs::ffi as core_ffi;
+use rustix::io::Errno;
 
 use crate::backend::{Backend, FileCtx, Outcome, SkipKind};
 use crate::cli::Algo;
+use crate::decide::{self, Decision};
 use crate::ffi;
 
 /// The btrfs backend. Stateless: everything per-file travels in `FileCtx`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Btrfs;
-
-/// Sum of extent lengths shared with other files: the sharing a rewrite
-/// breaks (spec section 2.6).
-fn shared_bytes(extents: &[Extent]) -> u64 {
-    extents
-        .iter()
-        .filter(|e| e.flags.contains(core_ffi::FIEMAP_EXTENT_SHARED))
-        .map(|e| e.len)
-        .sum()
-}
-
-/// Extents that carry no data block of their own: inline tails live in
-/// metadata, unwritten and delalloc ranges have no stored representation
-/// yet. They neither block the compressed verdict nor carry its flag.
-fn carries_no_data(e: &Extent) -> bool {
-    const NO_DATA: u32 = core_ffi::FIEMAP_EXTENT_DATA_INLINE
-        | core_ffi::FIEMAP_EXTENT_UNWRITTEN
-        | core_ffi::FIEMAP_EXTENT_UNKNOWN
-        | core_ffi::FIEMAP_EXTENT_DELALLOC;
-    e.flags.0 & NO_DATA != 0
-}
-
-/// The idempotency check (spec section 2.5): a file whose every data extent
-/// is already stored compressed must not be rewritten — this is what makes
-/// a second run over the same tree a no-op.
-///
-/// btrfs marks its compressed extents with `FIEMAP_EXTENT_ENCODED`
-/// (`filefrag` prints them as "encoded"; verified live in the tests below),
-/// and honors the dedicated 2014-extension bit
-/// `FIEMAP_EXTENT_DATA_COMPRESSED` where a kernel sets it. Holes and other
-/// data-less extents do not block the verdict.
-fn already_compressed(extents: &[Extent]) -> bool {
-    extents.iter().all(|e| {
-        carries_no_data(e)
-            || e.flags.contains(core_ffi::FIEMAP_EXTENT_ENCODED)
-            || e.flags.contains(core_ffi::FIEMAP_EXTENT_DATA_COMPRESSED)
-    })
-}
 
 /// The ioctl flags and the `compress_type` union word for the `--algo`
 /// choice. Without `--algo` the COMPRESS flag is omitted entirely: the
@@ -94,19 +58,31 @@ fn allocated_bytes(file: &std::fs::File) -> io::Result<u64> {
 
 impl Backend for Btrfs {
     fn process_file(&self, ctx: &FileCtx) -> io::Result<Outcome> {
-        // Spec section 3 routes per file: idempotency first, then the
-        // shared-extent policy, then the rewrite.
-        if already_compressed(&ctx.extents) {
-            return Ok(Outcome::AlreadyCompressed);
-        }
-        let shared = shared_bytes(&ctx.extents);
-        if ctx.skip_shared && shared > 0 {
-            return Ok(Outcome::Skipped(SkipKind::Shared));
+        // Spec section 3 routes per file; `plan` owns that order.
+        let shared = decide::shared_bytes(&ctx.extents);
+        match decide::plan(&ctx.extents, ctx.algo.is_some(), ctx.skip_shared) {
+            Decision::Already => return Ok(Outcome::AlreadyCompressed),
+            Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
+            Decision::Rewrite => {}
         }
         let (flags, compress_word) = compress_args(ctx.algo)?;
         let allocated_before = allocated_bytes(&ctx.file)?;
         if !ctx.dry_run {
-            ffi::defrag_range(&ctx.file, flags, compress_word)?;
+            match ffi::defrag_range(&ctx.file, flags, compress_word) {
+                Ok(()) => {}
+                // An inode with the `compression=no` property refuses the
+                // compressing defrag with EOPNOTSUPP (verified live in
+                // Task 2): that file is skipped with its own reason, not
+                // failed. Only the compressing request maps — a plain
+                // defrag reporting EOPNOTSUPP would be something else.
+                Err(e)
+                    if flags & ffi::BTRFS_DEFRAG_RANGE_COMPRESS != 0
+                        && core_ffi::errno_of(&e) == Some(Errno::OPNOTSUPP) =>
+                {
+                    return Ok(Outcome::Skipped(SkipKind::CompressionUnsupported));
+                }
+                Err(e) => return Err(e),
+            }
         }
         // In dry-run nothing changed, so the allocation cannot have.
         let allocated_after = if ctx.dry_run {
@@ -130,7 +106,7 @@ mod tests {
     use std::path::PathBuf;
 
     use fs_core::fs::linux::LinuxBackend;
-    use fs_core::fs::{ExtentFlags, FsBackend};
+    use fs_core::fs::{Extent, ExtentFlags, FsBackend};
 
     use crate::fskind::{self, Kind};
 
@@ -161,58 +137,7 @@ mod tests {
         }
     }
 
-    // --- the pure decision logic ---
-
-    #[test]
-    fn shared_bytes_sums_only_shared_extents() {
-        let exts = vec![
-            extent(4096, core_ffi::FIEMAP_EXTENT_SHARED),
-            extent(8192, 0),
-            extent(
-                1024,
-                core_ffi::FIEMAP_EXTENT_SHARED | core_ffi::FIEMAP_EXTENT_LAST,
-            ),
-        ];
-        assert_eq!(shared_bytes(&exts), 5120);
-        assert_eq!(shared_bytes(&[]), 0);
-    }
-
-    #[test]
-    fn all_encoded_extents_mean_already_compressed() {
-        let exts = vec![
-            extent(4096, core_ffi::FIEMAP_EXTENT_ENCODED),
-            extent(
-                4096,
-                core_ffi::FIEMAP_EXTENT_ENCODED | core_ffi::FIEMAP_EXTENT_LAST,
-            ),
-        ];
-        assert!(already_compressed(&exts));
-    }
-
-    #[test]
-    fn one_plain_extent_blocks_the_verdict() {
-        let exts = vec![
-            extent(4096, core_ffi::FIEMAP_EXTENT_ENCODED),
-            extent(4096, core_ffi::FIEMAP_EXTENT_LAST),
-        ];
-        assert!(!already_compressed(&exts));
-    }
-
-    #[test]
-    fn data_compressed_bit_is_honored() {
-        let exts = vec![extent(4096, core_ffi::FIEMAP_EXTENT_DATA_COMPRESSED)];
-        assert!(already_compressed(&exts));
-    }
-
-    #[test]
-    fn dataless_extents_do_not_block_the_verdict() {
-        let exts = vec![extent(
-            4096,
-            core_ffi::FIEMAP_EXTENT_DATA_INLINE | core_ffi::FIEMAP_EXTENT_LAST,
-        )];
-        assert!(already_compressed(&exts));
-        assert!(already_compressed(&[]));
-    }
+    // --- the decision logic moved to `decide`; these pin its integration ---
 
     #[test]
     fn compress_args_without_algo_omit_the_compress_flag() {
