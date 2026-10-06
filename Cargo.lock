@@ -326,6 +326,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fscompress"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fs-core",
+ "globset",
+ "indicatif",
+ "rayon",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "fsdedup"
 version = "0.1.0"
 dependencies = [
