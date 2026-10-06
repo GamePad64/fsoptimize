@@ -380,6 +380,7 @@ dependencies = [
  "fsparse",
  "indicatif",
  "signal-hook",
+ "tempfile",
  "thiserror",
  "tracing",
  "tracing-subscriber",

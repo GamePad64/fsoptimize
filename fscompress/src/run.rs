@@ -275,6 +275,12 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// Files skipped during the run, for a caller aggregating several
+    /// phases into one exit code (fsoptimize); the fields stay private.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
     fn record(&mut self, counted: &Counted) {
         match *counted {
             Counted::Rewritten {
@@ -868,6 +874,11 @@ mod tests {
         .unwrap();
         assert_eq!(result.swept, 1, "the sweep recurses into subdirectories");
         assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn a_default_stats_counts_nothing() {
+        assert_eq!(Stats::default().skipped(), 0);
     }
 
     #[test]

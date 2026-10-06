@@ -162,8 +162,9 @@ fn scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
     // The hashfile and everything the conveyor needs: database, roots,
     // validation, fingerprint, epoch, pending window, writer, index,
     // capabilities. The bundle must live to the end of `scan` — dropping
-    // it deletes a temporary hashfile under the run.
-    let bundle = setup::from_hashfile(args.hashfile.as_deref(), &cfg, cfg.dry_run)?;
+    // it deletes a temporary hashfile under the run (a future
+    // `drop(bundle)` here would silently unlink a one-shot temp DB).
+    let bundle = setup::from_args(args.hashfile.as_deref(), &cfg)?;
     let StoresBundle {
         db,
         writer,
