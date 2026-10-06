@@ -250,7 +250,7 @@ removes.
 
 ### Usage and options
 
-    fscompress --dry-run /mnt/data           # report only, change nothing
+    fscompress --dry-run /mnt/data           # report only; also removes fscompress's own leftover temporaries
     fscompress --algo zstd:15 /mnt/data      # defrag -czstd -L15 semantics
     fscompress --skip-shared /mnt/data
     fscompress --exclude '*.tmp' --one-file-system /mnt/data
