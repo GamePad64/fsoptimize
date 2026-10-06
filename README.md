@@ -18,13 +18,14 @@ with no code change.
 The family builds on Linux, macOS, and Windows, and every platform ships exactly
 what its filesystems can do — the dedup and punch probes try the real operation
 on a scratch file and decide per volume, never a filesystem-name allowlist.
-Whatever a volume cannot do is skipped loudly (`unsupported-fs` in the reports),
-never approximated.
+Whatever a volume cannot do is skipped loudly — each report names the reason
+(`unsupported-fs` in fsparse's, `dedup unsupported` in fsdedup's) — never
+approximated.
 
 | Tool | Linux | macOS | Windows |
 |---|---|---|---|
 | fsdedup | btrfs, XFS, bcachefs via `FIDEDUPERANGE`; ZFS when its kernel ships it | wave 2 (whole-file `clonefile` mode) | **ReFS only**, via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`; other volumes refuse at startup |
-| fsparse | `fallocate(PUNCH_HOLE)` on reflink filesystems | `fcntl(F_PUNCHHOLE)` — APFS, HFS+ | `FSCTL_SET_ZERO_DATA` on sparse-capable volumes (NTFS, ReFS) |
+| fsparse | `fallocate(PUNCH_HOLE)` on filesystems that punch | `fcntl(F_PUNCHHOLE)` — APFS, HFS+ | `FSCTL_SET_ZERO_DATA` on sparse-capable volumes (NTFS, ReFS) |
 | fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite) | wave 2 (decmpfs) | wave 2 (`FSCTL_SET_COMPRESSION`) |
 | fsoptimize | all three phases | sparse phase only; the dedup phase refuses (no macOS capability probe in v1) and the compress phase skips | sparse phase only; the dedup phase follows the ReFS rule below |
 
@@ -61,12 +62,18 @@ is needed in the guest —
 
     cargo build --release --target x86_64-pc-windows-gnu
 
-— copy the exe into the guest over the Vagrant share or ssh, and run the
-smoke lists against an NTFS volume (fsparse) and a ReFS volume (fsdedup;
-a Windows Server box, or a Dev Drive on Windows 11). The design doc's
-testing section (`docs/superpowers/specs/2026-10-06-os-port-design.md`, §5)
-covers the loop; the step-by-step smoke checklists accompany the os-port
-change.
+The host needs two things the stock toolchain lacks: the mingw-w64
+toolchain (`gcc-mingw-w64-x86-64` — `windows-sys` and `getrandom` invoke its
+dlltool even for an ordinary build) and a linkable sqlite3 for the target,
+which rusqlite expects off Linux — either a mingw `libsqlite3` import
+library or the crates' `bundled` feature; that choice belongs to whoever
+sets up the loop. Then copy the exe into the guest over the Vagrant share
+or ssh, and run the smoke lists against an NTFS volume (fsparse) and a
+ReFS volume (fsdedup; a Windows Server box, or a Dev Drive on Windows 11).
+The design doc's testing section
+(`docs/superpowers/specs/2026-10-06-os-port-design.md`, §5) covers the
+loop; the step-by-step smoke checklists are the os-port change's task-5
+notes (`task-5-report.md`).
 
 **Wave 2** (designed, not built): fscompress on macOS (decmpfs xattr +
 compressed resource fork) and Windows (`FSCTL_SET_COMPRESSION`), and fsdedup
@@ -589,14 +596,17 @@ platform toolchain is needed for a check:
     cargo check --target aarch64-apple-darwin --workspace
     cargo check --target x86_64-pc-windows-gnu --workspace
 
-The macOS backend (`SEEK_DATA`/`SEEK_HOLE`, `F_PUNCHHOLE`) and the Windows
-backend (`FSCTL_GET_RETRIEVAL_POINTERS`, `FSCTL_SET_SPARSE`,
-`FSCTL_SET_ZERO_DATA`, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`) are written
-against their platforms' headers with their struct layouts pinned by
-compile-time assertions, so a bindings upgrade that moves a field fails
-the build instead of misreading an extent map. What a check cannot prove —
-that APFS answers the seek pair, that ReFS actually clones — is what the
-per-platform smoke lists above are for.
+The macOS backend (`SEEK_DATA`/`SEEK_HOLE`, `F_PUNCHHOLE`) is written against
+the vendored `libc` — 0.2.189 pins `SEEK_HOLE` 3, `SEEK_DATA` 4, `F_PUNCHHOLE`
+99, matching the XNU/BSD headers cited in the source; the lockfile holds that
+version, and an upgrade re-checks the cited headers. The Windows backend
+(`FSCTL_GET_RETRIEVAL_POINTERS`, `FSCTL_SET_SPARSE`, `FSCTL_SET_ZERO_DATA`,
+`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) is written against windows-sys with the
+struct layouts the byte math depends on pinned by compile-time assertions —
+a windows-sys upgrade that moves a field fails the build instead of silently
+misreading an extent map. What a check cannot prove — that APFS answers the
+seek pair, that ReFS actually clones — is what the per-platform smoke lists
+above are for.
 
 ## Design
 
