@@ -4,13 +4,19 @@
 //! request number and the level encoding were verified against the running
 //! kernel's UAPI headers (7.3) and against the kernel source
 //! (`fs/btrfs/fs.h` for the compression type enum, which is de-facto UAPI
-//! but lives outside `include/uapi/`). The live test in `btrfs` fires the
-//! real ioctl.
+//! but lives outside `include/uapi/`). `FICLONE` and the `renameat2`
+//! binding follow `include/uapi/linux/fs.h` and glibc. The live tests in
+//! `btrfs` and `rewrite` fire the real calls.
 
+use std::ffi::CString;
 use std::fs::File;
 use std::io;
+use std::os::raw::{c_char, c_int, c_uint};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
 
-use rustix::ioctl::{self, opcode, Direction, Setter};
+use rustix::ioctl::{self, opcode, Direction, IntegerSetter, Setter};
 
 // _IOW(0x94, 16, struct btrfs_ioctl_defrag_range_args), sizeof == 48.
 pub const BTRFS_IOC_DEFRAG_RANGE: ioctl::Opcode = opcode::from_components(
@@ -82,6 +88,67 @@ pub fn defrag_range(file: &File, flags: u64, compress_type: u32) -> io::Result<(
     // asserts above). `Setter` owns the struct and passes a pointer to it —
     // the kernel only reads it, which is what this `_IOW` promises.
     unsafe { ioctl::ioctl(file, Setter::<{ BTRFS_IOC_DEFRAG_RANGE }, _>::new(args))? };
+    Ok(())
+}
+
+// _IOW(0x94, 9, int), the FICLONE source-fd argument (include/uapi/linux/fs.h).
+pub const FICLONE: ioctl::Opcode =
+    opcode::from_components(Direction::Write, 0x94, 9, std::mem::size_of::<c_int>());
+// Pinned to the kernel UAPI value.
+const _: () = assert!(FICLONE == 0x4004_9409);
+
+/// `FICLONE`: reflink-clone the whole source file into `dst`. The kernel
+/// shares the extents between both files; on filesystems without reflink
+/// support the call fails with `EOPNOTSUPP` (the caller refuses the file
+/// with an explicit skip reason rather than falling back to a full copy,
+/// spec section 2.4).
+pub fn ficlone(dst: &File, src: &File) -> io::Result<()> {
+    // SAFETY: both fds are valid while `dst` and `src` live; the integer
+    // argument is the source fd, which is exactly what FICLONE's `_IOW`
+    // with an `int` expects.
+    unsafe {
+        ioctl::ioctl(
+            dst,
+            IntegerSetter::<{ FICLONE }>::new_usize(src.as_raw_fd() as usize),
+        )?;
+    }
+    Ok(())
+}
+
+// include/uapi/linux/fs.h.
+pub const RENAME_EXCHANGE: c_uint = 1 << 1;
+// fcntl.h: the "special fd" that resolves a path against the cwd.
+const AT_FDCWD: c_int = -100;
+
+// glibc's renameat2 (2.28+): rename with flags. Declared locally — rustix
+// has no renameat2 and the project does not depend on the libc crate; the
+// symbol links against the same glibc that std loads (verified:
+// `renameat2@@GLIBC_2.28` in libc.so.6, declared in <stdio.h>).
+extern "C" {
+    fn renameat2(
+        olddirfd: c_int,
+        oldpath: *const c_char,
+        newdirfd: c_int,
+        newpath: *const c_char,
+        flags: c_uint,
+    ) -> c_int;
+}
+
+/// `renameat2(RENAME_EXCHANGE)`: atomically swap the two directory
+/// entries. After the call, `a` names what `b` named and vice versa — the
+/// swap is one kernel step, so every observer sees either complete state,
+/// never a mix (the crash-safety contract of spec section 2.4 rests on
+/// this).
+pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
+    let a = CString::new(a.as_os_str().as_bytes())?;
+    let b = CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: both paths are valid NUL-terminated C strings that outlive
+    // the call; AT_FDCWD resolves them against the cwd, which is how the
+    // caller passes them in.
+    let r = unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 

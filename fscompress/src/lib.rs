@@ -9,3 +9,4 @@ pub mod cli;
 pub mod decide;
 pub mod ffi;
 pub mod fskind;
+pub mod rewrite;
