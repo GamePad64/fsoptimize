@@ -55,10 +55,20 @@ pub struct PhaseCtx<'a> {
 pub struct PhaseReports {
     pub sparse: Option<fsparse_run::Summary>,
     pub compress: Option<fscompress_run::RunResult>,
-    pub dedup: Option<DedupStats>,
+    pub dedup: Option<DedupReport>,
     /// The stop flag was up when the run ended: the results are partial,
     /// later phases did not start, and the exit code is 130.
     pub interrupted: bool,
+}
+
+/// The dedup phase's outcome: its counters plus the conveyor walk's own
+/// errors. The walk is the phase's incremental-consistency mechanism, and
+/// an unreadable directory is a walk error — counted and reported, not
+/// fatal (fsdedup's own contract; under `--strict` it exits 2).
+#[derive(Debug)]
+pub struct DedupReport {
+    pub stats: DedupStats,
+    pub walk_errors: u64,
 }
 
 /// The phases' library entries, as a seam. `RealDriver` delegates to the
@@ -67,7 +77,7 @@ pub struct PhaseReports {
 trait PhaseDriver {
     fn run_sparse(&mut self, ctx: &PhaseCtx) -> anyhow::Result<fsparse_run::Summary>;
     fn run_compress(&mut self, ctx: &PhaseCtx) -> anyhow::Result<fscompress_run::RunResult>;
-    fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupStats>;
+    fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport>;
 }
 
 /// One-tap adapter: the conveyor's progress parameter wants a sized type,
@@ -96,7 +106,10 @@ pub fn exit_code(cfg: &Config, reports: &PhaseReports) -> u8 {
             .compress
             .as_ref()
             .is_some_and(|r| r.stats.skipped() > 0 || r.walk_errors > 0)
-        || reports.dedup.as_ref().is_some_and(|s| s.had_skips());
+        || reports
+            .dedup
+            .as_ref()
+            .is_some_and(|d| d.stats.had_skips() || d.walk_errors > 0);
     if cfg.strict && had_skips {
         return 2;
     }
@@ -199,7 +212,7 @@ impl PhaseDriver for RealDriver {
         fscompress_run::run_with_progress(&compress_cfg, ctx.cfg.no_progress, &ctx.stop)
     }
 
-    fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupStats> {
+    fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
         let cfg = ctx.cfg;
         let dedup_cfg = fsdedup::config::Config {
             roots: cfg.paths.clone(),
@@ -261,7 +274,10 @@ impl PhaseDriver for RealDriver {
             // context carries the sink as a trait object. One-tap adapter.
             &DedupSink(ctx.dedup_progress),
         )?;
-        Ok(stats)
+        // The walk's own errors ride along: unreadable directories are
+        // the phase's skips-under-strict, not its failure.
+        let walk_errors = stream.stats().errors;
+        Ok(DedupReport { stats, walk_errors })
     }
 }
 
@@ -346,13 +362,16 @@ mod tests {
             })
         }
 
-        fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupStats> {
+        fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
             self.calls.push(Phase::Dedup);
             self.dry_flags.push(ctx.cfg.dry_run);
             if self.stop_after == Some(Phase::Dedup) {
                 ctx.stop.store(true, Relaxed);
             }
-            Ok(DedupStats::new())
+            Ok(DedupReport {
+                stats: DedupStats::new(),
+                walk_errors: 0,
+            })
         }
     }
 
@@ -580,6 +599,46 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(super::exit_code(&strict, &r), 0, "nothing skipped yet");
+        // Interrupted wins even over skips.
+        let r = PhaseReports {
+            interrupted: true,
+            sparse: Some(fsparse_run::Summary {
+                processed: 1,
+                holes: 0,
+                bytes_released: 0,
+                bytes_read: 0,
+                skipped_unsupported: 1,
+                skipped_io_error: 0,
+                interrupted: false,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(super::exit_code(&strict, &r), 130);
+        // Walk errors are the walking phases' skips: either one puts a
+        // --strict run at 2. (Compress's own skipped counter cannot be
+        // constructed nonzero here — its fields are private — so that
+        // combo is pinned end to end in main.rs's tests, through the real
+        // phase.)
+        let r = PhaseReports {
+            compress: Some(fscompress_run::RunResult {
+                stats: fscompress_run::Stats::default(),
+                stopped: false,
+                walk_errors: 3,
+                swept: 0,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(super::exit_code(&strict, &r), 2);
+        assert_eq!(super::exit_code(&cfg, &r), 0);
+        let r = PhaseReports {
+            dedup: Some(DedupReport {
+                stats: DedupStats::new(),
+                walk_errors: 3,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(super::exit_code(&strict, &r), 2);
+        assert_eq!(super::exit_code(&cfg, &r), 0);
         let _ = PathBuf::new();
     }
 }
