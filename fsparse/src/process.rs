@@ -116,7 +116,7 @@ pub fn process_file<P: Punch>(
     // warm-but-write-unprivileged file must report a warm skip, not an
     // io-error from open_rw (Task 4 re-review routing).
     let md = std::fs::metadata(path)?;
-    let id = FileId::from_metadata(&md)?;
+    let id = FileId::from_walk(&md, path)?;
     let size = md.len();
     let mtime = mtime_ns(&md);
     let path_str = path.to_string_lossy().into_owned();
@@ -145,12 +145,12 @@ pub fn process_file<P: Punch>(
     let backend = PlatformBackend;
     let file = backend.open_rw(path)?;
 
-    // From here the held fd's own stat is authoritative — if the file was
-    // renamed between walk and processing, the identity must describe the
-    // inode we are actually holding. (The stat for the record is taken
-    // again after the punches.)
-    let md = file.metadata()?;
-    let id = FileId::from_metadata(&md)?;
+    // From here the held descriptor's own identity is authoritative — if
+    // the file was renamed between walk and processing, the id must
+    // describe the inode we are actually holding (backend.file_id: fd
+    // stat on Unix, GetFileInformationByHandle on Windows). (The stat for
+    // the record is taken again after the punches.)
+    let id = backend.file_id(&file)?;
 
     // Plan per extent: fragments of one extent must never be merged with
     // another's — between two extents there can be real data the planner

@@ -23,6 +23,22 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 
 # macOS backend: lseek(SEEK_DATA/SEEK_HOLE) and statfs (os-port task 2).
 # The Linux build stays on rustix and gains no libc dependency (plan
-# global constraint); Windows gets windows-sys in tasks 3-4.
+# global constraint).
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+
+# Windows backend (os-port task 3): the FSCTL layer for sparse files
+# (SET_SPARSE, SET_ZERO_DATA, GET_RETRIEVAL_POINTERS), volume queries and
+# file identity. Feature set verified against windows-sys 0.61.2 sources:
+# the FSCTL codes and buffer structs live in Win32_System_Ioctl,
+# DeviceIoControl in Win32_System_IO, the volume/file queries in
+# Win32_Storage_FileSystem, and the sparse-file volume flag in
+# Win32_System_SystemServices.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+] }

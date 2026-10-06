@@ -3,6 +3,7 @@
 
 use std::fs::Metadata;
 use std::io;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId {
@@ -12,14 +13,13 @@ pub struct FileId {
 
 impl FileId {
     /// Identity of one file, from its metadata: dev/ino on Unix. On Windows
-    /// this is `Err(Unsupported)` until the platform backend lands — std
-    /// keeps the volume serial and file index behind an unstable feature,
-    /// and a fabricated identity is worse than none (see below).
-    ///
-    /// A platform that cannot name a file's identity is an
-    /// `Err(Unsupported)`, never a shared identity: the walk's hard-link
-    /// guard collapses same-identity entries into one, so a fabricated
-    /// `(0, 0)` would silently swallow every file after the first.
+    /// this is `Err(Unsupported)` — std's metadata carries neither the
+    /// volume serial nor the file index (both sit behind the unstable
+    /// `windows_by_handle` feature), and a fabricated identity is worse
+    /// than none: the walk's hard-link guard collapses same-identity
+    /// entries into one, so a fabricated `(0, 0)` would silently swallow
+    /// every file after the first. Windows callers use [`FileId::from_walk`]
+    /// or the backend's `file_id` (a real handle query).
     #[cfg_attr(windows, allow(unused_variables))] // the Windows arm answers before statting
     pub fn from_metadata(md: &Metadata) -> io::Result<FileId> {
         #[cfg(unix)]
@@ -33,12 +33,29 @@ impl FileId {
         #[cfg(windows)]
         let id = Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Windows file identity is not available yet: std offers the volume serial \
-             number and file index only behind the unstable `windows_by_handle`, so the \
-             real GetFileInformationByHandle answer lands with the platform backend \
-             (os-port task 4)",
+            "std's Windows metadata carries no file identity; use \
+             FileId::from_walk or the platform backend's file_id \
+             (GetFileInformationByHandle, os-port task 3)",
         ));
         id
+    }
+
+    /// Identity of a filesystem path whose stat is already in hand — the
+    /// walk's per-entry shape. Unix reads it straight from the stat (the
+    /// `path` argument is unused there); Windows std metadata has nothing
+    /// to read, so the platform layer opens a read handle and queries
+    /// `GetFileInformationByHandle` (`fs::os::windows::file_id_from_path`).
+    pub fn from_walk(md: &Metadata, path: &Path) -> io::Result<FileId> {
+        #[cfg(unix)]
+        {
+            let _ = path;
+            Self::from_metadata(md)
+        }
+        #[cfg(windows)]
+        {
+            let _ = md;
+            crate::fs::os::windows::file_id_from_path(path)
+        }
     }
 }
 

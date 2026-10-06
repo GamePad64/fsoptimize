@@ -133,7 +133,7 @@ impl Iterator for WalkStream {
                 continue;
             }
 
-            let id = match FileId::from_metadata(&md) {
+            let id = match FileId::from_walk(&md, entry.path()) {
                 Ok(id) => id,
                 Err(e) => {
                     tracing::debug!(path = %entry.path().display(), error = %e, "no file identity");

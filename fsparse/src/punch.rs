@@ -4,11 +4,13 @@
 //! Linux punches with one `fallocate(FALLOC_FL_PUNCH_HOLE | KEEP_SIZE)`
 //! call; macOS with one `fcntl(F_PUNCHHOLE)` on an `fpunchhole_t` (os-port
 //! task 2) — same shape, same one-call contract (spec §3.1). Windows
-//! lands in task 3 (`FSCTL_SET_ZERO_DATA`); until then it answers
-//! `Err(Unsupported)`, as does any macOS filesystem without punch support
-//! — the empirical probe reads that error as "punch is not available
-//! here" and every file reports the unsupported skip: loud, never a fake
-//! success.
+//! (task 3) is the same one-call contract at this layer: mark sparse
+//! (`FSCTL_SET_SPARSE`), then deallocate (`FSCTL_SET_ZERO_DATA`) — the
+//! two-step order the spec §3.2 documents, kept visible here rather than
+//! folded into the backend. Filesystems without punch support answer the
+//! unsupported class, which the empirical probe reads as "punch is not
+//! available here" and every file reports the unsupported skip: loud,
+//! never a fake success.
 
 use std::io;
 
@@ -69,14 +71,31 @@ pub fn punch_range<F: AsFd>(file: &F, offset: u64, len: u64) -> io::Result<()> {
     }
 }
 
-/// Windows (until os-port task 3) and any other target: a loud refusal,
-/// never a fake punch.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Windows (os-port task 3): mark sparse, then deallocate — spec §3.2's
+/// documented order. `FSCTL_SET_SPARSE` rides along with every call: it is
+/// an idempotent metadata flip (no I/O), the punch calls are already
+/// batched per file, and the plan's "once per file" mark is not worth a
+/// once-per-handle cache — Windows recycles HANDLE values, so a cached
+/// "already sparse" could skip the mark for a *different* file, and
+/// `FSCTL_SET_ZERO_DATA` on a non-sparse file writes and allocates real
+/// zeros (see the backend's module notes): the one failure mode that
+/// turns a punch into a lie about released bytes. A concrete `&File`, not
+/// the Unix arm's generic `AsFd`: the fs-core primitives are handle-based
+/// and `File` is all the pipeline ever holds.
+#[cfg(target_os = "windows")]
+pub fn punch_range(file: &std::fs::File, offset: u64, len: u64) -> io::Result<()> {
+    use fs_core::fs::os::windows;
+
+    windows::set_sparse(file)?;
+    windows::zero_data(file, offset, len)
+}
+
+/// Any other target: a loud refusal, never a fake punch.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn punch_range<F>(_file: &F, _offset: u64, _len: u64) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "hole punching is not implemented on this platform yet; it lands with \
-         the platform backend (os-port task 3)",
+        "hole punching is not implemented on this platform",
     ))
 }
 

@@ -1,56 +1,109 @@
-//! The Windows backend: a loud placeholder.
+//! The Windows backend (os-port task 3): sparse-file punching and
+//! retrieval-pointer discovery on NTFS/ReFS, per spec §3.2. Dedup stays a
+//! loud `Err(Unsupported)` until task 4 wires
+//! `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (ReFS block cloning).
 //!
-//! Every operation answers `Err(Unsupported)` — the tools turn that into
-//! their unsupported-class skips, so a run on Windows reports, per file,
-//! that nothing can be done here yet. It never answers success: a
-//! placeholder that opened files or faked extents would misreport exactly
-//! where the family's contract demands honesty.
+//! Every constant, struct and control code below is verified against the
+//! vendored windows-sys 0.61.2 sources (`Win32::System::Ioctl`,
+//! `Win32::Storage::FileSystem`, `Win32::System::IO`) and the Microsoft
+//! Win32 API documents; the const-assert block pins the layouts the byte
+//! math depends on, so a windows-sys upgrade that moved a field fails the
+//! build instead of silently corrupting an extent map.
 //!
-//! The real backend — `FSCTL_SET_ZERO_DATA` punching,
-//! `FSCTL_GET_RETRIEVAL_POINTERS` discovery, ReFS block cloning via
-//! `FSCTL_DUPLICATE_EXTENTS_TO_FILE` — lands in os-port tasks 3-4, with
-//! every constant verified against `winioctl.h` per the spec's
-//! verification-first discipline (§2.2).
+//! Verification notes that shaped the code (spec §2.2 discipline):
+//! - `FSCTL_SET_ZERO_DATA` takes a `FILE_ZERO_DATA_INFORMATION`
+//!   `{FileOffset, BeyondFinalZero}` — the plan's "START_ZERO_DATA" name
+//!   does not exist in the headers (windows-sys 0.61.2
+//!   `Win32::System::Ioctl::FILE_ZERO_DATA_INFORMATION`, winioctl.h).
+//! - On a NON-sparse file the same control code *writes and allocates*
+//!   real zeros instead of deallocating (FSCTL_SET_ZERO_DATA docs,
+//!   Remarks) — so `FSCTL_SET_SPARSE` before punching is a correctness
+//!   requirement, not an optimization. The tool's punch primitive
+//!   (fsparse) always marks sparse first; the backend exposes the two
+//!   steps separately so the order is visible at the call site.
+//! - `Lcn == -1` in a retrieval-pointer map marks an unallocated sparse
+//!   region or a partially allocated compression unit
+//!   (RETRIEVAL_POINTERS_BUFFER docs, `Lcn` member); the pure walk that
+//!   interprets the map lives in [`super`] (platform-free, unit-tested
+//!   everywhere), this module only performs the ioctl and parses bytes.
+//! - std maps only `ERROR_CALL_NOT_IMPLEMENTED` to
+//!   `ErrorKind::Unsupported` on Windows, so the ioctl error paths
+//!   classify `ERROR_NOT_SUPPORTED`/`ERROR_INVALID_FUNCTION` themselves
+//!   ([`super::win32_unsupported_volume_error`]) — the classification the
+//!   empirical probe and the tools' skip accounting expect.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
+use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+use windows_sys::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, GetVolumeInformationW, GetVolumePathNameW,
+    BY_HANDLE_FILE_INFORMATION, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+};
+use windows_sys::Win32::System::Ioctl::{
+    FILE_SET_SPARSE_BUFFER, FILE_ZERO_DATA_INFORMATION, FSCTL_GET_RETRIEVAL_POINTERS,
+    FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA, RETRIEVAL_POINTERS_BUFFER, RETRIEVAL_POINTERS_BUFFER_0,
+    STARTING_VCN_INPUT_BUFFER,
+};
+use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_SPARSE_FILES;
+use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+
+use crate::fs::os::{
+    flags_support_sparse_files, parse_retrieval_pointers, retrieval_extents, RetrievalMap,
+};
 use crate::fs::{DedupOutcome, Extent, FsBackend};
 use crate::id::FileId;
 
-/// The Windows backend. Every operation is `Err(Unsupported)` until
-/// tasks 3-4.
+/// The Windows backend: extent discovery via `FSCTL_GET_RETRIEVAL_POINTERS`,
+/// plain std reads; punching goes through the tool's punch primitive
+/// ([`set_sparse`] + [`zero_data`]), dedup waits for task 4.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WindowsBackend;
 
 impl FsBackend for WindowsBackend {
     type Handle = File;
 
-    fn open_ro(&self, _path: &Path) -> io::Result<File> {
-        unsupported()
+    fn open_ro(&self, path: &Path) -> io::Result<File> {
+        File::open(path)
     }
 
-    fn open_rw(&self, _path: &Path) -> io::Result<File> {
-        unsupported()
+    fn open_rw(&self, path: &Path) -> io::Result<File> {
+        OpenOptions::new().read(true).write(true).open(path)
     }
 
-    fn file_id(&self, _h: &File) -> io::Result<FileId> {
-        unsupported()
+    fn file_id(&self, h: &File) -> io::Result<FileId> {
+        file_id_of(h)
     }
 
-    fn size(&self, _h: &File) -> io::Result<u64> {
-        unsupported()
+    fn size(&self, h: &File) -> io::Result<u64> {
+        Ok(h.metadata()?.len())
     }
 
-    fn extents(&self, _h: &File) -> io::Result<Vec<Extent>> {
-        unsupported()
+    fn extents(&self, h: &File) -> io::Result<Vec<Extent>> {
+        let size = h.metadata()?.len();
+        let cluster = cluster_of(h)? as u64;
+        // One reusable output buffer across the whole walk: `retrieval_call`
+        // grows it when the kernel answers ERROR_MORE_DATA.
+        let mut buf = Vec::new();
+        retrieval_extents(|vcn| retrieval_call(h, vcn, &mut buf), cluster, size)
     }
 
-    fn read_at(&self, _h: &File, _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
-        unsupported()
+    fn read_at(&self, h: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        use std::os::windows::fs::FileExt;
+        // seek_read carries its own OVERLAPPED offset and never moves the
+        // shared cursor; nothing else in the pipeline reads through the
+        // cursor, so the documented mixing hazard does not apply.
+        h.seek_read(buf, offset)
     }
 
+    /// Range dedup on Windows is `FSCTL_DUPLICATE_EXTENTS_TO_FILE` — ReFS
+    /// block cloning, os-port task 4. Until then: the loud refusal, never a
+    /// fake success (NTFS has no block sharing to offer; skipping cleanly
+    /// is the only honest answer).
     fn dedup(
         &self,
         _src: &File,
@@ -59,19 +112,423 @@ impl FsBackend for WindowsBackend {
         _dst_off: u64,
         _len: u64,
     ) -> io::Result<DedupOutcome> {
-        unsupported()
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows range dedup (FSCTL_DUPLICATE_EXTENTS_TO_FILE, ReFS) \
+             lands with os-port task 4",
+        ))
     }
 }
 
-/// Block size: tasks 3-4 wire the `GetVolumeInformationByHandleW` answer
-/// here.
-pub fn fs_block_size(_path: &Path) -> io::Result<u32> {
-    unsupported()
+/// The cluster size of the volume holding `path` —
+/// `sectors-per-cluster × bytes-per-sector` from `GetDiskFreeSpaceW`,
+/// which insists on a volume root with a trailing backslash, so the path
+/// is resolved to its mount point first (`GetVolumePathNameW`). This is
+/// the Windows analog of Linux's statx block size and macOS's `f_bsize`.
+pub fn fs_block_size(path: &Path) -> io::Result<u32> {
+    let root = volume_root(path)?;
+    let (mut sectors_per_cluster, mut bytes_per_sector) = (0u32, 0u32);
+    let (mut free_clusters, mut total_clusters) = (0u32, 0u32);
+    // GetDiskFreeSpaceW (fileapi.h): lpRootPathName must be the root
+    // directory with a trailing backslash.
+    if unsafe {
+        GetDiskFreeSpaceW(
+            root.as_ptr(),
+            &mut sectors_per_cluster,
+            &mut bytes_per_sector,
+            &mut free_clusters,
+            &mut total_clusters,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    sectors_per_cluster.checked_mul(bytes_per_sector).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "volume cluster size overflows: {sectors_per_cluster} sectors × {bytes_per_sector} bytes"
+            ),
+        )
+    })
 }
 
-fn unsupported<T>() -> io::Result<T> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the Windows backend is not implemented yet; the real one lands in os-port tasks 3-4",
-    ))
+/// The volume's filesystem name ("NTFS", "ReFS", "FAT32") for the volume
+/// holding `path` — purely informational, like the macOS `statfs`
+/// `f_fstypename`: support is decided by the empirical probe, and this
+/// enriches the unsupported-class skip the report owes the user.
+pub fn fs_type_name(path: &Path) -> io::Result<String> {
+    let root = volume_root(path)?;
+    let mut flags = 0u32;
+    // "NTFS"/"ReFS"/"FAT32" and friends fit far below the documented
+    // MAX_PATH+1 char ceiling for this buffer.
+    let mut name = [0u16; 64];
+    if unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(wide_to_string(&name))
 }
+
+/// The volume serial number of the volume holding `path` — the probe's
+/// per-device cache key (the analog of `st_dev` on Unix). Directories have
+/// no openable std handle, so this goes by path, not by handle.
+pub fn volume_serial(path: &Path) -> io::Result<u32> {
+    let root = volume_root(path)?;
+    let mut serial = 0u32;
+    if unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            &mut serial,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(serial)
+}
+
+/// Whether the volume holding the open `file` can carry sparse files at
+/// all (`GetVolumeInformationByHandleW` → `FILE_SUPPORTS_SPARSE_FILES`,
+/// spec §3.2's detection). Informational in this family — the empirical
+/// punch probe decides support — but it is the diagnosis behind a
+/// not-supported-here punch refusal.
+pub fn volume_sparse_files(file: &File) -> io::Result<bool> {
+    let mut flags = 0u32;
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags_support_sparse_files(flags))
+}
+
+/// Marks `file` sparse (`FSCTL_SET_SPARSE`, input
+/// `FILE_SET_SPARSE_BUFFER{SetSparse: TRUE}`). Idempotent on an
+/// already-sparse file. This must precede every [`zero_data`] call:
+/// `FSCTL_SET_ZERO_DATA` on a NON-sparse file writes and allocates real
+/// zeros (see the module notes) — the exact opposite of a punch. A volume
+/// without sparse support refuses the mark, classified into the
+/// unsupported class the tools expect — with the volume's own
+/// `FILE_SUPPORTS_SPARSE_FILES` answer attached when it is missing, so an
+/// unsupported skip on FAT/exFAT says why (the flag never *decides*
+/// anything; the empirical probe does).
+pub fn set_sparse(file: &File) -> io::Result<()> {
+    let on = FILE_SET_SPARSE_BUFFER { SetSparse: true };
+    let res = unsafe {
+        device_io_control(
+            file,
+            FSCTL_SET_SPARSE,
+            std::ptr::from_ref(&on).cast(),
+            size_of::<FILE_SET_SPARSE_BUFFER>() as u32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    set_done(res).map_err(|e| {
+        if crate::fs::os::win32_unsupported_volume_error(&e) {
+            match volume_sparse_files(file) {
+                Ok(false) => io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "this volume does not support sparse files \
+                         (FILE_SUPPORTS_SPARSE_FILES absent): {e}"
+                    ),
+                ),
+                _ => classify_ioctl("FSCTL_SET_SPARSE", e),
+            }
+        } else {
+            e
+        }
+    })
+}
+
+/// Deallocates the zero range `[offset, offset + len)` of a *sparse* file
+/// (`FSCTL_SET_ZERO_DATA`, input `FILE_ZERO_DATA_INFORMATION`). The
+/// caller owns the fsparse invariants: the range is block-aligned and
+/// every byte in it reads zero — content is preserved by definition, and
+/// `BeyondFinalZero` is the first byte after the range (docs: "the byte
+/// offset of the first byte after the last zero byte").
+pub fn zero_data(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    // LARGE_INTEGER fields: a file whose offsets exceed i64::MAX does not
+    // exist on Windows.
+    let end =
+        i64::try_from(offset.checked_add(len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "zero range overflows u64")
+        })?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zero range overflows i64"))?;
+    let start = i64::try_from(offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflows i64"))?;
+    let zd = FILE_ZERO_DATA_INFORMATION {
+        FileOffset: start,
+        BeyondFinalZero: end,
+    };
+    let res = unsafe {
+        device_io_control(
+            file,
+            FSCTL_SET_ZERO_DATA,
+            std::ptr::from_ref(&zd).cast(),
+            size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    set_done(res).map_err(|e| classify_ioctl("FSCTL_SET_ZERO_DATA", e))
+}
+
+/// One `FSCTL_GET_RETRIEVAL_POINTERS` call for `vcn` into the reusable
+/// `buf`. Partial `ERROR_MORE_DATA` answers are parsed and returned like
+/// any other — the protocol resumes from the last `NextVcn` either way —
+/// but the buffer grows (bounded) first, so a fragmented file batches more
+/// extents per ioctl instead of crawling one run at a time.
+fn retrieval_call(file: &File, vcn: i64, buf: &mut Vec<u8>) -> io::Result<RetrievalMap> {
+    // Buffer room for extents: 64 KiB to start (4095 runs), 4 MiB ceiling
+    // (262 143 runs) before falling back to the resume protocol.
+    const START_CAP: usize = 1 << 16;
+    const MAX_CAP: usize = 1 << 22;
+
+    let input = STARTING_VCN_INPUT_BUFFER { StartingVcn: vcn };
+    let mut cap = buf.len().max(START_CAP);
+    loop {
+        buf.clear();
+        buf.resize(cap, 0);
+        let res = unsafe {
+            device_io_control(
+                file,
+                FSCTL_GET_RETRIEVAL_POINTERS,
+                std::ptr::from_ref(&input).cast(),
+                size_of::<STARTING_VCN_INPUT_BUFFER>() as u32,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+            )
+        };
+        match res {
+            // The answer covers everything from StartingVcn on.
+            Ok(IoctlOutcome::Done(written)) => return parse_retrieval_pointers(&buf[..written]),
+            // The buffer held `written` bytes of valid partial output.
+            Ok(IoctlOutcome::Partial(written)) => {
+                if cap >= MAX_CAP {
+                    return parse_retrieval_pointers(&buf[..written]);
+                }
+                cap = (cap.saturating_mul(2)).min(MAX_CAP);
+            }
+            Err(e) => return Err(classify_ioctl("FSCTL_GET_RETRIEVAL_POINTERS", e)),
+        }
+    }
+}
+
+/// The `GetVolumePathNameW` mount point ("C:\") of `path`, NUL-terminated
+/// wide — ready to feed the root-addressed volume queries
+/// (`GetDiskFreeSpaceW`, `GetVolumeInformationW` demand the root).
+fn volume_root(path: &Path) -> io::Result<Vec<u16>> {
+    let mut file = path.as_os_str().encode_wide().collect::<Vec<u16>>();
+    file.push(0);
+    // A mount point fits far below the 32 Ki-char path ceiling; no retry
+    // dance for a buffer that cannot realistically overflow.
+    let mut buf = vec![0u16; 0x8000];
+    if unsafe { GetVolumePathNameW(file.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(buf)
+}
+
+/// The cluster size of the volume holding the open `file`. There is no
+/// by-handle cluster query, so the handle is resolved to its final path
+/// (`GetFinalPathNameByHandleW`, DOS volume + normalized name) once per
+/// call, device prefixes stripped, and the path-rooted query answers.
+fn cluster_of(file: &File) -> io::Result<u32> {
+    // GetFinalPathNameByHandleW returns the needed char count (including
+    // the NUL) when the buffer is too small — the documented retry.
+    let mut cap: u32 = 512;
+    loop {
+        let mut buf = vec![0u16; cap as usize];
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                cap,
+                VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
+            )
+        };
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n <= cap {
+            buf.truncate(n as usize);
+            let path = strip_device_prefix(&wide_to_string(&buf));
+            return fs_block_size(Path::new(&path));
+        }
+        cap = n;
+    }
+}
+
+/// `\\?\C:\...` → `C:\...`, `\\?\UNC\server\share\...` →
+/// `\\server\share\...`: the volume queries are documented for plain
+/// paths, not the device namespace the handle resolution returns.
+fn strip_device_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// File identity from a path — the walk's per-entry query. std's Windows
+/// metadata carries neither the volume serial nor the file index (both sit
+/// behind the unstable `windows_by_handle`), so this opens a read handle
+/// and asks `GetFileInformationByHandle`, the same (dev, ino)-shaped pair
+/// [`FileId`] carries on Unix. The 64-bit index is the documented
+/// `BY_HANDLE_FILE_INFORMATION` view; on ReFS it is unique per volume
+/// while the file exists — the same reuse-after-delete caveat an inode
+/// number carries.
+pub fn file_id_from_path(path: &Path) -> io::Result<FileId> {
+    let file = File::open(path)?;
+    file_id_of(&file)
+}
+
+/// Identity of the open file itself.
+fn file_id_of(file: &File) -> io::Result<FileId> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileId {
+        dev: info.dwVolumeSerialNumber as u64,
+        ino: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+    })
+}
+
+/// What one `DeviceIoControl` call wrote back.
+enum IoctlOutcome {
+    /// The operation completed; the output buffer holds this many bytes.
+    Done(usize),
+    /// `ERROR_MORE_DATA`: the output buffer held this many bytes of valid
+    /// output, and more exists.
+    Partial(usize),
+}
+
+/// The one unsafe door to the Windows ioctl layer: a synchronous buffered
+/// `DeviceIoControl` on a std handle. std opens files without
+/// `FILE_FLAG_OVERLAPPED`, so the null OVERLAPPED is the documented
+/// synchronous form and `lpBytesReturned` must then be non-null
+/// (DeviceIoControl docs).
+///
+/// # Safety
+///
+/// `input`/`input_len` and `output`/`output_len` must describe real
+/// buffers (or null/0) of the shapes the control code `code` documents.
+unsafe fn device_io_control(
+    file: &File,
+    code: u32,
+    input: *const core::ffi::c_void,
+    input_len: u32,
+    output: *mut core::ffi::c_void,
+    output_len: u32,
+) -> io::Result<IoctlOutcome> {
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            code,
+            input,
+            input_len,
+            output,
+            output_len,
+            &mut returned,
+            std::ptr::null_mut::<OVERLAPPED>(),
+        )
+    };
+    if ok != 0 {
+        Ok(IoctlOutcome::Done(returned as usize))
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+            Ok(IoctlOutcome::Partial(returned as usize))
+        } else {
+            Err(err)
+        }
+    }
+}
+
+/// The set-style control codes expect `Done` — they write nothing back.
+fn set_done(outcome: io::Result<IoctlOutcome>) -> io::Result<()> {
+    match outcome? {
+        IoctlOutcome::Done(_) => Ok(()),
+        IoctlOutcome::Partial(written) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("control code returned an unexpected partial answer ({written} bytes)"),
+        )),
+    }
+}
+
+/// Win32 error → the io classification the family speaks: the
+/// "this volume/filesystem cannot do it" codes become
+/// `ErrorKind::Unsupported` (the loud skip the probe and the tools'
+/// accounting expect), everything else surfaces with its raw code intact.
+fn classify_ioctl(call: &str, err: io::Error) -> io::Error {
+    if crate::fs::os::win32_unsupported_volume_error(&err) {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{call} is not available on this volume or filesystem: {err}"),
+        )
+    } else {
+        err
+    }
+}
+
+fn wide_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&w| w == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+// Layout pins: the byte math in `super::parse_retrieval_pointers` and the
+// buffer sizes above assume the winioctl.h shapes. If a windows-sys
+// upgrade moves anything, the build stops here — before an extent map or
+// a punch range can be misread.
+const _: () = {
+    assert!(size_of::<STARTING_VCN_INPUT_BUFFER>() == 8);
+    assert!(size_of::<FILE_ZERO_DATA_INFORMATION>() == 16);
+    assert!(std::mem::offset_of!(FILE_ZERO_DATA_INFORMATION, BeyondFinalZero) == 8);
+    assert!(size_of::<FILE_SET_SPARSE_BUFFER>() == 1);
+    assert!(size_of::<RETRIEVAL_POINTERS_BUFFER>() == 32);
+    assert!(size_of::<RETRIEVAL_POINTERS_BUFFER_0>() == 16);
+    assert!(std::mem::offset_of!(RETRIEVAL_POINTERS_BUFFER, StartingVcn) == 8);
+    // The header the pure parser skips (16 bytes: count + padding + VCN).
+    assert!(
+        std::mem::offset_of!(RETRIEVAL_POINTERS_BUFFER, Extents)
+            == crate::fs::os::RETRIEVAL_HEADER_LEN
+    );
+    assert!(FILE_SUPPORTS_SPARSE_FILES == crate::fs::os::FILE_SUPPORTS_SPARSE_FILES);
+};

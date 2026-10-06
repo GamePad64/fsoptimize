@@ -49,6 +49,9 @@ impl PunchSupport {
     /// file in `dir` and punches it for real; later calls for the same
     /// device are answered from the cache without touching the filesystem.
     pub fn supported(&self, dir: &Path) -> io::Result<bool> {
+        #[cfg(target_os = "windows")]
+        let dev = fs_core::fs::os::windows::volume_serial(dir)? as u64;
+        #[cfg(not(target_os = "windows"))]
         let dev = std::fs::metadata(dir)
             .and_then(|md| fs_core::id::FileId::from_metadata(&md))
             .map(|id| id.dev)?;
@@ -71,15 +74,18 @@ impl Default for PunchSupport {
 }
 
 /// The volume's filesystem name, where the platform reports one (macOS:
-/// `statfs` `f_fstypename`, the kernel's own string). `None` where it
-/// does not — on Linux the empirical probe alone decides, as always.
-/// Informational only: it enriches the unsupported skip's diagnosis; the
-/// probe, never this name, decides support (spec §3.1: unknown
-/// filesystems are probed like any other).
+/// `statfs` `f_fstypename`; Windows: `GetVolumeInformationW`, the
+/// kernel's own string). `None` where it does not — on Linux the
+/// empirical probe alone decides, as always. Informational only: it
+/// enriches the unsupported skip's diagnosis; the probe, never this name,
+/// decides support (spec §3.1: unknown filesystems are probed like any
+/// other).
 pub fn filesystem_name(dir: &Path) -> Option<String> {
     #[cfg(target_os = "macos")]
     return fs_core::fs::os::macos::fs_type_name(dir).ok();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    return fs_core::fs::os::windows::fs_type_name(dir).ok();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = dir;
         None
@@ -103,10 +109,11 @@ fn probe_once(dir: &Path) -> io::Result<bool> {
 
     match punch_range(&file, 0, RANGE) {
         Ok(()) => Ok(true),
-        // ErrorKind::Unsupported covers both the not-yet-ported platforms'
-        // punch primitives (Windows until os-port task 3) and real
-        // filesystems whose punch answers EOPNOTSUPP — macOS decodes that
-        // to the same kind. "Not available here" is exactly what this
+        // ErrorKind::Unsupported covers filesystems whose punch answers
+        // EOPNOTSUPP — macOS decodes that to the same kind — and the
+        // Windows ioctl layer's "this volume cannot hold sparse files"
+        // classification (std alone would leave ERROR_NOT_SUPPORTED
+        // uncategorized). "Not available here" is exactly what this
         // probe reports as `false` — the unsupported-class skip the
         // report owes the user, never a fake verdict about the fs.
         Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(false),
