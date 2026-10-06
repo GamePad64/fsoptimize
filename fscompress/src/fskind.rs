@@ -1,0 +1,101 @@
+//! Filesystem kind of a path: the backend route (spec section 3).
+
+use std::io;
+use std::path::Path;
+
+use rustix::fs::statfs;
+
+/// `statfs(2)` `f_type` magics: btrfs and bcachefs from
+/// `include/uapi/linux/magic.h`, ZFS from OpenZFS's `include/sys/fs/zfs.h`
+/// (the module is out of tree, so its magic is not in the UAPI headers).
+const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
+const BCACHEFS_SUPER_MAGIC: i64 = 0xCA45_1A4E;
+
+/// The filesystems fscompress can rewrite, and the catch-all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Btrfs,
+    Zfs,
+    Bcachefs,
+    Other,
+}
+
+impl Kind {
+    /// Maps a `statfs(2)` `f_type` magic to a Kind.
+    fn from_magic(magic: i64) -> Self {
+        match magic {
+            BTRFS_SUPER_MAGIC => Self::Btrfs,
+            ZFS_SUPER_MAGIC => Self::Zfs,
+            BCACHEFS_SUPER_MAGIC => Self::Bcachefs,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Detects the filesystem `path` lives on: one `statfs(2)`, whose `f_type`
+/// magic routes the file to its backend. Bind mounts of several filesystems
+/// under one path tree each get their own stat, so a path routes by the
+/// mount it actually lives on. Unknown magics are [`Kind::Other`] — the
+/// caller skips them like every other unsupported filesystem; a failing
+/// stat (missing path, EACCES) is an `Err` and a per-file skip for the
+/// orchestrator.
+pub fn detect(path: &Path) -> io::Result<Kind> {
+    let fs = statfs(path)?;
+    Ok(Kind::from_magic(fs.f_type as i64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Directory for temporary files. Defaults to the current one (the
+    /// repository lives on btrfs); overridden via an environment variable
+    /// when the tests run on a machine whose cwd is not on btrfs.
+    fn test_dir() -> PathBuf {
+        std::env::var_os("FSCOMPRESS_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Allows skipping the btrfs-dependent tests, but only explicitly, via
+    /// an environment variable — the same convention as fs-core's
+    /// FSDEDUP_ALLOW_NO_DEDUP. The test filesystem here is btrfs, so by
+    /// default the tests must run and fail for real if something is wrong.
+    fn skip_if_not_allowed(test: &str) -> bool {
+        if std::env::var_os("FSCOMPRESS_ALLOW_NO_BTRFS").is_some() {
+            eprintln!(
+                "skip: {test} (FSCOMPRESS_ALLOW_NO_BTRFS is set; this machine is assumed to lack btrfs)"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    #[test]
+    fn magics_route_to_kinds() {
+        assert_eq!(Kind::from_magic(0x9123_683E), Kind::Btrfs);
+        assert_eq!(Kind::from_magic(0x2FC1_2FC1), Kind::Zfs);
+        assert_eq!(Kind::from_magic(0xCA45_1A4E), Kind::Bcachefs);
+        // ext4's magic, and no magic at all.
+        assert_eq!(Kind::from_magic(0xEF53), Kind::Other);
+        assert_eq!(Kind::from_magic(0), Kind::Other);
+    }
+
+    #[test]
+    fn a_tempdir_on_the_repo_is_btrfs() {
+        if skip_if_not_allowed("a_tempdir_on_the_repo_is_btrfs") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        assert_eq!(detect(dir.path()).unwrap(), Kind::Btrfs);
+    }
+
+    #[test]
+    fn proc_paths_are_other() {
+        // procfs is a filesystem, just not one of ours.
+        assert_eq!(detect(Path::new("/proc")).unwrap(), Kind::Other);
+    }
+}

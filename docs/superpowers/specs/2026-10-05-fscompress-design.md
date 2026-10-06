@@ -107,11 +107,16 @@ footgun has no place next to a `--force`-less CLI.
 
 ### 2.5 Idempotency: the filesystem is the index
 
-No database, no stat cache. A file whose every non-hole extent carries
-`FIEMAP_EXTENT_DATA_COMPRESSED` is already compressed and is skipped (counted
-in the report). Algorithm/level are not recorded anywhere by the filesystem —
-a later run with a different `--algo` simply recompresses, which is safe and
-idempotent by construction. A warm re-run therefore costs walk + FIEMAP only.
+No database, no stat cache. A file whose every non-hole extent carries the
+filesystem's encoded/compressed marker is already compressed and is skipped
+(counted in the report). Amendment (2026-10-06, Task B2 live verification):
+live btrfs marks compressed extents with `FIEMAP_EXTENT_ENCODED` — the
+`FIEMAP_EXTENT_DATA_COMPRESSED` bit was never merged for btrfs, and is
+honored only for filesystems that do set it. Algorithm/level are not
+recorded anywhere by the filesystem: v1 skips already-compressed files
+regardless of algorithm, so converting an already-compressed file to a
+different algorithm is out of scope for v1. A warm re-run therefore costs
+walk + FIEMAP only.
 
 ### 2.6 Reflink sharing: compress everything, report the breakage
 
@@ -156,7 +161,9 @@ fscompress (single binary, no subcommand)
 ```
 fscompress [OPTIONS] <PATHS>...
 
-  --dry-run           report what would change; change nothing
+  --dry-run           report what would change; changes nothing about
+                      your files except removing the tool's own leftover
+                      temporaries (amended 2026-10-06, final review)
   --algo ALGO[:LEVEL] e.g. zstd:15, zstd:-1, zlib:9, lzo (btrfs only;
                       error elsewhere, §2.2)
   --skip-shared       do not touch files with shared extents (report instead)
@@ -177,8 +184,10 @@ compression".
 
 File-level failures (open, FIEMAP, ioctl, rewrite, swap) skip the file with
 a reason and a warning, matching fsdedup's skip classes; only tool-level
-failures (bad arguments, unopenable hashfile-equivalent — none here —,
-walk root missing) are fatal. `--strict` turns any skip into exit 2.
+failures (bad arguments, pool build, run error) are fatal — a missing walk
+root surfaces as walk errors, not a fatal (amended 2026-10-06 to match
+shipped behavior and fsdedup's own precedence). `--strict` turns any skip
+into exit 2.
 
 Report lines (all counter-based, dry-run uses "would" phrasing):
 

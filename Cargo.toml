@@ -1,5 +1,5 @@
 [workspace]
-members = ["fs-core", "fsparse"]
+members = ["fs-core", "fscompress", "fsparse"]
 
 [package]
 name = "fsdedup"

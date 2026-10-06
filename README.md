@@ -272,6 +272,126 @@ A zero run is punched only if it is at least `--min-hole-size` and
 block-aligned; the default is the filesystem block size of each file, the
 same default util-linux uses. The kernel rounds punches to block boundaries
 anyway, so sub-block edges are trimmed before the threshold test.
+## fscompress: compress existing files with filesystem compression
+
+`fscompress` is the second binary in this workspace. fsdedup makes identical
+files share extents; fscompress makes a file's stored representation use the
+filesystem's *own* compression — for the files that were written before
+compression was turned on and stay uncompressed forever. It walks the given
+paths and recompresses per file: on btrfs with a single in-place
+`BTRFS_IOC_DEFRAG_RANGE` ioctl, on ZFS and bcachefs with a crash-safe
+copy-then-atomic-swap rewrite. No root required.
+
+### Per-file only — it never touches properties
+
+fscompress never changes dataset or filesystem properties (`zfs set
+compression=...`, `bcachefs set-fs-option compress=...`). Those decide where
+*all future writes* land and outlive the run — a large, non-obvious side
+effect hiding behind a file-level command. fscompress rewrites files under
+whatever compression the filesystem is currently configured with. To
+compress a ZFS or bcachefs tree, set the property yourself first; fscompress
+then rewrites the existing files under it:
+
+    zfs set compression=zstd <dataset>
+    bcachefs set-fs-option compress=zstd
+
+### `--algo`: btrfs only
+
+    fscompress --algo zstd:15 /mnt/data
+
+`--algo name[:level]` carries algorithm and level in one value — the same
+shape as the btrfs mount option. btrfs accepts `zstd:-15..15` (negative
+levels trade ratio for speed; kernel 6.15+ — an older kernel gets a clean
+per-file error), `zlib:1..9`, and `lzo` (no level). Without `--algo`, btrfs
+recompresses with whatever the inode property or mount default already
+selects — the ioctl's algorithm parameter is simply omitted. On ZFS and
+bcachefs there is no per-file algorithm knob, so `--algo` is rejected there
+with an error naming the property command to run instead.
+
+### Sharing breaks, and the report says so
+
+Compressing a shared extent breaks the sharing — the filesystem copies the
+data. fscompress does not skip such files by default: under snapshots (the
+common NAS shape) a skip-by-default would compress nothing. It compresses
+and counts the breakage instead:
+
+    files compressed: 3 (already compressed: 12, skipped: 1)
+    data: 10.2 GiB → 4.1 GiB allocated
+    sharing broken: 3.5 GiB became unshared (--skip-shared prevents this)
+    skips by reason: unsupported-fs 2, compression-unsupported 1
+
+`--skip-shared` flips the policy: files with shared extents are skipped and
+counted (with their shared byte total) instead of touched. Without `--algo`
+the leading line says `rewritten` rather than `compressed` — a plain defrag
+may legitimately not shrink anything, and the `data:` delta is the honest
+signal either way.
+
+### Idempotent by construction
+
+A file whose extents all carry the filesystem's compressed marker is skipped
+as `already compressed`, so a second run over the same tree costs a walk
+plus FIEMAP and changes nothing. The filesystem does not record which
+algorithm or level was used; converting an already-compressed file to a
+different algorithm is out of scope for v1 — already-compressed files are
+skipped regardless of `--algo`. Files whose own compression property forbids
+compression (btrfs `compression=no`) are skipped as
+`compression-unsupported`, not failed.
+
+### Crash safety on ZFS and bcachefs
+
+An in-place rewrite is not crash-safe — a kill between truncation and
+rewrite leaves a half-written file — so fscompress never does one. It clones
+the file to a sibling temporary (`FICLONE`), rewrites only the data extents
+in the clone (holes stay holes by construction), syncs it, copies owner,
+mode, xattrs and timestamps, atomically swaps the two names
+(`renameat2(RENAME_EXCHANGE)`), and deletes the old inode. At every instant
+the original path resolves to a complete file; a kill leaves at most one
+complete `.fscompress-tmp-*` temporary, which the next run reports and
+removes.
+
+### Usage and options
+
+    fscompress --dry-run /mnt/data           # report only; also removes fscompress's own leftover temporaries
+    fscompress --algo zstd:15 /mnt/data      # defrag -czstd -L15 semantics
+    fscompress --skip-shared /mnt/data
+    fscompress --exclude '*.tmp' --one-file-system /mnt/data
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `PATHS` | required | Directories or files to recompress |
+| `--dry-run` | off | Report what would change; changes nothing about your files — except removing the tool's own crash leftovers (`.fscompress-tmp-*`) |
+| `--algo ALGO[:LEVEL]` | none | Algorithm and level; btrfs only (see above) |
+| `--skip-shared` | off | Skip files with shared extents; report them instead |
+| `--min-size` | `0` | Skip files smaller than this, in bytes |
+| `--exclude` | none | Skip paths matching a glob; repeatable |
+| `--one-file-system` | off | Do not cross mount points |
+| `-j`, `--jobs` | CPUs | Worker threads |
+| `--strict` | off | Exit 2 if anything was skipped |
+| `-v`, `--verbose` | — | Increase log verbosity; repeatable |
+| `--no-progress` | off | Disable the progress bar |
+
+Exit codes: `0` finished, `1` fatal error, `2` finished with skips under
+`--strict`, `130` interrupted by a signal. A dry run does the full
+detection pass and changes nothing about your files — a dry run removes
+only fscompress's own leftover `.fscompress-tmp-*` temporaries. A missing
+walk root is not fatal: it surfaces as walk errors in the report, matching
+fsdedup's shipped behavior.
+
+Filesystem support: btrfs (in-place ioctl; `--algo` accepted), ZFS and
+bcachefs (copy-swap rewrite; `--algo` rejected — see above). Files on any
+other filesystem are skipped as `unsupported-fs`. Live-tested on btrfs; the
+ZFS/bcachefs smokes are manual steps in the executor's final report.
+
+### Building and testing fscompress
+
+    cargo test -p fscompress
+
+Tests follow fsdedup's conventions with `FSCOMPRESS_`-prefixed variables:
+`FSCOMPRESS_TEST_DIR` relocates the temporary files, `FSCOMPRESS_ALLOW_NO_BTRFS`
+skips the btrfs-dependent tests, and `FSCOMPRESS_ALLOW_NO_COMPRESSION`
+disarms the shrink assertions on kernels that mark compressed extents
+without actually saving space. See
+`docs/superpowers/specs/2026-10-05-fscompress-design.md` for the design.
 
 ## Building and testing
 

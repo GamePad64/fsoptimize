@@ -1,0 +1,606 @@
+//! The copy-then-atomic-swap rewrite (spec section 2.4): the safe path for
+//! filesystems that compress on write (ZFS, bcachefs; the mechanics run on
+//! any reflink filesystem with renameat2).
+//!
+//! Crash-safety contract: the original path resolves to a COMPLETE file at
+//! every step boundary — before the swap it is untouched, the swap itself
+//! is one atomic kernel step between two complete files, and afterwards the
+//! old inode only ever exists under the temporary name. The worst case of
+//! a kill at any point is a leftover temporary with the recognizable
+//! [`TEMP_PREFIX`], which a later run's [`sweep_leftovers`] reports and
+//! removes.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::ffi;
+
+/// Every temporary this backend creates starts with this prefix; a later
+/// run's [`sweep_leftovers`] reports and removes them.
+pub const TEMP_PREFIX: &str = ".fscompress-tmp-";
+
+/// The protocol steps in order. Crate-visible so the crash tests can stop
+/// at every boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Sibling temporary created, empty.
+    TempCreated,
+    /// The original reflink-cloned into the temporary (FICLONE).
+    Cloned,
+    /// Every data range rewritten byte-identical from the original; the
+    /// kernel recompresses the touched extents under the filesystem's
+    /// current setting, holes are untouched by construction.
+    RangesRewritten,
+    /// The temporary synced to disk.
+    Synced,
+    /// Owner, mode, xattrs and timestamps copied onto the temporary.
+    MetadataCopied,
+    /// `renameat2(RENAME_EXCHANGE)`: the names swapped, atomically.
+    Exchanged,
+    /// The swapped-out old inode (now under the temporary name) removed.
+    OldRemoved,
+}
+
+pub(crate) const ALL_STEPS: [Step; 7] = [
+    Step::TempCreated,
+    Step::Cloned,
+    Step::RangesRewritten,
+    Step::Synced,
+    Step::MetadataCopied,
+    Step::Exchanged,
+    Step::OldRemoved,
+];
+
+/// Rewrites `orig` in place per spec section 2.4: clone, rewrite the data
+/// ranges, sync, copy metadata, atomically swap, drop the old inode.
+/// `dry_run` does nothing.
+pub fn swap_rewrite(orig: &Path, data_ranges: &[(u64, u64)], dry_run: bool) -> io::Result<()> {
+    if dry_run {
+        return Ok(());
+    }
+    swap_rewrite_steps(orig, data_ranges, &ALL_STEPS)
+}
+
+/// Runs the protocol up to and including the given steps (a prefix of
+/// [`ALL_STEPS`]). The crash tests stop after every boundary.
+pub(crate) fn swap_rewrite_steps(
+    orig: &Path,
+    data_ranges: &[(u64, u64)],
+    steps: &[Step],
+) -> io::Result<()> {
+    // The temporary lives across the steps; the path also addresses it
+    // after the swap, where it names the swapped-out ORIGINAL.
+    let mut temp: Option<(PathBuf, File)> = None;
+    let temp_path = |temp: &Option<(PathBuf, File)>| temp.as_ref().map(|(p, _)| p.clone());
+    // Set once the exchange succeeded: from then on the temporary path
+    // names the swapped-out ORIGINAL, which the error cleanup below must
+    // never delete (the next run's sweep owns it).
+    let mut exchanged = false;
+
+    let run: io::Result<()> = (|| {
+        for &step in steps {
+            match step {
+                Step::TempCreated => temp = Some(create_temp(orig)?),
+                Step::Cloned => {
+                    let (_, tmp) = temp
+                        .as_ref()
+                        .expect("steps run in order: TempCreated first");
+                    let src = File::open(orig)?;
+                    ffi::ficlone(tmp, &src)?;
+                }
+                Step::RangesRewritten => {
+                    let (_, tmp) = temp
+                        .as_ref()
+                        .expect("steps run in order: TempCreated first");
+                    let src = File::open(orig)?;
+                    for &(offset, len) in data_ranges {
+                        copy_range(&src, tmp, offset, len)?;
+                    }
+                }
+                Step::Synced => {
+                    let (_, tmp) = temp
+                        .as_ref()
+                        .expect("steps run in order: TempCreated first");
+                    tmp.sync_all()?;
+                }
+                Step::MetadataCopied => {
+                    let path = temp_path(&temp).expect("steps run in order: TempCreated first");
+                    copy_metadata(orig, &path)?;
+                    // Sync once more so the copied metadata (mode, xattrs,
+                    // timestamps) is durable together with the data — after
+                    // this point nothing but the rename is pending.
+                    let (_, tmp) = temp
+                        .as_ref()
+                        .expect("steps run in order: TempCreated first");
+                    tmp.sync_all()?;
+                }
+                Step::Exchanged => {
+                    let path = temp_path(&temp).expect("steps run in order: TempCreated first");
+                    ffi::rename_exchange(orig, &path)?;
+                    exchanged = true;
+                    // The exchange is atomic; the parent-directory fsync makes
+                    // the NEW naming order durable across a power loss instead
+                    // of leaving it to journal replay order.
+                    let (dir, _) = ffi::parent_dir(orig)?;
+                    File::open(dir)?.sync_all()?;
+                }
+                Step::OldRemoved => {
+                    let path = temp_path(&temp).expect("steps run in order: TempCreated first");
+                    std::fs::remove_file(&path)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = run {
+        // Best-effort same-run cleanup: before the exchange the temporary
+        // is our partial clone — the process knows its path, so it does
+        // not have to wait for the next run's sweep. Cleanup errors are
+        // logged and never mask the original error. After a successful
+        // exchange the temporary path names the swapped-out ORIGINAL,
+        // which only the next run's sweep may remove.
+        if !exchanged {
+            if let Some((path, _)) = &temp {
+                match std::fs::remove_file(path) {
+                    Ok(()) => tracing::warn!(
+                        temporary = %path.display(),
+                        "removed the partial temporary after a failed rewrite"
+                    ),
+                    Err(cleanup) => tracing::warn!(
+                        temporary = %path.display(),
+                        error = %cleanup,
+                        "cannot remove the partial temporary; the next run's sweep will"
+                    ),
+                }
+            }
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Reports and removes the temporaries of interrupted runs under `dir`,
+/// recursing into subdirectories (leftovers are siblings of their original
+/// files, so they can sit anywhere in the tree). Returns how many were
+/// removed; each removal is logged (they are complete files, so removal
+/// loses nothing — the original or its rewritten replacement is under the
+/// real name). A failing entry (one that vanished mid-sweep, a
+/// prefix-named directory) is logged and skipped, never allowed to stop
+/// the sweep.
+pub fn sweep_leftovers(dir: &Path) -> io::Result<usize> {
+    let mut removed = 0;
+    sweep_inner(dir, &mut removed)?;
+    Ok(removed)
+}
+
+fn sweep_inner(dir: &Path, removed: &mut usize) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "cannot read a sweep entry");
+                continue;
+            }
+        };
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            // A subdirectory that cannot be read is logged and skipped —
+            // like every other sweep failure, it never stops the sweep.
+            if let Err(e) = sweep_inner(&entry.path(), removed) {
+                tracing::warn!(
+                    dir = %entry.path().display(),
+                    error = %e,
+                    "cannot sweep a subdirectory"
+                );
+            }
+            continue;
+        }
+        let is_temp = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(TEMP_PREFIX));
+        if !is_temp {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => {
+                tracing::warn!(
+                    leftover = %entry.path().display(),
+                    "removed a temporary left by an interrupted run"
+                );
+                *removed += 1;
+            }
+            Err(e) => tracing::warn!(
+                leftover = %entry.path().display(),
+                error = %e,
+                "cannot remove a leftover temporary"
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn temp_path(dir: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Relaxed);
+    dir.join(format!("{TEMP_PREFIX}{}-{n}", std::process::id()))
+}
+
+fn create_temp(orig: &Path) -> io::Result<(PathBuf, File)> {
+    let (dir, _) = ffi::parent_dir(orig)?;
+    loop {
+        let path = temp_path(&dir);
+        // create_new refuses to clobber: the counter makes collisions
+        // practically impossible, but a reused pid plus a leftover from a
+        // previous run of the same pid is the one case to survive.
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Copies one data range byte-identical from `src` to `dst` (pwrite loop;
+/// reading back from the source is the "compression" the filesystem then
+/// redoes on write).
+fn copy_range(src: &File, dst: &File, offset: u64, len: u64) -> io::Result<()> {
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut done = 0u64;
+    while done < len {
+        let want = usize::try_from(len - done)
+            .unwrap_or(chunk.len())
+            .min(chunk.len());
+        read_exact_at(src, &mut chunk[..want], offset + done)?;
+        write_all_at(dst, &chunk[..want], offset + done)?;
+        done += want as u64;
+    }
+    Ok(())
+}
+
+fn read_exact_at(f: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        let n = f.read_at(&mut buf[done..], offset + done as u64)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+fn write_all_at(f: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        let n = f.write_at(&buf[done..], offset + done as u64)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "pwrite returned 0",
+            ));
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+/// Owner, mode, xattrs, timestamps — spec section 2.4, in that order.
+fn copy_metadata(orig: &Path, tmp: &Path) -> io::Result<()> {
+    let md = std::fs::metadata(orig)?;
+    std::os::unix::fs::chown(tmp, Some(md.uid()), Some(md.gid()))?;
+    std::fs::set_permissions(
+        tmp,
+        std::fs::Permissions::from_mode(md.permissions().mode()),
+    )?;
+    copy_xattrs(orig, tmp)?;
+    copy_times(tmp, &md)?;
+    Ok(())
+}
+
+/// Copies every xattr the source lists. Namespaces the user cannot write
+/// (security.*, trusted.* without privileges) are skipped with a warning
+/// instead of failing the file; `user.*`, the namespace files actually
+/// carry here, always copies.
+fn copy_xattrs(orig: &Path, tmp: &Path) -> io::Result<()> {
+    for name in xattr::list(orig)? {
+        let Some(value) = xattr::get(orig, &name)? else {
+            continue;
+        };
+        if let Err(e) = xattr::set(tmp, &name, &value) {
+            let denied = matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+            );
+            if denied {
+                tracing::warn!(xattr = ?name, "cannot copy this xattr namespace; skipping");
+                continue;
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn copy_times(tmp: &Path, md: &std::fs::Metadata) -> io::Result<()> {
+    let accessed = system_time(md.atime(), md.atime_nsec());
+    let modified = system_time(md.mtime(), md.mtime_nsec());
+    let f = OpenOptions::new().write(true).open(tmp)?;
+    f.set_times(
+        std::fs::FileTimes::new()
+            .set_accessed(accessed)
+            .set_modified(modified),
+    )
+}
+
+fn system_time(secs: i64, nsecs: i64) -> std::time::SystemTime {
+    use std::time::{Duration, UNIX_EPOCH};
+    let base = if secs >= 0 {
+        UNIX_EPOCH + Duration::new(secs as u64, 0)
+    } else {
+        UNIX_EPOCH - Duration::new(secs.unsigned_abs(), 0)
+    };
+    if nsecs >= 0 {
+        base + Duration::new(0, nsecs as u32)
+    } else {
+        base - Duration::new(0, nsecs.unsigned_abs() as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::path::PathBuf;
+
+    /// Directory for temporary files. Defaults to the current one (the
+    /// repository lives on btrfs, which has FICLONE and renameat2);
+    /// overridden via an environment variable for machines whose cwd is
+    /// not on such a filesystem.
+    fn test_dir() -> PathBuf {
+        std::env::var_os("FSCOMPRESS_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Allows skipping the reflink/tests, but only explicitly, via an
+    /// environment variable — the same convention as fs-core's
+    /// FSDEDUP_ALLOW_NO_DEDUP. The test filesystem here is btrfs, so by
+    /// default the tests must run and fail for real if something is wrong.
+    fn skip_if_not_allowed(test: &str) -> bool {
+        if std::env::var_os("FSCOMPRESS_ALLOW_NO_BTRFS").is_some() {
+            eprintln!(
+                "skip: {test} (FSCOMPRESS_ALLOW_NO_BTRFS is set; this machine is assumed to lack btrfs)"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn leftovers(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(TEMP_PREFIX))
+            })
+            .count()
+    }
+
+    /// The crash-safety contract, walked through every step boundary:
+    /// after each simulated kill (the protocol stopped there), the original
+    /// path still resolves to the complete original content.
+    #[test]
+    fn every_kill_point_leaves_the_original_complete() {
+        if skip_if_not_allowed("every_kill_point_leaves_the_original_complete") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let data: Vec<u8> = (0..256u32 * 1024).map(|i| (i % 251) as u8).collect();
+        let path = dir.path().join("victim");
+        std::fs::write(&path, &data).unwrap();
+        let ranges = [(0u64, data.len() as u64)];
+
+        for k in 0..=ALL_STEPS.len() {
+            let reached = ALL_STEPS[..k].last().copied();
+            swap_rewrite_steps(&path, &ranges, &ALL_STEPS[..k]).unwrap();
+
+            // The invariant: the original path is complete, byte-for-byte.
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                data,
+                "original corrupted after stopping at step {k:?}"
+            );
+            // The original size never changes either.
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), data.len() as u64);
+
+            match reached {
+                // Nothing ran: no temporary, original inode untouched.
+                None => assert_eq!(leftovers(dir.path()), 0),
+                // The swap happened: the original path names the new inode
+                // (which holds the identical content); everything before:
+                // the original inode is untouched and the temporary sits
+                // next to it. After the swap ran but before the removal,
+                // the OLD inode is the leftover.
+                Some(Step::Exchanged) => {
+                    assert_eq!(leftovers(dir.path()), 1);
+                    let leftover = std::fs::read_dir(dir.path())
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .find(|e| {
+                            e.file_name()
+                                .to_str()
+                                .is_some_and(|n| n.starts_with(TEMP_PREFIX))
+                        })
+                        .map(|e| e.path())
+                        .expect("the swapped-out original is the leftover");
+                    assert_eq!(
+                        std::fs::read(leftover).unwrap(),
+                        data,
+                        "the swapped-out old file must be complete too"
+                    );
+                }
+                Some(Step::OldRemoved) => assert_eq!(leftovers(dir.path()), 0),
+                Some(_) => {
+                    assert_eq!(
+                        leftovers(dir.path()),
+                        1,
+                        "a kill before the swap leaves exactly one temporary"
+                    );
+                }
+            }
+
+            // A later run sweeps the leftover away; the victim file itself
+            // (no temp prefix) survives the sweep.
+            let before_sweep = leftovers(dir.path());
+            let removed = sweep_leftovers(dir.path()).unwrap();
+            assert_eq!(removed, before_sweep, "the sweep reports what it removed");
+            assert_eq!(
+                leftovers(dir.path()),
+                0,
+                "the sweep must clean every temporary"
+            );
+
+            // Reset for the next prefix: recreate the victim in its
+            // pre-run state.
+            std::fs::write(&path, &data).unwrap();
+        }
+    }
+
+    #[test]
+    fn dry_run_creates_nothing_and_changes_nothing() {
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let path = dir.path().join("dry");
+        std::fs::write(&path, b"unchanged").unwrap();
+        swap_rewrite(&path, &[(0, 9)], true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+        assert_eq!(leftovers(dir.path()), 0);
+    }
+
+    #[test]
+    fn the_sweep_removes_only_its_own_prefix() {
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        std::fs::write(dir.path().join(".fscompress-tmp-999-7"), b"leftover").unwrap();
+        std::fs::write(dir.path().join("real-file"), b"keep").unwrap();
+        // Not our prefix: ".fscompress-tmp2-..." has no dash before the 2.
+        std::fs::write(dir.path().join(".fscompress-tmp2-1"), b"keep too").unwrap();
+        let removed = sweep_leftovers(dir.path()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!dir.path().join(".fscompress-tmp-999-7").exists());
+        assert!(dir.path().join("real-file").exists());
+        assert!(dir.path().join(".fscompress-tmp2-1").exists());
+    }
+
+    /// The real swap on a real file with embedded holes: content, size,
+    /// hole and timestamps survive; the inode changes (the names really
+    /// swapped); a second swap works just the same.
+    #[test]
+    fn live_swap_preserves_content_holes_and_times() {
+        if skip_if_not_allowed("live_swap_preserves_content_holes_and_times") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let path = dir.path().join("holed");
+
+        // 4 KiB of data, a 1 MiB hole, 4 KiB of data.
+        let head = vec![0xA5u8; 4096];
+        let tail = vec![0x5Au8; 4096];
+        let mut f = File::create(&path).unwrap();
+        f.write_all(&head).unwrap();
+        f.seek(SeekFrom::Start(4096 + (1 << 20))).unwrap();
+        f.write_all(&tail).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        let before = std::fs::metadata(&path).unwrap();
+        let old_ino = before.ino();
+        let old_modified = before.modified().unwrap();
+        let ranges = [(0u64, 4096), (4096 + (1 << 20), 4096)];
+
+        swap_rewrite(&path, &ranges, false).unwrap();
+
+        let after = std::fs::metadata(&path).unwrap();
+        assert_ne!(after.ino(), old_ino, "the names did not really swap");
+        assert_eq!(after.len(), before.len(), "size changed");
+        // The hole is still a hole: allocation stays in the data-extent
+        // ballpark, not anywhere near 1 MiB.
+        assert!(
+            after.blocks() * 512 <= 64 * 1024,
+            "the hole filled in: {} bytes allocated",
+            after.blocks() * 512
+        );
+        // Timestamps were copied onto the new inode.
+        assert_eq!(after.modified().unwrap(), old_modified);
+
+        let mut expected = head;
+        expected.resize(4096 + (1 << 20), 0);
+        expected.extend_from_slice(&tail);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+        // A second swap over the (now different) inode works just the same.
+        swap_rewrite(&path, &ranges, false).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert_eq!(leftovers(dir.path()), 0);
+    }
+
+    /// Owner, mode, xattrs and timestamps travel to the new inode.
+    #[test]
+    fn metadata_survives_the_swap() {
+        if skip_if_not_allowed("metadata_survives_the_swap") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let path = dir.path().join("meta");
+        std::fs::write(&path, b"metadata carrier").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        xattr::set(&path, "user.fscompress-test", b"present").unwrap();
+
+        let before = std::fs::metadata(&path).unwrap();
+        // A recognizable, non-current mtime, set through the same std API
+        // the protocol's metadata step uses.
+        let stamp = system_time(1_600_000_000, 123_456_789);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(stamp)
+                    .set_modified(stamp),
+            )
+            .unwrap();
+
+        swap_rewrite(&path, &[(0, 16)], false).unwrap();
+
+        let after = std::fs::metadata(&path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(after.permissions().mode() & 0o777, 0o640);
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(
+            xattr::get(&path, "user.fscompress-test")
+                .unwrap()
+                .as_deref(),
+            Some(&b"present"[..])
+        );
+        let stamp_sys = system_time(1_600_000_000, 123_456_789);
+        assert_eq!(after.modified().unwrap(), stamp_sys);
+        assert_eq!(
+            after.accessed().unwrap(),
+            stamp_sys,
+            "atime should travel with mtime"
+        );
+    }
+}
