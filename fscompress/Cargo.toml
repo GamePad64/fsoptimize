@@ -21,7 +21,7 @@ signal-hook = "0.4"
 # The copy-swap rewrite copies xattrs; the crate is Unix-only, like the
 # whole rewrite route.
 [target.'cfg(unix)'.dependencies]
-xattr = "0.2"
+xattr = "1"
 
 [dev-dependencies]
 tempfile = "3"
