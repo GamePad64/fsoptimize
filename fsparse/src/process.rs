@@ -265,6 +265,40 @@ mod tests {
         (path, data)
     }
 
+    /// The real world is not block-aligned: the kernel rounds the last
+    /// extent's length up to the block size, and before the backend capped
+    /// extents at EOF, every file with a partial final block (i.e. nearly
+    /// every real file — a 144 MB .deb, a 1000×1000-byte fixture) died in
+    /// `read_exact_at` with "unexpected end of file". Pinned end to end.
+    #[test]
+    fn an_unaligned_file_is_processed_not_skipped() {
+        if skip_if_punch_not_allowed("an_unaligned_file_is_processed_not_skipped") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        // 1 000 000 bytes: 244 full 4K blocks + 1984-byte tail; the same
+        // two-hole shape as `two_hole_file`, so the plan is comparable —
+        // the tail is data, the only zeros are the two interior holes.
+        let kib = KIB as usize;
+        let mut data = vec![0u8; 1_000_000];
+        data[..64 * kib].fill(b'A');
+        data[128 * kib..192 * kib].fill(b'B');
+        data[256 * kib..].fill(b'C');
+        let path = dir.path().join("unaligned");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&data).unwrap();
+        f.sync_all().unwrap();
+        assert_ne!(data.len() % 4096, 0, "the fixture must be unaligned");
+
+        let outcome = process_file(&ctx(RealPunch, false), &path, None, None)
+            .expect("an unaligned file is processed, not skipped");
+
+        assert_eq!(outcome.runs, 2);
+        assert_eq!(outcome.bytes_released, 128 * KIB);
+        assert_eq!(std::fs::read(&path).unwrap(), data, "content unchanged");
+        assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, data.len());
+    }
+
     /// What `du` reports, in bytes.
     fn allocated(path: &Path) -> u64 {
         std::fs::metadata(path).unwrap().st_blocks() as u64 * 512

@@ -44,14 +44,28 @@ impl FsBackend for LinuxBackend {
     }
 
     fn extents(&self, h: &File) -> io::Result<Vec<Extent>> {
+        // The kernel rounds the last extent's `fe_length` up to the block
+        // size, so a file whose size is not a multiple of the block size
+        // gets an extent reaching past EOF (verified live on btrfs: a
+        // 144 849 192-byte file reported as 144 850 944). Any consumer
+        // reading over `fe_length` then hits EOF mid-read — the reason
+        // fsparse skipped every unaligned file with "unexpected end of
+        // file". Capped here, at the boundary, so every `Extent` consumer
+        // sees the same EOF-honest lengths the Windows backend already
+        // documents for its retrieval-pointer walk (`os::retrieval_extents`).
+        let size = self.size(h)?;
         Ok(ffi::fiemap_all(h)?
             .into_iter()
-            .map(|e| Extent {
-                logical: e.fe_logical,
-                physical: e.fe_physical,
-                len: e.fe_length,
-                flags: ExtentFlags(e.fe_flags),
+            .map(|e| {
+                let len = e.fe_length.min(size.saturating_sub(e.fe_logical));
+                Extent {
+                    logical: e.fe_logical,
+                    physical: e.fe_physical,
+                    len,
+                    flags: ExtentFlags(e.fe_flags),
+                }
             })
+            .filter(|e| e.len > 0)
             .collect())
     }
 
@@ -189,6 +203,63 @@ mod tests {
         let mut buf = vec![0u8; 4096];
         crate::fs::read_exact_at(&be, &h, &mut buf, 4096).unwrap();
         assert_eq!(buf, &data[4096..8192]);
+    }
+
+    /// The kernel rounds the last extent's `fe_length` up to the block size,
+    /// so on a file whose size is not a multiple of the block size FIEMAP
+    /// reports an extent reaching past EOF (btrfs: verified live — a
+    /// 144 849 192-byte .deb came back as one extent of 144 850 944). A
+    /// consumer that trusts `fe_length` and does `read_exact_at` over the
+    /// extent then hits EOF on the final chunk — fsparse skipped every such
+    /// file with "unexpected end of file". `extents()` caps at the size:
+    /// the same EOF-honest contract the Windows backend documents for its
+    /// retrieval-pointer walk (`os::retrieval_extents`).
+    #[test]
+    fn extents_are_capped_at_the_file_size() {
+        // 4097 bytes: the last extent claims a full second block; only the
+        // first byte of it is inside the file.
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let path = write_file(dir.path(), "tail", &[0xABu8; 4097]);
+
+        let be = LinuxBackend;
+        let h = be.open_ro(&path).unwrap();
+        let size = be.size(&h).unwrap();
+        let exts = be.extents(&h).unwrap();
+
+        assert!(!exts.is_empty(), "FIEMAP returned no extents");
+        for e in &exts {
+            assert!(
+                e.logical + e.len <= size,
+                "extent [{}, {}) reaches past the file size {size}",
+                e.logical,
+                e.logical + e.len
+            );
+        }
+        let covered: u64 = exts.iter().map(|e| e.len).sum();
+        assert_eq!(
+            covered, size,
+            "the capped extents must cover exactly the file"
+        );
+    }
+
+    /// The cap must not eat real data on an aligned file: extents still
+    /// cover the whole size, and the multi-extent case (a hole splitting
+    /// the map) keeps its per-extent bounds.
+    #[test]
+    fn capping_keeps_aligned_files_whole() {
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let path = write_file(dir.path(), "aligned", &vec![7u8; 3 * 4096]);
+
+        let be = LinuxBackend;
+        let h = be.open_ro(&path).unwrap();
+        let size = be.size(&h).unwrap();
+        let exts = be.extents(&h).unwrap();
+
+        let covered: u64 = exts.iter().map(|e| e.len).sum();
+        assert_eq!(covered, size, "an aligned file keeps its full coverage");
+        for e in &exts {
+            assert!(e.logical + e.len <= size);
+        }
     }
 
     /// Allows skipping the dedup tests, but only explicitly, via an
