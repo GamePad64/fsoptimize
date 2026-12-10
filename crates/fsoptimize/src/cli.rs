@@ -7,7 +7,7 @@ use clap::Parser;
 
 use fscompress::cli::{parse_algo, Algo, AlgoError};
 
-use crate::plan::{parse_phases, Phase, PhasesError};
+use crate::plan::Phase;
 
 /// The `fsoptimize` command line (spec §4). The per-phase flags are
 /// passthroughs: they are validated here as far as possible without
@@ -28,11 +28,17 @@ pub struct Args {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Comma-separated subset of sparse,compress,dedup to run, in any
-    /// order (the canonical order sparse -> compress -> dedup is enforced;
-    /// default: all three)
-    #[arg(long, value_name = "LIST", default_value = "sparse,compress,dedup")]
-    pub phases: String,
+    /// Punch holes into zero runs (the sparse phase)
+    #[arg(short = 's', long)]
+    pub sparse: bool,
+
+    /// Recompress with filesystem-native compression (the compress phase)
+    #[arg(short = 'c', long)]
+    pub compress: bool,
+
+    /// Share identical blocks via reflinks (the dedup phase)
+    #[arg(short = 'd', long)]
+    pub dedup: bool,
 
     /// Shared hashfile: the sparse phase's unchanged-file cache and the
     /// dedup phase's anchors (absent: no warm behavior, honest one-shot)
@@ -126,8 +132,9 @@ pub struct Config {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
-    #[error(transparent)]
-    Phases(#[from] PhasesError),
+    /// No phase was selected: `-s/-c/-d` are all absent.
+    #[error("nothing to do: pick at least one phase (-s/--sparse, -c/--compress, -d/--dedup)")]
+    NoPhases,
     #[error(transparent)]
     Algo(#[from] AlgoError),
     #[error("--min-hole-size: {0}")]
@@ -169,7 +176,21 @@ impl Config {
         let cfg = Config {
             paths: args.paths.clone(),
             dry_run: args.dry_run,
-            phases: parse_phases(&args.phases)?,
+            phases: {
+                // The flags are the selection; the canonical order is not
+                // configurable (plan.rs sorts by declaration order).
+                let mut picked = Vec::new();
+                if args.sparse {
+                    picked.push(Phase::Sparse);
+                }
+                if args.compress {
+                    picked.push(Phase::Compress);
+                }
+                if args.dedup {
+                    picked.push(Phase::Dedup);
+                }
+                picked
+            },
             hashfile: args.hashfile.clone(),
             min_hole_size,
             algo,
@@ -184,7 +205,11 @@ impl Config {
             verbose: args.verbose,
             no_progress: args.no_progress,
         };
-        cfg.validate()?;
+        if args.sparse || args.compress || args.dedup {
+            cfg.validate()?;
+        } else {
+            return Err(ConfigError::NoPhases);
+        }
         Ok(cfg)
     }
 
@@ -235,7 +260,21 @@ mod tests {
     }
 
     fn parse(args: &[&str]) -> Config {
-        cli(args).expect("arguments must parse into a config")
+        // The tests below care about the other flags, not the phase
+        // selection: one phase is included so the NoPhases gate passes —
+        // unless the test itself picks phases.
+        let has_phase = args
+            .iter()
+            .any(|a| ["-s", "-c", "-d", "--sparse", "--compress", "--dedup"].contains(a));
+        let full: Vec<&str> = std::iter::once("fsoptimize")
+            .chain(if has_phase { vec![] } else { vec!["-s"] })
+            .chain(args.iter().copied())
+            .collect();
+        match Args::try_parse_from(&full) {
+            Ok(a) => Config::from_args(&a).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+        .expect("arguments must parse into a config")
     }
 
     const ALL: [Phase; 3] = [Phase::Sparse, Phase::Compress, Phase::Dedup];
@@ -245,8 +284,9 @@ mod tests {
         let cfg = parse(&["/data"]);
         assert_eq!(cfg.paths, vec![PathBuf::from("/data")]);
         assert_eq!(
-            cfg.phases, ALL,
-            "--phases defaults to everything, in canonical order"
+            cfg.phases,
+            vec![Phase::Sparse],
+            "the test harness adds -s; a bare invocation is rejected by NoPhases"
         );
         assert!(!cfg.dry_run);
         assert_eq!(cfg.hashfile, None);
@@ -280,8 +320,8 @@ mod tests {
     fn every_flag_reaches_the_config() {
         let cfg = parse(&[
             "--dry-run",
-            "--phases",
-            "dedup,sparse",
+            "-d",
+            "-s",
             "--hashfile",
             "/var/optimize.db",
             "--min-hole-size",
@@ -312,7 +352,7 @@ mod tests {
         assert_eq!(
             cfg.phases,
             vec![Phase::Sparse, Phase::Dedup],
-            "reordered to canonical order"
+            "flag order is irrelevant; canonical order enforced"
         );
         assert_eq!(cfg.hashfile, Some(PathBuf::from("/var/optimize.db")));
         assert_eq!(cfg.min_hole_size, Some(64 * 1024));
@@ -334,25 +374,24 @@ mod tests {
     }
 
     #[test]
-    fn phases_selection_is_validated_both_ways() {
-        // Accepted: any subset, any order, reordered to canonical.
+    fn phase_flags_pick_the_selection() {
+        // Any subset runs; the canonical order comes from the enum.
         assert_eq!(
-            parse(&["--phases", "dedup,sparse", "/data"]).phases,
+            parse(&["-d", "-s", "/data"]).phases,
             vec![Phase::Sparse, Phase::Dedup]
         );
         assert_eq!(
-            parse(&["--phases", "compress", "/data"]).phases,
+            parse(&["--compress", "/data"]).phases,
             vec![Phase::Compress]
         );
         assert_eq!(
-            parse(&["--phases", "dedup,compress,sparse", "/data"]).phases,
+            parse(&["--sparse", "--compress", "--dedup", "/data"]).phases,
             ALL
         );
-        // Rejected: unknown names, empty selections, empty items, duplicates.
-        assert!(cli(&["--phases", "bogus", "/data"]).is_err());
-        assert!(cli(&["--phases", "", "/data"]).is_err());
-        assert!(cli(&["--phases", "sparse,", "/data"]).is_err());
-        assert!(cli(&["--phases", "sparse,sparse", "/data"]).is_err());
+        // Rejected: an empty selection is nothing to do.
+        assert!(cli(&["/data"]).is_err());
+        // All three flags at once are accepted, long or short.
+        assert_eq!(parse(&["-s", "-c", "-d", "/data"]).phases, ALL);
     }
 
     #[test]
@@ -416,7 +455,9 @@ mod tests {
             .to_string();
         for flag in [
             "--dry-run",
-            "--phases",
+            "-s, --sparse",
+            "-c, --compress",
+            "-d, --dedup",
             "--hashfile",
             "--min-hole-size",
             "--algo",

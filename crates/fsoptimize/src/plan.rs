@@ -42,52 +42,6 @@ impl Phase {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum PhasesError {
-    #[error("--phases is empty; expected a comma-separated subset of sparse,compress,dedup")]
-    Empty,
-    #[error("--phases: empty phase name in {list:?}")]
-    EmptyItem { list: String },
-    #[error("--phases: unknown phase {name:?}; expected a subset of sparse,compress,dedup")]
-    Unknown { name: String },
-    #[error("--phases: {name} is listed twice")]
-    Duplicate { name: String },
-}
-
-/// Parses `--phases`: a comma-separated subset of the phase names, in any
-/// order, reordered into the canonical order — the order is not
-/// configurable, only the selection is (spec §2.2).
-pub fn parse_phases(s: &str) -> Result<Vec<Phase>, PhasesError> {
-    if s.trim().is_empty() {
-        return Err(PhasesError::Empty);
-    }
-    let mut picked = Vec::new();
-    for item in s.split(',') {
-        let name = item.trim();
-        if name.is_empty() {
-            return Err(PhasesError::EmptyItem { list: s.to_owned() });
-        }
-        let phase = Phase::ALL
-            .iter()
-            .copied()
-            .find(|p| p.name() == name)
-            .ok_or_else(|| PhasesError::Unknown {
-                name: name.to_owned(),
-            })?;
-        if picked.contains(&phase) {
-            return Err(PhasesError::Duplicate {
-                name: name.to_owned(),
-            });
-        }
-        picked.push(phase);
-    }
-    // The derived Ord sorts by declaration order, which is the canonical
-    // run order: whatever the user wrote, the phases run sparse first and
-    // dedup last (spec §2.2).
-    picked.sort_unstable();
-    Ok(picked)
-}
-
 /// What a run will do: the selected phases in canonical order plus the
 /// scope they run over. The dry-run plan renders from this; the engine
 /// (a later task of the implementation plan) executes from it.
@@ -139,86 +93,15 @@ pub fn render(plan: &Plan) -> String {
 mod tests {
     use super::*;
 
-    // --- parse_phases: the selection is free, the order is not ---
-
-    #[test]
-    fn the_default_selects_everything_in_canonical_order() {
-        assert_eq!(
-            parse_phases("sparse,compress,dedup"),
-            Ok(vec![Phase::Sparse, Phase::Compress, Phase::Dedup])
-        );
-    }
-
-    #[test]
-    fn a_subset_is_reordered_to_canonical_order() {
-        // The user may name the phases in any order; the run order stays
-        // sparse -> compress -> dedup (spec §2.2).
-        assert_eq!(
-            parse_phases("dedup,sparse"),
-            Ok(vec![Phase::Sparse, Phase::Dedup])
-        );
-        assert_eq!(
-            parse_phases("dedup,compress,sparse"),
-            Ok(vec![Phase::Sparse, Phase::Compress, Phase::Dedup])
-        );
-        assert_eq!(parse_phases("compress"), Ok(vec![Phase::Compress]));
-    }
-
-    #[test]
-    fn names_tolerate_surrounding_whitespace() {
-        assert_eq!(
-            parse_phases(" dedup , sparse "),
-            Ok(vec![Phase::Sparse, Phase::Dedup])
-        );
-    }
+    // --- the declaration order is the canonical order ---
 
     #[test]
     fn the_declaration_order_is_the_canonical_order() {
-        // parse_phases sorts by the derived Ord, so a careless enum
-        // reorder would silently change the run order.
+        // Whatever reorders the selection sorts by the derived Ord, so a
+        // careless enum reorder would silently change the run order.
         assert!(Phase::Sparse < Phase::Compress);
         assert!(Phase::Compress < Phase::Dedup);
         assert_eq!(Phase::ALL, [Phase::Sparse, Phase::Compress, Phase::Dedup]);
-    }
-
-    #[test]
-    fn an_unknown_phase_is_rejected() {
-        assert_eq!(
-            parse_phases("sparse,garbage"),
-            Err(PhasesError::Unknown {
-                name: "garbage".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn an_empty_selection_is_rejected() {
-        assert_eq!(parse_phases(""), Err(PhasesError::Empty));
-        assert_eq!(parse_phases("   "), Err(PhasesError::Empty));
-    }
-
-    #[test]
-    fn an_empty_item_is_rejected() {
-        assert_eq!(
-            parse_phases("sparse,"),
-            Err(PhasesError::EmptyItem {
-                list: "sparse,".to_owned()
-            })
-        );
-        assert!(matches!(
-            parse_phases(","),
-            Err(PhasesError::EmptyItem { .. })
-        ));
-    }
-
-    #[test]
-    fn a_duplicate_phase_is_rejected() {
-        assert_eq!(
-            parse_phases("sparse,sparse"),
-            Err(PhasesError::Duplicate {
-                name: "sparse".to_owned()
-            })
-        );
     }
 
     // --- render: the plan text ---

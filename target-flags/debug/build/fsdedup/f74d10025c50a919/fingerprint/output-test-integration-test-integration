@@ -1,0 +1,1 @@
+{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["anyhow","assert_cmd","clap","indicatif","predicates","proptest","rayon","rusqlite","rustix","signal_hook","thiserror","tracing","tracing_subscriber","xxhash_rust"]}
