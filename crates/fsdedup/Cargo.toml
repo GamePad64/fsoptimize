@@ -6,23 +6,17 @@ description = "Block-level deduplicator for reflink filesystems"
 license = "MIT"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
 fs-core = { path = "../fs-core" }
 rayon = "1"
 dashmap = "6"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 rustix = { version = "1", features = ["std"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-indicatif = "0.18"
 rusqlite = "0.40" # same pin as fs-core; on Linux features unify on its "bundled"
 thiserror = "2"
 anyhow = "1"
-signal-hook = "0.4"
 tempfile = "3"
 
 [dev-dependencies]
-assert_cmd = "2"
-predicates = "3"
 proptest = "1"
 walkdir = "2"

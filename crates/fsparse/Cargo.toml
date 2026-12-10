@@ -6,17 +6,14 @@ description = "Punches holes into zero runs of existing files"
 license = "MIT"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
 fs-core = { path = "../fs-core" }
-indicatif = "0.18" # same spinner as fsdedup; the engine sees only Progress
+clap = { version = "4", features = ["derive"] }
 rayon = "1"
 rusqlite = "0.40" # same pin as fs-core; on Linux features unify on its "bundled"
 rustix = { version = "1", features = ["fs", "std"] }
-signal-hook = "0.4"
 tempfile = "3"
 thiserror = "2"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # macOS punch primitive (`fcntl(F_PUNCHHOLE)`, os-port task 2). The Linux
 # build stays on rustix and gains no libc dependency (plan global

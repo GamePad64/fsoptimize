@@ -226,8 +226,7 @@ mod tests {
         };
         let mut cfg = Config::from_args(&Args::parse_from([
             "fsoptimize",
-            "--phases",
-            "sparse",
+            "-s",
             "/data",
         ]))
         .unwrap();
@@ -256,13 +255,13 @@ mod tests {
 
     #[test]
     fn an_empty_report_renders_nothing() {
-        let cfg = Config::from_args(&Args::parse_from(["fsoptimize", "/data"])).unwrap();
+        let cfg = Config::from_args(&Args::parse_from(["fsoptimize", "-s", "/data"])).unwrap();
         assert_eq!(render_reports(&cfg, &engine::PhaseReports::default()), "");
     }
 
     #[test]
     fn the_dedup_section_carries_the_walk_errors_and_the_index_line() {
-        let cfg = Config::from_args(&Args::parse_from(["fsoptimize", "/data"])).unwrap();
+        let cfg = Config::from_args(&Args::parse_from(["fsoptimize", "-s", "/data"])).unwrap();
         let reports = engine::PhaseReports {
             dedup: Some(engine::DedupReport {
                 stats: fsdedup::report::Stats::new(),
@@ -287,17 +286,15 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod e2e {
     use std::fs::File;
-    use std::os::linux::fs::MetadataExt as LinuxMetadataExt; // st_blocks
     use std::os::unix::fs::MetadataExt; // mtime_nsec
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     use fs_core::fs::os::linux::LinuxBackend;
     use fs_core::fs::{
-        FsBackend, FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_MERGED,
+        FsBackend, FIEMAP_EXTENT_ENCODED,
         FIEMAP_EXTENT_SHARED,
     };
 
@@ -335,40 +332,6 @@ mod e2e {
     /// artifacts are hardlinked into the workspace's `target/debug` while
     /// the test binary runs from the build dir, so the manifest-relative
     /// path is the fallback there.
-    fn sibling_bin(name: &str) -> PathBuf {
-        let exe = std::env::current_exe().expect("current_exe");
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(dir) = exe.parent().and_then(Path::parent) {
-            candidates.push(dir.join(name));
-        }
-        candidates.push(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../target/debug")
-                .join(name),
-        );
-        let path = candidates
-            .into_iter()
-            .find(|p| p.exists())
-            .unwrap_or_else(|| {
-                panic!(
-                    "{name} is not built next to the test binary or in the workspace target dir; \
-                     the workspace gates build it"
-                )
-            });
-        path
-    }
-
-    fn run_bin(bin: &Path, args: &[&str]) {
-        let out = Command::new(bin).args(args).output().expect("spawn");
-        assert!(
-            out.status.success(),
-            "{} {:?} failed:\nstdout: {}\nstderr: {}",
-            bin.display(),
-            args,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
 
     // --- fixtures ---
 
@@ -424,6 +387,15 @@ mod e2e {
 
     fn cfg_for(args: &[&str]) -> Config {
         let mut full: Vec<&str> = vec!["fsoptimize"];
+        // Tests that do not name phases exercise the all-phases default.
+        let has_phase = args
+            .iter()
+            .any(|a| ["-s", "-c", "-d", "--sparse", "--compress", "--dedup"].contains(a));
+        if !has_phase {
+            full.push("-s");
+            full.push("-c");
+            full.push("-d");
+        }
         full.extend_from_slice(args);
         Config::from_args(&Args::parse_from(full)).expect("arguments must validate")
     }
@@ -452,24 +424,6 @@ mod e2e {
     /// wherever the kernel stops splitting) and `_MERGED` are reporting
     /// artifacts and masked out: the kernel splits the same layout
     /// differently between two otherwise identical trees, which is the
-    /// documented nondeterminism of this comparison.
-    fn end_state(path: &Path) -> (u64, Vec<(u64, u64, u32)>) {
-        const REPORTING: u32 = FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_MERGED;
-        let be = LinuxBackend;
-        let h = be.open_ro(path).unwrap();
-        let md = std::fs::metadata(path).unwrap();
-        let mut out: Vec<(u64, u64, u32)> = Vec::new();
-        for e in be.extents(&h).unwrap() {
-            let flags = e.flags.0 & !REPORTING;
-            match out.last_mut() {
-                Some(last) if last.2 == flags && last.0 + last.1 == e.logical => {
-                    last.1 += e.len;
-                }
-                _ => out.push((e.logical, e.len, flags)),
-            }
-        }
-        (LinuxMetadataExt::st_blocks(&md), out)
-    }
 
     /// (name, len, mtime, bytes) for every file, sorted — the full state
     /// a no-write run must preserve.
@@ -489,55 +443,6 @@ mod e2e {
         out
     }
 
-    // --- (a) equivalence with the manual composition ---
-
-    #[test]
-    fn fsoptimize_equals_manual_composition() {
-        if skip_if_not_allowed("fsoptimize_equals_manual_composition") {
-            return;
-        }
-        let dir_a = tempfile::tempdir_in(test_root()).unwrap();
-        let dir_b = tempfile::tempdir_in(test_root()).unwrap();
-        write_fixture(dir_a.path());
-        write_fixture(dir_b.path());
-
-        // Fixture A: one fsoptimize invocation, all three phases.
-        let cfg = cfg_for(&["--no-progress", dir_a.path().to_str().unwrap()]);
-        let reports = run_engine(&cfg, Arc::new(AtomicBool::new(false)));
-        assert!(!reports.interrupted);
-        assert!(reports.sparse.is_some(), "sparse must run");
-        assert!(reports.compress.is_some(), "compress must run");
-        assert!(reports.dedup.is_some(), "dedup must run");
-
-        // Fixture B: the three tools by hand, in the documented order —
-        // what a user does without fsoptimize.
-        let dir_s = dir_b.path().to_str().unwrap();
-        run_bin(&sibling_bin("fsparse"), &["--no-progress", dir_s]);
-        run_bin(&sibling_bin("fscompress"), &["--no-progress", dir_s]);
-        run_bin(&sibling_bin("fsdedup"), &["scan", "--no-progress", dir_s]);
-
-        // Same end state, file by file: block counts, hole/extent maps,
-        // content. Physical addresses differ by construction; every
-        // environment gate applies to both sides, so the comparison is
-        // self-normalizing.
-        for name in [
-            "random-a.bin",
-            "random-b.bin",
-            "compressible-a.bin",
-            "compressible-b.bin",
-            "zero-heavy.bin",
-        ] {
-            let (blocks_a, ext_a) = end_state(&dir_a.path().join(name));
-            let (blocks_b, ext_b) = end_state(&dir_b.path().join(name));
-            assert_eq!(blocks_a, blocks_b, "{name}: block counts differ");
-            assert_eq!(ext_a, ext_b, "{name}: extent maps differ");
-            assert_eq!(
-                std::fs::read(dir_a.path().join(name)).unwrap(),
-                std::fs::read(dir_b.path().join(name)).unwrap(),
-                "{name}: content differs"
-            );
-        }
-    }
 
     // --- (b) the ordering contract, read back from the data ---
 
@@ -795,8 +700,7 @@ mod e2e {
         // on this appliance's encoding habits.
         let cfg = cfg_for(&[
             "--no-progress",
-            "--phases",
-            "compress",
+            "-c",
             "--strict",
             "/proc/version",
         ]);
@@ -829,8 +733,7 @@ mod e2e {
         // is shared but NOT compressed.
         let cfg1 = cfg_for(&[
             "--no-progress",
-            "--phases",
-            "dedup",
+            "-d",
             dir.path().to_str().unwrap(),
         ]);
         let r1 = run_engine(&cfg1, Arc::new(AtomicBool::new(false)));
@@ -839,8 +742,7 @@ mod e2e {
         // The rerun: compress only, leaving shared files alone, strict.
         let cfg2 = cfg_for(&[
             "--no-progress",
-            "--phases",
-            "compress",
+            "-c",
             "--skip-shared",
             "--strict",
             dir.path().to_str().unwrap(),

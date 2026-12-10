@@ -388,8 +388,9 @@ mod tests {
     fn cfg() -> Config {
         Config::from_args(&Args::parse_from([
             "fsoptimize",
-            "--phases",
-            "sparse,compress,dedup",
+            "-s",
+            "-c",
+            "-d",
             "/data",
         ]))
         .expect("defaults must validate")
@@ -416,7 +417,7 @@ mod tests {
     fn the_phases_run_sparse_then_compress_then_dedup() {
         // The user named them backwards; the call order is canonical.
         let mut cfg = cfg();
-        cfg.phases = crate::plan::parse_phases("dedup,compress,sparse").unwrap();
+        cfg.phases = vec![Phase::Sparse, Phase::Compress, Phase::Dedup];
         let mut driver = RecordingDriver::new();
         let reports = run_with(&cfg, &mut driver);
         assert_eq!(
@@ -429,7 +430,7 @@ mod tests {
     #[test]
     fn a_subset_runs_in_canonical_order() {
         let mut cfg = cfg();
-        cfg.phases = crate::plan::parse_phases("dedup,sparse").unwrap();
+        cfg.phases = vec![Phase::Sparse, Phase::Dedup];
         let mut driver = RecordingDriver::new();
         let reports = run_with(&cfg, &mut driver);
         assert_eq!(driver.calls, vec![Phase::Sparse, Phase::Dedup]);
@@ -494,7 +495,7 @@ mod tests {
     fn a_dry_run_of_a_wet_phase_only_runs_nothing() {
         let mut cfg = cfg();
         cfg.dry_run = true;
-        cfg.phases = crate::plan::parse_phases("dedup").unwrap();
+        cfg.phases = vec![Phase::Dedup];
         let mut driver = RecordingDriver::new();
         let reports = run_with(&cfg, &mut driver);
         assert!(driver.calls.is_empty(), "{:?}", driver.calls);
@@ -544,7 +545,7 @@ mod tests {
 
         let mut cfg = cfg();
         cfg.paths = vec![dir.path().to_path_buf()];
-        cfg.phases = crate::plan::parse_phases("compress,sparse").unwrap();
+        cfg.phases = vec![Phase::Sparse, Phase::Compress];
         cfg.no_progress = true;
 
         let mut driver = RealDriver;
