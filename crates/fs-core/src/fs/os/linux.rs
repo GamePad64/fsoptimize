@@ -73,6 +73,17 @@ impl FsBackend for LinuxBackend {
         h.read_at(buf, offset)
     }
 
+    fn advise_willneed(&self, h: &File, offset: u64, len: u64) -> io::Result<()> {
+        use rustix::fd::AsFd;
+        use std::num::NonZeroU64;
+        // Подсказка advisory по определению: сбой (например, диапазон за
+        // EOF) не должен рвать рабочий проход — отдаём выше как обычный
+        // io::Error, курсоры его глотают.
+        let len = NonZeroU64::new(len);
+        rustix::fs::fadvise(h.as_fd(), offset, len, rustix::fs::Advice::WillNeed)
+            .map_err(io::Error::from)
+    }
+
     fn dedup(
         &self,
         src: &File,

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use wide::CmpEq;
 
 use crate::types::{Location, Match};
+use fs_core::fs::cursor::{BackwardCursor, ForwardCursor};
 use fs_core::fs::{read_exact_at, FsBackend};
 
 /// Размер порции при побайтовом сравнении. Читать по одному байту было бы
@@ -109,8 +110,14 @@ pub fn extend_match<B: FsBackend>(
         return Ok(None);
     }
 
-    let mut ca = vec![0u8; CHUNK];
-    let mut cb = vec![0u8; CHUNK];
+    // Правое и левое расширения идут в разные стороны — каждой стороне
+    // свой направленный курсор: форвардный движется вперёд окнами и
+    // prefetch'ит следующее, бэквардный — окнами назад. Прямые pread в
+    // циклах заменились одним syscall'ом на окно 512 KiB.
+    let mut fwd_src = ForwardCursor::new(backend, src_h);
+    let mut fwd_dst = ForwardCursor::new(backend, dst_h);
+    let mut bwd_src = BackwardCursor::new(backend, src_h);
+    let mut bwd_dst = BackwardCursor::new(backend, dst_h);
 
     // Шаг 2: вправо, до первого расхождения, до EOF любого из файлов или до
     // сигнала остановки.
@@ -126,9 +133,11 @@ pub fn extend_match<B: FsBackend>(
             break;
         }
         let n = avail as usize;
-        read_exact_at(backend, src_h, &mut ca[..n], pa)?;
-        read_exact_at(backend, dst_h, &mut cb[..n], pb)?;
-        let eq = common_prefix(&ca[..n], &cb[..n]);
+        let mut ca = vec![0u8; n];
+        let mut cb = vec![0u8; n];
+        fwd_src.read_exact_at(&mut ca, pa)?;
+        fwd_dst.read_exact_at(&mut cb, pb)?;
+        let eq = common_prefix(&ca, &cb);
         right += eq as u64;
         if eq < n {
             break;
@@ -147,9 +156,11 @@ pub fn extend_match<B: FsBackend>(
             break;
         }
         let n = avail as usize;
-        read_exact_at(backend, src_h, &mut ca[..n], src.offset - left - avail)?;
-        read_exact_at(backend, dst_h, &mut cb[..n], dst.offset - left - avail)?;
-        let eq = common_suffix(&ca[..n], &cb[..n]);
+        let mut ca = vec![0u8; n];
+        let mut cb = vec![0u8; n];
+        bwd_src.read_exact_before(&mut ca, src.offset - left)?;
+        bwd_dst.read_exact_before(&mut cb, dst.offset - left)?;
+        let eq = common_suffix(&ca, &cb);
         left += eq as u64;
         if eq < n {
             break;

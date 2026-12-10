@@ -3,7 +3,8 @@ use std::io;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::types::{Anchor, FileRef, Location};
-use fs_core::fs::{read_exact_at, Extent, FsBackend};
+use fs_core::fs::cursor::ForwardCursor;
+use fs_core::fs::{Extent, FsBackend};
 
 #[derive(Debug, Clone, Copy)]
 pub struct HashParams {
@@ -29,6 +30,10 @@ pub fn anchors<B: FsBackend>(
     let mut buf = vec![0u8; bs as usize];
     let mut out = Vec::new();
 
+    // Курсор читает окнами и попутно prefetch'ит следующее — один syscall
+    // на WINDOW байт вместо одного на блок.
+    let mut cur = ForwardCursor::new(backend, h);
+
     for ex in extents {
         if !ex.flags.is_dedupable() {
             continue;
@@ -40,7 +45,7 @@ pub fn anchors<B: FsBackend>(
 
         let mut off = start;
         while off + bs <= end {
-            read_exact_at(backend, h, &mut buf, off)?;
+            cur.read_exact_at(&mut buf, off)?;
             let hash = xxh3_64(&buf);
             if hash & params.anchor_mask == 0 {
                 out.push(Anchor {
