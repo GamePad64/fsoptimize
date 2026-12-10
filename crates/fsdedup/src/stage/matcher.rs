@@ -1,6 +1,8 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use wide::CmpEq;
+
 use crate::types::{Location, Match};
 use fs_core::fs::{read_exact_at, FsBackend};
 
@@ -16,17 +18,56 @@ pub struct MatchParams {
 }
 
 /// Длина общего префикса двух срезов равной длины.
+///
+/// Ядро — широкое (32 байта за итерацию). `multiversion` компилирует функции
+/// в двух версиях и выбирает подходящую в рантайме: на AVX2-машинах `u8x32`
+/// ложится на один 256-битный `vpcmpeqb`, на остальных — на два 128-битных
+/// сравнения; в любом случае бинарник остаётся переносимым.
+#[multiversion::multiversion(targets("x86_64+avx+avx2", "aarch64+neon"))]
 pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 32 <= n {
+        let x = wide::u8x32::new(a[i..i + 32].try_into().unwrap());
+        let y = wide::u8x32::new(b[i..i + 32].try_into().unwrap());
+        let mask = x.simd_eq(y).to_bitmask();
+        if mask != 0xFFFF_FFFF {
+            // Бит N маски соответствует байту N окна: длина совпадающего
+            // префикса внутри окна — число единичных битов подряд от
+            // младшего, т.е. trailing_ones (первый нулевой бит — первое
+            // расхождение).
+            return i + mask.trailing_ones() as usize;
+        }
+        i += 32;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
 }
 
 /// Длина общего суффикса двух срезов равной длины.
+#[multiversion::multiversion(targets("x86_64+avx+avx2", "aarch64+neon"))]
 pub fn common_suffix(a: &[u8], b: &[u8]) -> usize {
-    a.iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count()
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 32 <= n {
+        let s = n - i - 32;
+        let x = wide::u8x32::new(a[s..s + 32].try_into().unwrap());
+        let y = wide::u8x32::new(b[s..s + 32].try_into().unwrap());
+        let mask = x.simd_eq(y).to_bitmask();
+        if mask != 0xFFFF_FFFF {
+            // Окно читается с конца среза, поэтому байт N окна — это
+            // байт (N-31) от конца: длина общего суффикса — число
+            // единичных битов перед первым нулевым, т.е. leading_ones.
+            return i + mask.leading_ones() as usize;
+        }
+        i += 32;
+    }
+    while i < n && a[n - 1 - i] == b[n - 1 - i] {
+        i += 1;
+    }
+    i
 }
 
 /// Расширяет совпадение якорных блоков до максимального совпадающего региона.
