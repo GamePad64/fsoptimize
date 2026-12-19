@@ -126,28 +126,88 @@ Probe distinguishes fs-vs-user mode implicitly: the direct ioctl fails
 with EINVAL/ENOTTY on fs-mode volumes → route falls back to copy-swap;
 the probe report names which route was taken (warn line, not silent).
 
-## 5. Open questions (verify-at-impl, same discipline as the NTFS spec)
+## 5. Live-verified facts (2026-12-20, f2fs loop image, kernel 7.0.0-48,
+##    mkfs.f2fs 1.16 `-O compression,extra_attr`, mount
+##    `compress_algorithm=lz4:7,compress_mode=user|fs`)
 
-1. Does f2fs set `FIEMAP_EXTENT_DATA_COMPRESSED` on compressed extents?
-   (§2.6). If yes — `decide` gets true Already detection for free and the
-   FS_IOC_GETFLAGS marker is only the route entry. If no — the GETFLAGS
-   marker is the Already signal; in fs mode a flagged-but-write-once-pending
-   file may still re-rewrite (the known ntfs3 second-run pattern,
-   KNOWN-ISSUES.md).
-2. Does st_blocks reflect compressed allocation on f2fs? (Live check
-   mirrors the ntfs3 gotcha session; expected yes — f2fs is not a filter
-   architecture — but verified, not assumed.)
-3. `F2FS_IOC_COMPRESS_FILE` semantics on a file opened for writing by
-   another process (in-use files) — expected refusal → skip; verified.
-4. Cluster-size discovery for the planner: `compress_log_size` is
-   mount-time; is there a query (statfs f_bsize is the block size, not
-   the cluster size)? If no query exists, the planner uses 16 KiB default
-   and the probe verifies the shrink at that granularity — verify-at-impl.
+The design's open questions were resolved live before implementation —
+these are binding facts, not assumptions:
+
+1. **FIEMAP ENCODED: YES — but only while compression is held.** A
+   compressed cluster shows `FIEMAP_EXTENT_ENCODED` in filefrag
+   (`last,encoded,merged,eof`); after
+   `F2FS_IOC_RELEASE_COMPRESS_BLOCKS` the ENCODED flags disappear (the
+   extents become a plain sparse map). Consequence: `decide::plan`'s
+   Already detection works on compressed-but-held files; a RELEASED
+   file loses the marker and a second run would classify it `Rewrite`
+   — harmless (COMPRESS_FILE on a released file is a verified no-op
+   success), but the report should not claim savings for it (the
+   equal-before/after classify rule from the WOF work applies: a
+   no-op → AlreadyCompressed).
+2. **st_blocks lies until RELEASE.** Compressed space is HELD by the
+   cluster map, not returned to the filesystem: a 1 MiB 'A' file
+   compressed with lz4:7 keeps `st_blocks = 2048` (full) while
+   `F2FS_IOC_GET_COMPRESS_BLOCKS` answers 192 retained cblocks
+   (16 KiB clusters: 64 total, 16 held → 48 freed-equivalent), and
+   only `F2FS_IOC_RELEASE_COMPRESS_BLOCKS` makes it visible
+   (`st_blocks` 2048 → 512). THE metric for the f2fs route is
+   GET_COMPRESS_BLOCKS, not st_blocks.
+3. **RELEASE write-locks the file.** After RELEASE, any write fails
+   until `F2FS_IOC_RESERVE_COMPRESS_BLOCKS` (verified: RESERVE returns
+   the 192 cblocks, `st_blocks` back to 2048, write succeeds). This is
+   the documented kernel behavior, now live-confirmed.
+4. **`F2FS_IOC_COMPRESS_FILE` is `_IO(F2FS_IOCTL_MAGIC, 24)` — no
+   argument** (the older `_IOW(...,15,...)` shape in some header
+   variants is not what the mainline kernel exposes; linux/f2fs.h
+   7.0: COMPRESS=24 no-arg, DECOMPRESS=23 no-arg, GET_COMPRESS_BLOCKS
+   =17 u64, RELEASE=18 u64, RESERVE=19 u64 — all verified by probe).
+5. **fs-mode flag-first works**: `chattr +c` on an EMPTY file (EINVAL
+   on a file with data — same constraint shape as ntfs3's
+   system.ntfs_attrib), then write → kernel compresses; GET_COMPRESS_BLOCKS
+   = 192, extents ENCODED. The copy-swap flag-first design is exactly
+   right for fs mode.
+6. **mkfs flag name**: `-O compression,extra_attr` (not `-O compress` —
+   mkfs.f2fs 1.16 rejects `compress`). Harness setup fact.
+
+## 5a. Design consequence: the release decision
+
+RELEASE is where f2fs savings become real, and it is ALSO what
+write-locks the file. fscompress must not silently write-lock a tree.
+Therefore:
+
+- Default WOF-style flow (compress, no release): the ioctl runs,
+  clusters compress, `GET_COMPRESS_BLOCKS` reports the held savings,
+  `st_blocks`/allocated stays full → the report counts the file under
+  the no-delta class ("compressed (blocks held; space visible after
+  F2FS_IOC_RELEASE_COMPRESS_BLOCKS)") — honest, byte-safe, no surprises.
+- `--release-blocks` flag (explicit opt-in): after COMPRESS_FILE the
+  route calls RELEASE per file, reports the real freed bytes
+  (released_cblocks × 4096), and the remedy line names
+  `F2FS_IOC_RESERVE_COMPRESS_BLOCKS` for restoring writability. The
+  flag is f2fs-only and rejected with a remedy on other filesystems.
+- Second-run semantics: a held file has ENCODED extents → Already via
+  `decide::plan` (no re-write). A released file has no ENCODED flag →
+  `Rewrite` decision → COMPRESS_FILE no-op → equal-metric → reported
+  already-compressed via the classify rule (§5.1), honest zero.
+
+## 5b. Open questions remaining (minor, verify-at-impl)
+
+1. `F2FS_IOC_COMPRESS_FILE` on a file opened for writing by another
+   process — expected refusal → skip; verify live.
+2. Cluster-size discovery: no query API found in f2fs.h; the planner
+   uses the mount default 16 KiB (compress_log_size=2) and the probe
+   verifies the shrink at that granularity. `F2FS_IOC_GET_COMPRESS_OPTION`
+   (u32 pair: algorithm, log_size — headers list it, ioctl 21) may
+   answer this per-file; verify at implementation and prefer it over
+   the default if it works.
 
 ## 6. Dependencies and scope
 
 - No new crate dependencies: the ioctls are local consts (cited from
-  `include/uapi/linux/f2fs.h`: F2FS_IOC_COMPRESS_FILE = _IOW(F2FS_IOCTL_MAGIC, 15, ...), DECOMPRESS = 16, GETFLAGS/SETFLAGS are std).
+  `include/uapi/linux/f2fs.h` (7.0, live-verified §5.4): COMPRESS_FILE
+  = _IO(F2FS_IOCTL_MAGIC, 24), DECOMPRESS_FILE = _IO(, 23),
+  GET_COMPRESS_BLOCKS = _IOR(, 17, u64), RELEASE = _IOW(, 18, u64),
+  RESERVE = _IOW(, 19, u64); GETFLAGS/SETFLAGS are std).
   Const-asserts on the flag bit (F2FS_COMPR_FL = 0x00000004, cited).
 - fsparse: zero new code expected (§2.7) — one live harness test added.
 - Out of scope: `F2FS_IOC_RELEASE_COMPRESS_BLOCKS`/RESERVE (v1),
