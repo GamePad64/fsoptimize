@@ -33,12 +33,12 @@ use crate::cli::{Algo, Config};
 use crate::decide;
 #[cfg(target_os = "linux")]
 use crate::decide::Decision;
-#[cfg(target_os = "linux")]
-use std::path::Path;
-#[cfg(target_os = "windows")]
-use crate::windows;
 use crate::fskind::{self, Kind};
 use crate::rewrite;
+#[cfg(target_os = "windows")]
+use crate::windows;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 /// The btrfs route: the kernel does the work in place (spec section 2.3).
 /// Every other known filesystem goes through the copy-swap rewrite (spec
@@ -189,13 +189,30 @@ fn rejected_reason(template: &'static str, algo: &Algo) -> &'static str {
     let table = REJECTION_REASONS.get_or_init(|| {
         let mut m = HashMap::new();
         let templates: [(&'static str, fn(&str) -> String); 4] = [
-            ("zfs", |n| format!("algo-rejected-zfs-{n} (remedy: zfs set compression=<algo> <dataset>)")),
-            ("bcachefs", |n| format!("algo-rejected-bcachefs-{n} (remedy: bcachefs set-fs-option compress=<algo>)")),
-            ("ntfs", |n| format!("algo-rejected-ntfs-{n} (remedy: run on Windows, or use --algo lznt1)")),
-            ("btrfs", |n| format!("algo-rejected-btrfs-{n} (remedy: use --algo zstd|zlib|lzo)")),
+            ("zfs", |n| {
+                format!("algo-rejected-zfs-{n} (remedy: zfs set compression=<algo> <dataset>)")
+            }),
+            ("bcachefs", |n| {
+                format!(
+                    "algo-rejected-bcachefs-{n} (remedy: bcachefs set-fs-option compress=<algo>)"
+                )
+            }),
+            ("ntfs", |n| {
+                format!("algo-rejected-ntfs-{n} (remedy: run on Windows, or use --algo lznt1)")
+            }),
+            ("btrfs", |n| {
+                format!("algo-rejected-btrfs-{n} (remedy: use --algo zstd|zlib|lzo)")
+            }),
         ];
         let names: [&'static str; 8] = [
-            "zstd", "zlib", "lzo", "lznt1", "xpress4k", "xpress8k", "xpress16k", "lzx",
+            "zstd",
+            "zlib",
+            "lzo",
+            "lznt1",
+            "xpress4k",
+            "xpress8k",
+            "xpress16k",
+            "lzx",
         ];
         for (tpl, fmt) in templates {
             for name in names {
@@ -1029,8 +1046,7 @@ mod tests {
         // NTFS routing keys render alongside the rest: the no-default rule,
         // and the per-algo rejection naming the remedy filesystem.
         assert!(
-            out.contains("algo-required-ntfs 1")
-                && out.contains("algo-rejected-ntfs-lzx 1"),
+            out.contains("algo-required-ntfs 1") && out.contains("algo-rejected-ntfs-lzx 1"),
             "{out}"
         );
 

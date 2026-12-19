@@ -98,11 +98,9 @@ impl<'a, B: FsBackend> ForwardCursor<'a, B> {
         // Читаем сколько есть: у файла может не быть целого окна до EOF.
         let mut done = 0;
         loop {
-            let n = self.backend.read_at(
-                self.h,
-                &mut self.buf[done..],
-                offset + done as u64,
-            )?;
+            let n = self
+                .backend
+                .read_at(self.h, &mut self.buf[done..], offset + done as u64)?;
             if n == 0 {
                 break;
             }
@@ -239,7 +237,7 @@ mod tests {
         assert_eq!(&got[..4], &[0, 1, 2, 3]);
         cur.read_exact_at(&mut got, 4096).unwrap();
         assert_eq!(&got[..4], &[0, 1, 2, 3]); // 4096 % 256 == 0
-        // Вплотную к EOF: последнее чтение упирается в конец файла.
+                                              // Вплотную к EOF: последнее чтение упирается в конец файла.
         let mut tail = [0u8; 128];
         cur.read_exact_at(&mut tail, 99_872).unwrap();
         assert_eq!(tail[127], ((99_999u64) % 256) as u8);
@@ -272,6 +270,9 @@ mod tests {
         let mut cur = BackwardCursor::new(&be, &h);
         let mut got = [0u8; 16];
         cur.read_exact_before(&mut got, 16).unwrap();
-        assert_eq!(&got[..], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(
+            &got[..],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
     }
 }

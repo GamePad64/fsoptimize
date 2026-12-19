@@ -25,35 +25,40 @@
 //! - The LZNT1 before/after metric is `GetCompressedFileSizeW` (the
 //!   on-disk size), not `metadata().len()` — on a compressed NTFS file
 //!   the logical length does not move; only the allocation shrinks.
-//! - The WOF route's idempotency marker is the documented WOF query
-//!   `WofIsExternalFile` (wofutil.dll — fs-core's `is_external_file`, the
-//!   query compact.exe uses). FOUR markers were tried live on Windows 11
-//!   26300 before this one held, and the failures are the documentation:
-//!   the WOF filter hides the placeholder's state from every ordinary
-//!   file query:
-//!   1. the reparse tag — invisible: `FileAttributeTagInfo` keeps
-//!      answering tag 0 on externally backed files (`fsutil reparsepoint
-//!      query` errors 4390, no ReparsePoint attribute), so a tag check
-//!      re-compressed already-WOF files every run;
-//!   2. the `:WofCompressedData:$DATA` stream — hidden: the WOF filter
-//!      intercepts stream enumeration, so FindFirstStreamW, `dir /r` and
-//!      `Get-Item -Stream *` all show only `:$DATA` while `fsutil file
-//!      layout` shows the ADS — a stream check also re-compressed;
-//!   3. `FileCompressionInfo` — answers NONE even on an X-flagged WOF
-//!      file (standalone probe: format=0, CompressedFileSize = logical),
-//!      so a format check also re-compressed;
-//!   4. `WofIsExternalFile` — THE documented query, and the only one of
-//!      the four that sees the truth on this build.
-//!   Because the query also reports the provider and, for the FILE
-//!   provider (2), the algorithm and flags the file was compressed with,
-//!   the notes can say which mechanism holds a given file — but algorithm
-//!   conversion is out of scope (spec §2.5 as amended), so ANY external
-//!   file answers AlreadyCompressed regardless of its recorded algorithm.
-//!   The LZNT1 route keeps its own marker (the `FILE_ATTRIBUTE_COMPRESSED`
-//!   attribute + `decide::plan`): the two routes have different markers
-//!   because their mechanisms answer different queries — the attribute is
-//!   the legacy NTFS compression flag compact.exe's checkbox shows, while
-//!   `WofIsExternalFile` is the WOF-specific state query. The WOF route's
+//! - The WOF route does NOT try to detect an already-WOF file before the
+//!   ioctl — every user-mode query returns the DECOMPRESSED view on this
+//!   Windows build (11 26300), live-verified with a standalone probe
+//!   against a compact-verified WOF file (X flag, WofCompressedData ADS
+//!   in raw MFT, allocated 176K < logical 276K):
+//!   1. the reparse tag — `FileAttributeTagInfo` answers tag 0, even with
+//!      the handle opened OPEN_REPARSE_POINT|BACKUP_SEMANTICS
+//!      (`fsutil reparsepoint query` errors 4390);
+//!   2. the `:WofCompressedData:$DATA` stream — FindFirstStreamW, `dir /r`
+//!      and `Get-Item -Stream *` show only `:$DATA` while `fsutil file
+//!      layout` shows the ADS;
+//!   3. `GetFileInformationByHandleEx(FileCompressionInfo)` — answers
+//!      format NONE with the logical size;
+//!   4. `WofIsExternalFile` — S_OK with is_external=FALSE (wofutil.dll is
+//!      stubbed on this build);
+//!   5. `NtQueryInformationFile` classes 60-78 — all masked.
+//!   Only fsutil's raw-MFT layout sees the truth — nothing in-process
+//!   does. So the design is POST-hoc: `FSCTL_SET_EXTERNAL_BACKING` is
+//!   idempotent at the FS level (live-verified: re-running it on an
+//!   already-WOF file succeeds and changes nothing, allocation stable),
+//!   so the route measures the allocation before and after and lets
+//!   [`classify_outcome`] decide — an EQUAL pair means the call was a
+//!   no-op and the honest outcome is AlreadyCompressed; a shrink is real
+//!   work. Metric honesty: on masking builds the pre-ioctl `allocated_size`
+//!   reads the decompressed view (live: 320K on a 176K-WOF file), so a
+//!   `Compressed` pair may overstate the delta for previously-WOF files
+//!   there; on normal builds the pair is exact. The equal→already rule
+//!   sidesteps the masking entirely. fs-core keeps `is_external_file`
+//!   (correct per MS docs and the right answer on builds where wofutil
+//!   works — known-stubbed on 26300 insider builds; verified returning
+//!   FALSE on confirmed-WOF files, see above) but the route no longer
+//!   calls it. The LZNT1 route keeps its own marker (the
+//!   `FILE_ATTRIBUTE_COMPRESSED` attribute + `decide::plan`) — the legacy
+//!   attribute query is not masked by the WOF filter. The WOF route's
 //!   before/after metric is `FILE_STANDARD_INFO.AllocationSize` — a WOF
 //!   placeholder's logical length (and `GetCompressedFileSizeW` answer)
 //!   stays the payload-free logical size while the allocation collapses
@@ -103,16 +108,6 @@ const _: () = {
 /// callers, pure function: unit-tested on every platform.
 fn lznt1_verdict(attr_has_compressed: bool) -> bool {
     attr_has_compressed
-}
-
-/// The pure WOF idempotency verdict: does the `WofIsExternalFile` answer
-/// settle this file? Any externally backed file is already compressed by
-/// SOME mechanism, and algorithm conversion is out of scope (spec §2.5
-/// as amended) — so the honest answer is AlreadyCompressed for any
-/// external file, regardless of which provider or algorithm holds it.
-/// Windows-only callers, pure function: unit-tested on every platform.
-fn wof_verdict(is_external: bool) -> bool {
-    is_external
 }
 
 /// The `--algo` → WOF algorithm-identifier mapping (spec §4.2): the four
@@ -223,30 +218,12 @@ impl NtfsBackend {
         })
     }
 
-    /// The WOF route (spec §4.2): `WofIsExternalFile` as the idempotency
-    /// guard, the shared decision layer, then
-    /// `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses the file
-    /// itself and converts it to a WOF placeholder.
+    /// The WOF route (spec §4.2): the shared decision layer, then
+    /// `FSCTL_SET_EXTERNAL_BACKING`, with the idempotency answer taken
+    /// POST-hoc from the allocation delta — see [`classify_outcome`] and
+    /// the module notes for why no pre-ioctl query can be trusted.
     fn process_wof(&self, ctx: &FileCtx, algo_id: u32) -> io::Result<Outcome> {
-        // 1. Idempotency: an externally backed file is already compressed
-        //    (see the module notes — the reparse tag, the WofCompressedData
-        //    stream and the compression format are all invisible to their
-        //    queries on Win11 26300; spec §2.5 as amended — conversion
-        //    between algorithms is out of scope).
-        let (is_external, _provider, info) = is_external_file(&ctx.path)?;
-        if let Some((algorithm, _flags)) = info {
-            tracing::debug!(
-                path = %ctx.path.display(),
-                provider = _provider,
-                algorithm,
-                "file is already externally backed"
-            );
-        }
-        if wof_verdict(is_external) {
-            return Ok(Outcome::AlreadyCompressed);
-        }
-
-        // 2. The same decision layer as every other route: shared-extent
+        // 1. The same decision layer as every other route: shared-extent
         //    policy (moot on Windows — see the module notes) and rewrite.
         match decide::plan(&ctx.extents, ctx.algo.is_some(), ctx.skip_shared) {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
@@ -254,12 +231,13 @@ impl NtfsBackend {
             Decision::Rewrite => {}
         }
 
-        // 3. The allocation is the metric, before the ioctl (see the
-        //    module notes: a WOF placeholder's allocation IS the payload,
-        //    so the before/after pair is the honest delta).
+        // 2. The allocation is the metric, before the ioctl (see the
+        //    module notes: on builds where the WOF filter masks every
+        //    query this reads the DECOMPRESSED view of a previously-WOF
+        //    file — the equal-before/after rule below sidesteps that).
         let allocated_before = allocated_size(&ctx.file)?;
 
-        // 4. Dry-run: nothing is written; the sizes stay equal.
+        // 3. Dry-run: nothing is written; the sizes stay equal.
         if ctx.dry_run {
             return Ok(Outcome::Compressed {
                 logical: ctx.size,
@@ -270,9 +248,11 @@ impl NtfsBackend {
             });
         }
 
-        // 5. The route itself. A filesystem that refuses the control code
+        // 4. The route itself. A filesystem that refuses the control code
         //    (classified `Unsupported` by fs-core) is a loud skip, not an
-        //    error (spec loud-skip rule).
+        //    error (spec loud-skip rule). On an already-WOF file the
+        //    ioctl SUCCEEDS and changes nothing (live-verified) — the
+        //    classification below reports that honestly.
         match set_external_backing(&ctx.file, algo_id) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
@@ -285,13 +265,37 @@ impl NtfsBackend {
         // The ioctl converts in place and does not privatize sharing, and
         // the Windows extent map carries no SHARED flags — unshared is 0
         // by construction (see the module notes).
-        Ok(Outcome::Compressed {
-            logical: ctx.size,
+        Ok(classify_outcome(
+            allocated_before,
+            allocated_after,
+            ctx.size,
+            decide::shared_bytes(&ctx.extents),
+        ))
+    }
+}
+
+/// The pure post-hoc classification: an ioctl whose before/after
+/// allocation pair is EQUAL moved nothing — the file was already
+/// externally backed (the ioctl is idempotent at the FS level,
+/// live-verified) and the honest outcome is AlreadyCompressed, not a
+/// fabricated zero-delta "compress". A shrink means real work happened.
+/// Pure function: unit-tested on every platform.
+fn classify_outcome(
+    allocated_before: u64,
+    allocated_after: u64,
+    logical: u64,
+    unshared: u64,
+) -> Outcome {
+    if allocated_after == allocated_before {
+        Outcome::AlreadyCompressed
+    } else {
+        Outcome::Compressed {
+            logical,
             allocated_before,
             allocated_after,
             delta_known: true,
-            unshared: decide::shared_bytes(&ctx.extents),
-        })
+            unshared,
+        }
     }
 }
 
@@ -319,20 +323,6 @@ fn compressed_size(path: &std::path::Path) -> io::Result<u64> {
 
 #[cfg(not(target_os = "windows"))]
 fn compressed_size(_path: &std::path::Path) -> io::Result<u64> {
-    unreachable!("the NTFS backend is routed on Windows only")
-}
-
-#[cfg(target_os = "windows")]
-fn is_external_file(
-    path: &std::path::Path,
-) -> io::Result<(bool, u32, Option<(u32, u32)>)> {
-    fs_core::fs::os::windows::is_external_file(path)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn is_external_file(
-    _path: &std::path::Path,
-) -> io::Result<(bool, u32, Option<(u32, u32)>)> {
     unreachable!("the NTFS backend is routed on Windows only")
 }
 
@@ -387,34 +377,38 @@ mod tests {
     }
 
     #[test]
-    fn wof_already_compressed_by_wof_query() {
-        // Any externally backed file settles the WOF route (conversion is
-        // out of scope, whichever provider/algorithm holds it); a file
-        // the WOF query calls non-external does not. (The underlying
-        // WofIsExternalFile call is exercised live; this pins the
-        // verdict's polarity.)
-        assert!(wof_verdict(true));
-        assert!(!wof_verdict(false));
+    fn wof_noop_ioctl_classifies_as_already_compressed() {
+        // Live-verified: re-running set_external_backing on an already-WOF
+        // file succeeds and changes nothing — the allocation pair is
+        // equal, and the honest outcome is AlreadyCompressed, not a
+        // fabricated zero-delta compress.
+        assert!(matches!(
+            classify_outcome(176 * 1024, 176 * 1024, 276 * 1024, 0),
+            Outcome::AlreadyCompressed
+        ));
+    }
+
+    #[test]
+    fn wof_shrinking_ioctl_classifies_as_compressed() {
+        // A real conversion shrinks the allocation; the outcome carries
+        // the exact before/after pair.
+        assert!(matches!(
+            classify_outcome(320 * 1024, 176 * 1024, 276 * 1024, 0),
+            Outcome::Compressed {
+                allocated_before: 327_680,
+                allocated_after: 180_224,
+                delta_known: true,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn wof_algorithm_mapping() {
-        assert_eq!(
-            wof_algo(Algo::Xpress4k),
-            Some(WOF_ALGO_XPRESS4K)
-        );
-        assert_eq!(
-            wof_algo(Algo::Xpress8k),
-            Some(WOF_ALGO_XPRESS8K)
-        );
-        assert_eq!(
-            wof_algo(Algo::Xpress16k),
-            Some(WOF_ALGO_XPRESS16K)
-        );
-        assert_eq!(
-            wof_algo(Algo::Lzx),
-            Some(WOF_ALGO_LZX)
-        );
+        assert_eq!(wof_algo(Algo::Xpress4k), Some(WOF_ALGO_XPRESS4K));
+        assert_eq!(wof_algo(Algo::Xpress8k), Some(WOF_ALGO_XPRESS8K));
+        assert_eq!(wof_algo(Algo::Xpress16k), Some(WOF_ALGO_XPRESS16K));
+        assert_eq!(wof_algo(Algo::Lzx), Some(WOF_ALGO_LZX));
         assert_eq!(wof_algo(Algo::Lznt1), None);
         assert_eq!(wof_algo(Algo::Zstd), None);
         assert_eq!(wof_algo(Algo::Zlib), None);

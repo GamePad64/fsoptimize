@@ -45,20 +45,19 @@ use std::path::Path;
 
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetCompressedFileSizeW, GetDiskFreeSpaceW,
-    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumeInformationW,
-    GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_COMPRESSED, FILE_NAME_NORMALIZED,
+    FileStandardInfo, GetCompressedFileSizeW, GetDiskFreeSpaceW, GetFileAttributesW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, GetVolumeInformationW, GetVolumePathNameW, WofIsExternalFile,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_COMPRESSED, FILE_NAME_NORMALIZED,
     FILE_STANDARD_INFO, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, VOLUME_NAME_DOS,
-    WOF_PROVIDER_FILE, FileStandardInfo, WofIsExternalFile,
+    WOF_PROVIDER_FILE,
 };
 use windows_sys::Win32::System::Ioctl::{
-    DUPLICATE_EXTENTS_DATA, FILE_SET_SPARSE_BUFFER, FILE_ZERO_DATA_INFORMATION,
-    FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_SET_COMPRESSION,
-    FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_SET_EXTERNAL_BACKING, FSCTL_SET_SPARSE,
-    FSCTL_SET_ZERO_DATA, RETRIEVAL_POINTERS_BUFFER, RETRIEVAL_POINTERS_BUFFER_0,
-    STARTING_VCN_INPUT_BUFFER, WOF_EXTERNAL_INFO,
+    DUPLICATE_EXTENTS_DATA, FILE_PROVIDER_EXTERNAL_INFO_V1, FILE_SET_SPARSE_BUFFER,
+    FILE_ZERO_DATA_INFORMATION, FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_RETRIEVAL_POINTERS,
+    FSCTL_SET_COMPRESSION, FSCTL_SET_EXTERNAL_BACKING, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA,
+    RETRIEVAL_POINTERS_BUFFER, RETRIEVAL_POINTERS_BUFFER_0, STARTING_VCN_INPUT_BUFFER,
+    WOF_EXTERNAL_INFO,
 };
 use windows_sys::Win32::System::SystemServices::{
     FILE_SUPPORTS_BLOCK_REFCOUNTING, FILE_SUPPORTS_SPARSE_FILES,
@@ -436,10 +435,18 @@ use windows_sys::Win32::System::Ioctl::{FILE_PROVIDER_CURRENT_VERSION, WOF_CURRE
 /// flags))` decoded from the provider's `FILE_PROVIDER_EXTERNAL_INFO_V1`
 /// when the call provided it for the WOF FILE provider (2).
 ///
-/// This is the FOURTH marker tried for this check, and the documented
-/// one — the first three all fail live on Windows 11 26300 because the
-/// WOF filter hides the placeholder's state from the ordinary file
-/// queries (see the session notes in fscompress's windows.rs):
+/// KNOWN-STUBBED on Windows 11 26300 insider builds: live-verified
+/// answering S_OK with is_external=FALSE on confirmed-WOF files (wofutil
+/// is stubbed there), alongside every other user-mode query — see the
+/// elimination chain in fscompress's windows.rs notes. Kept because it is
+/// correct per MS docs and the right answer on builds where wofutil
+/// works (stable Windows); the fscompress WOF route does NOT call it —
+/// it classifies post-hoc from the allocation delta instead.
+///
+/// This is the FOURTH marker tried for the WOF idempotency check, and the
+/// documented one — the first three all fail live on Windows 11 26300
+/// because the WOF filter hides the placeholder's state from the ordinary
+/// file queries (see the session notes in fscompress's windows.rs):
 /// 1. the reparse tag: `FileAttributeTagInfo` answers tag 0 on
 ///    externally backed files (fsutil reparsepoint query errors 4390);
 /// 2. the `:WofCompressedData:$DATA` stream: hidden from enumeration —
@@ -447,9 +454,7 @@ use windows_sys::Win32::System::Ioctl::{FILE_PROVIDER_CURRENT_VERSION, WOF_CURRE
 /// 3. `FileCompressionInfo`: answers format NONE with the logical size
 ///    even on an X-flagged WOF file (standalone probe, this session);
 /// 4. `WofIsExternalFile`: THE documented query.
-pub fn is_external_file(
-    path: &Path,
-) -> io::Result<(bool, u32, Option<(u32, u32)>)> {
+pub fn is_external_file(path: &Path) -> io::Result<(bool, u32, Option<(u32, u32)>)> {
     let wide = wide_path(path);
     let mut is_external: windows_sys::core::BOOL = 0;
     let mut provider: u32 = 0;
