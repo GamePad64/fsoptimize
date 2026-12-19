@@ -113,6 +113,19 @@ Ordered roughly by severity, as triaged in the final whole-branch review.
   date — the queries are honest and the equal-allocation no-op
   classification is exact.
 
+- **Linux ntfs3 second-run idempotency.** ntfs3 does not surface the NTFS
+  compressed attribute as FIEMAP extent flags: on a live-verified check
+  (2026-12-19, `filefrag` against a file confirmed flagged and
+  rewritten), a compressed file reports plain extents with neither
+  `FIEMAP_EXTENT_ENCODED` nor `FIEMAP_EXTENT_DATA_COMPRESSED`. The
+  Linux NTFS route therefore has no extent-level already-compressed
+  guard — a second fscompress run over the same tree re-rewrites files
+  instead of skipping them. The rewrites are byte-safe (the same
+  crash-safe copy-swap as the first pass) and honestly reported with
+  `delta_known=false`, so the failure mode is redundant work, never
+  corruption. Follow-up direction: detect prior compression at the MFT
+  level or via an xattr-based marker in the ntfs3 route.
+
 ## Architectural debt worth naming
 
 Three independently-reported minor review items turned out, in the final

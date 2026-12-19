@@ -185,7 +185,7 @@ static REJECTION_REASONS: OnceLock<HashMap<(&'static str, &'static str), &'stati
 
 /// Builds a report reason that names the rejected algorithm, from the
 /// memoized table above.
-fn rejected_reason(template: &'static str, algo: &Algo) -> &'static str {
+pub(crate) fn rejected_reason(template: &'static str, algo: &Algo) -> &'static str {
     let table = REJECTION_REASONS.get_or_init(|| {
         let mut m = HashMap::new();
         let templates: [(&'static str, fn(&str) -> String); 4] = [
