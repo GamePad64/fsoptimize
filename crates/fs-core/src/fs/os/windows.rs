@@ -43,16 +43,17 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-    GetVolumeInformationByHandleW, GetVolumeInformationW, GetVolumePathNameW,
-    BY_HANDLE_FILE_INFORMATION, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    GetCompressedFileSizeW, GetDiskFreeSpaceW, GetFileAttributesW, GetFileInformationByHandle,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumeInformationW,
+    GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_COMPRESSED,
+    FILE_NAME_NORMALIZED, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Ioctl::{
     DUPLICATE_EXTENTS_DATA, FILE_SET_SPARSE_BUFFER, FILE_ZERO_DATA_INFORMATION,
-    FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_SET_SPARSE,
-    FSCTL_SET_ZERO_DATA, RETRIEVAL_POINTERS_BUFFER, RETRIEVAL_POINTERS_BUFFER_0,
+    FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_SET_COMPRESSION,
+    FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA, RETRIEVAL_POINTERS_BUFFER, RETRIEVAL_POINTERS_BUFFER_0,
     STARTING_VCN_INPUT_BUFFER,
 };
 use windows_sys::Win32::System::SystemServices::{
@@ -404,6 +405,78 @@ pub fn zero_data(file: &File, offset: u64, len: u64) -> io::Result<()> {
         )
     };
     set_done(res).map_err(|e| classify_ioctl("FSCTL_SET_ZERO_DATA", e))
+}
+
+/// Compression states for `FSCTL_SET_COMPRESSION` (winioctl.h
+/// `_COMPRESSION_FORMAT`): the ioctl's input is a `USHORT` compression
+/// state. windows-sys does not export these — defined here with the
+/// header citation.
+pub const COMPRESSION_FORMAT_NONE: u16 = 0;
+pub const COMPRESSION_FORMAT_DEFAULT: u16 = 1;
+pub const COMPRESSION_FORMAT_LZNT1: u16 = 2;
+
+/// Sets the compression state of `file` (`FSCTL_SET_COMPRESSION`,
+/// winioctl.h): input `USHORT` compression state, in place — ntfs.sys
+/// recompresses the file's `$DATA` asynchronously; the logical content is
+/// preserved by definition. Errors are classified through
+/// [`classify_ioctl`]: a volume/filesystem that refuses the control code
+/// surfaces as `ErrorKind::Unsupported`, the loud skip the tools expect.
+pub fn set_compression(file: &File, format: u16) -> io::Result<()> {
+    let res = unsafe {
+        device_io_control(
+            file,
+            FSCTL_SET_COMPRESSION,
+            std::ptr::from_ref(&format).cast(),
+            size_of::<u16>() as u32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    set_done(res).map_err(|e| classify_ioctl("FSCTL_SET_COMPRESSION", e))
+}
+
+/// Whether the file at `path` carries `FILE_ATTRIBUTE_COMPRESSED` (the
+/// NTFS compression attribute — what Explorer's "Compressed" checkbox
+/// and `compact /q` report). std's `metadata().file_type()` on Windows
+/// reports only directory/symlink, not the compressed bit, so this goes
+/// through `GetFileAttributesW` directly.
+pub fn is_compressed(path: &Path) -> io::Result<bool> {
+    let wide = wide_path(path);
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(attrs & FILE_ATTRIBUTE_COMPRESSED != 0)
+}
+
+/// Physical (compressed) size of the file at `path` on disk —
+/// `GetCompressedFileSizeW` (fileapi.h). The NTFS analog of what
+/// `st_blocks` reports on Linux; on a compressed file it is BELOW
+/// `metadata().len()`, and it is the before/after metric the fscompress
+/// report's allocation delta is built from. By path, not by handle: the
+/// API has no by-handle form.
+pub fn compressed_file_size(path: &Path) -> io::Result<u64> {
+    let wide = wide_path(path);
+    let mut high: u32 = 0;
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == INVALID_FILE_SIZE {
+        // INVALID_FILE_SIZE is a legal size for files ≥ 4 GiB; only a
+        // nonzero GetLastError turns it into an error (the documented
+        // disambiguation).
+        let err = unsafe { GetLastError() };
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+    }
+    Ok(((high as u64) << 32) | low as u64)
+}
+
+/// The path as a NUL-terminated wide string for the path-rooted
+/// `fileapi.h` queries (`GetFileAttributesW`, `GetCompressedFileSizeW`).
+fn wide_path(path: &Path) -> Vec<u16> {
+    let mut wide = path.as_os_str().encode_wide().collect::<Vec<u16>>();
+    wide.push(0);
+    wide
 }
 
 /// One `FSCTL_GET_RETRIEVAL_POINTERS` call for `vcn` into the reusable

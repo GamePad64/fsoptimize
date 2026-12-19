@@ -33,6 +33,8 @@ use crate::cli::{Algo, Config};
 use crate::decide;
 #[cfg(target_os = "linux")]
 use crate::decide::Decision;
+#[cfg(target_os = "windows")]
+use crate::windows;
 use crate::fskind::{self, Kind};
 use crate::rewrite;
 
@@ -97,12 +99,26 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
     }
 }
 
-/// Off Linux `detect` answers only `Kind::Other` and the orchestrator
-/// skips it before choosing a backend; no compression backend exists in
-/// v1 (os-port spec §1, §8).
-#[cfg(not(target_os = "linux"))]
+/// On Windows only NTFS has a route (spec §4.1, the LZNT1 ioctl; Task 4
+/// adds the WOF algorithms behind the same backend). `detect` answers
+/// only `Kind::Ntfs` or `Kind::Other` here, and Other is skipped by the
+/// orchestrator before a backend is chosen — the unreachable arm exists
+/// for exhaustiveness.
+#[cfg(target_os = "windows")]
+fn backend_for(kind: Kind) -> &'static dyn Backend {
+    match kind {
+        Kind::Ntfs => &windows::NTFS_BACKEND,
+        Kind::Other => unreachable!("the orchestrator skips Kind::Other before backend_for"),
+        _ => unreachable!("no route for {kind:?} on Windows"),
+    }
+}
+
+/// Neither Linux nor Windows: no compression backend exists in v1
+/// (os-port spec §1, §8) — `detect` answers only `Kind::Other`, which the
+/// orchestrator skips before choosing a backend.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn backend_for(_kind: Kind) -> &'static dyn Backend {
-    unreachable!("no fscompress backend exists off Linux in v1")
+    unreachable!("no fscompress backend exists on this platform in v1")
 }
 
 /// The composed report reasons, memoized: each (template, algo-name) pair
