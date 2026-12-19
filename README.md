@@ -38,7 +38,12 @@ the pipeline's existing alignment is exactly what the ioctl requires: clone
 offsets must sit on cluster boundaries, and the volume cluster size (4 KiB by
 default, 64 KiB at format time) is the block size the pipeline already aligns
 to. Ranges are chunked to 16 MiB, far under the 4 GiB single-clone cap; source
-and destination must live on the same volume.
+and destination must live on the same volume. Live-verified on a Windows 11 Pro
+Dev Drive (ReFS VHDX, 2026-12-20): two identical 2 MiB files deduped to fully
+shared extents (3.9 of 4.0 MiB freed, identical VCN→LCN extent maps, content
+hash-identical); a re-run's `DUPLICATE_EXTENTS` calls are no-ops the FS answers
+successfully, so repeat runs are byte-safe — the `already shared` counter stays
+0 because ReFS does not expose a pre-sharing refcount query.
 
 **fsparse on Windows** marks a file sparse (`FSCTL_SET_SPARSE`) before each
 deallocation (`FSCTL_SET_ZERO_DATA`) — on a non-sparse file that control code
