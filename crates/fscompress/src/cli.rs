@@ -68,11 +68,32 @@ pub enum Algo {
     Zstd,
     Zlib,
     Lzo,
+    Lznt1,
+    Xpress4k,
+    Xpress8k,
+    Xpress16k,
+    Lzx,
+}
+
+impl Algo {
+    /// The `--algo` spelling, for report keys and messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            Algo::Zstd => "zstd",
+            Algo::Zlib => "zlib",
+            Algo::Lzo => "lzo",
+            Algo::Lznt1 => "lznt1",
+            Algo::Xpress4k => "xpress4k",
+            Algo::Xpress8k => "xpress8k",
+            Algo::Xpress16k => "xpress16k",
+            Algo::Lzx => "lzx",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AlgoError {
-    #[error("unknown algorithm {0:?}; expected zstd, zlib or lzo")]
+    #[error("unknown algorithm {0:?}; expected zstd, zlib, lzo, lznt1, xpress4k, xpress8k, xpress16k or lzx")]
     Unknown(String),
     #[error("{algo} takes no level; use --algo {algo}")]
     LevelNotAllowed { algo: String },
@@ -99,6 +120,11 @@ pub fn parse_algo(s: &str) -> Result<(Algo, Option<i8>), AlgoError> {
         "zstd" => (Algo::Zstd, Some((-15, 15))),
         "zlib" => (Algo::Zlib, Some((1, 9))),
         "lzo" => (Algo::Lzo, None),
+        "lznt1" => (Algo::Lznt1, None),
+        "xpress4k" => (Algo::Xpress4k, None),
+        "xpress8k" => (Algo::Xpress8k, None),
+        "xpress16k" => (Algo::Xpress16k, None),
+        "lzx" => (Algo::Lzx, None),
         _ => return Err(AlgoError::Unknown(name.to_owned())),
     };
     match (level, range) {
@@ -277,6 +303,53 @@ mod tests {
             parse_algo("zstd:"),
             Err(AlgoError::BadLevel { .. })
         ));
+    }
+
+    #[test]
+    fn ntfs_algorithms_parse_without_level() {
+        for (s, want) in [
+            ("lznt1", Algo::Lznt1),
+            ("xpress4k", Algo::Xpress4k),
+            ("xpress8k", Algo::Xpress8k),
+            ("xpress16k", Algo::Xpress16k),
+            ("lzx", Algo::Lzx),
+        ] {
+            let (algo, level) = parse_algo(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+            assert_eq!(algo, want);
+            assert_eq!(level, None, "{s} takes no level");
+        }
+    }
+
+    #[test]
+    fn ntfs_algorithms_reject_levels() {
+        for s in ["lznt1:9", "xpress8k:3", "lzx:1"] {
+            assert!(
+                matches!(parse_algo(s), Err(AlgoError::LevelNotAllowed { .. })),
+                "{s} must be rejected as level-taking"
+            );
+        }
+    }
+
+    #[test]
+    fn algo_name_roundtrips() {
+        for (algo, name) in [
+            (Algo::Lznt1, "lznt1"),
+            (Algo::Xpress4k, "xpress4k"),
+            (Algo::Xpress8k, "xpress8k"),
+            (Algo::Xpress16k, "xpress16k"),
+            (Algo::Lzx, "lzx"),
+            (Algo::Zstd, "zstd"),
+            (Algo::Zlib, "zlib"),
+            (Algo::Lzo, "lzo"),
+        ] {
+            assert_eq!(algo.name(), name);
+        }
+    }
+
+    #[test]
+    fn unknown_message_names_the_new_set() {
+        let err = parse_algo("brotli").unwrap_err();
+        assert!(err.to_string().contains("lznt1"), "message: {err}");
     }
 
     // --- Args -> Config ---
