@@ -228,17 +228,28 @@ impl Backend for F2fsBackend {
         //    created by an f2fs-aware writer) takes the in-place ioctl
         //    route, where COMPRESS_FILE drives the held clusters.
         if f2fs::has_compress_flag(&ctx.file)? {
-            // Belt to decide's suspenders: flagged and zero held clusters
-            // is fully compressed — nothing to do. (decide's ENCODED
-            // check normally catches this first; kept because ENCODED can
-            // lag the ioctl state on an in-flight file.)
-            if f2fs::get_compress_blocks(&ctx.file)? == 0 {
-                return Ok(Outcome::AlreadyCompressed);
-            }
-            self.process_in_place(ctx, allocated_before)
-        } else {
-            self.process_swap(ctx, allocated_before)
+            // THE belt to decide's suspenders, and it carries real weight:
+            // decide answers Already only when every extent carries
+            // FIEMAP_EXTENT_ENCODED, but that flag can LAG the ioctl state
+            // — a just-compressed held file intermittently reads
+            // unencoded extents (reproduced 2/8 live runs) and decide
+            // falls through to Rewrite. The ioctl state is authoritative:
+            // held clusters > 0 means the file IS compressed, so a
+            // flagged file with held clusters has nothing this tool could
+            // re-do — classify by the pair (the WOF rule: held keeps
+            // st_blocks full, so the pair is equal → AlreadyCompressed;
+            // zero held clusters on a flagged file is fully compressed
+            // with nothing held → AlreadyCompressed too).
+            // held > 0 is implied by reaching here with ENCODED lagged:
+            // held == 0 means fully compressed — either way the WOF rule
+            // applies and the file is already done. The ioctl is issued
+            // as verification (any error here is real: EIO/EBUSY on a
+            // flagged file should surface, not silently rewrite).
+            let _held = f2fs::get_compress_blocks(&ctx.file)?;
+            let after = allocated_bytes(&ctx.file.metadata()?);
+            return Ok(classify_outcome(allocated_before, after));
         }
+        self.process_swap(ctx, allocated_before)
     }
 }
 
@@ -332,7 +343,6 @@ impl F2fsBackend {
             OpenOptions::new().read(true).write(true).open(&ctx.path)?,
         );
         drop(stale);
-        let _ = f2fs::get_compress_blocks(&ctx.file);
         self.finish(ctx, allocated_before, &ctx.file)
     }
 
