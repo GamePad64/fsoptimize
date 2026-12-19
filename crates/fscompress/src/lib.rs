@@ -17,6 +17,8 @@ pub mod decide;
 #[cfg(target_os = "linux")]
 pub mod ffi;
 pub mod fskind;
+#[cfg(target_os = "linux")]
+pub mod ntfs_probe;
 pub mod rewrite;
 pub mod run;
 #[cfg(any(target_os = "windows", test))]

@@ -33,6 +33,8 @@ use crate::cli::{Algo, Config};
 use crate::decide;
 #[cfg(target_os = "linux")]
 use crate::decide::Decision;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 #[cfg(target_os = "windows")]
 use crate::windows;
 use crate::fskind::{self, Kind};
@@ -80,9 +82,61 @@ impl Backend for SwapRewriteBackend {
             logical: ctx.size,
             allocated_before,
             allocated_after,
+            delta_known: true,
             unshared: decide::shared_bytes(&ctx.extents),
         })
     }
+}
+
+/// The Linux ntfs3 route (Task 5): the copy-swap rewrite with the NTFS
+/// compressed attribute set on the fresh temporary before the clone, so
+/// ntfs3 (kernel >= 6.15) compresses on write. The empirical probe gates
+/// the route: on a pre-6.15 ntfs3 (or a filesystem the flag does not help)
+/// the file is skipped as unsupported, not rewritten at full cost.
+#[cfg(target_os = "linux")]
+struct NtfsSwapBackend;
+
+#[cfg(target_os = "linux")]
+impl Backend for NtfsSwapBackend {
+    fn process_file(&self, ctx: &FileCtx) -> io::Result<Outcome> {
+        // Decision first (Already/SkipShared identical to SwapRewriteBackend).
+        match decide::plan(&ctx.extents, ctx.algo.is_some(), ctx.skip_shared) {
+            Decision::Already => return Ok(Outcome::AlreadyCompressed),
+            Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
+            Decision::Rewrite => {}
+        }
+        // ntfs3 metric gotcha (spec §2 fact 4): `st_blocks` stays constant
+        // across a compressed rewrite on ntfs3, so allocated_before is
+        // recorded only to keep the counters aligned; the report must not
+        // present the delta as a saving (delta_known: false below).
+        let allocated_before = allocated_bytes(&ctx.file.metadata()?);
+        if !crate::ntfs_probe::ntfs3_supports_compress_cached(&parent_dir_of(&ctx.path))? {
+            return Ok(Outcome::Skipped(SkipKind::CompressionUnsupported));
+        }
+        let ranges = decide::data_ranges(&ctx.extents);
+        crate::rewrite::swap::swap_rewrite_with(
+            &ctx.path,
+            &ranges,
+            ctx.dry_run,
+            Some(&|p: &Path| crate::ntfs_probe::set_ntfs_compressed_flag(p)),
+        )?;
+        Ok(Outcome::Compressed {
+            logical: ctx.size,
+            allocated_before,
+            // Honest: no delta is available on ntfs3 — st_blocks does not
+            // move (spec §2 fact 4), so report before == after.
+            allocated_after: allocated_before,
+            delta_known: false,
+            unshared: decide::shared_bytes(&ctx.extents),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parent_dir_of(path: &std::path::Path) -> std::path::PathBuf {
+    path.parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
 /// The backend for a detected filesystem kind (spec section 3).
@@ -91,11 +145,11 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
     match kind {
         Kind::Btrfs => &Btrfs,
         Kind::Zfs | Kind::Bcachefs => &SwapRewriteBackend,
+        // Linux ntfs3: the flag-setting copy-swap route (Task 5).
         // `detect` never routes Other here; the orchestrator skips it
-        // before choosing a backend. NTFS on Linux has no backend until
-        // Task 5, and the algo-required/algo-rejected skips above refuse
-        // every NTFS file before a backend is chosen.
-        Kind::Ntfs | Kind::Other => &SwapRewriteBackend,
+        // before choosing a backend.
+        Kind::Ntfs => &NtfsSwapBackend,
+        Kind::Other => &SwapRewriteBackend,
     }
 }
 
@@ -220,6 +274,11 @@ enum Counted {
     Rewritten {
         allocated_before: u64,
         allocated_after: u64,
+        /// Whether the before/after allocation delta means anything:
+        /// false on Linux ntfs3, whose `st_blocks` does not move across a
+        /// compressed rewrite (spec §2 fact 4) — the report shows those
+        /// files without a byte figure.
+        delta_known: bool,
         unshared: u64,
     },
     Already,
@@ -341,11 +400,13 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         Ok(Outcome::Compressed {
             allocated_before,
             allocated_after,
+            delta_known,
             unshared,
             ..
         }) => Counted::Rewritten {
             allocated_before,
             allocated_after,
+            delta_known,
             unshared,
         },
         Ok(Outcome::AlreadyCompressed) => Counted::Already,
@@ -385,6 +446,9 @@ pub struct Stats {
     allocated_before: u64,
     allocated_after: u64,
     unshared: u64,
+    /// Rewritten files whose allocation delta is not informative (Linux
+    /// ntfs3, the st_blocks gotcha): the totals above must not count them.
+    no_delta_known: u64,
     /// Bytes that `--skip-shared` preserved: the shared totals of the
     /// shared skips.
     shared_preserved: u64,
@@ -403,12 +467,17 @@ impl Stats {
             Counted::Rewritten {
                 allocated_before,
                 allocated_after,
+                delta_known,
                 unshared,
             } => {
                 self.rewritten += 1;
-                self.allocated_before += allocated_before;
-                self.allocated_after += allocated_after;
-                self.unshared += unshared;
+                if delta_known {
+                    self.allocated_before += allocated_before;
+                    self.allocated_after += allocated_after;
+                    self.unshared += unshared;
+                } else {
+                    self.no_delta_known += 1;
+                }
             }
             Counted::Already => self.already += 1,
             Counted::Skipped {
@@ -570,6 +639,12 @@ pub fn render(stats: &Stats, cfg: &Config, walk_errors: u64, swept: usize) -> St
         format_bytes(stats.allocated_before),
         format_bytes(stats.allocated_after)
     ));
+    if stats.no_delta_known > 0 {
+        out.push_str(&format!(
+            "compressed (no size delta available on ntfs3): {}\n",
+            stats.no_delta_known
+        ));
+    }
     if stats.unshared > 0 {
         let verb = if cfg.dry_run {
             "sharing would break"
@@ -916,7 +991,16 @@ mod tests {
         stats.record(&Counted::Rewritten {
             allocated_before: 2 << 20,
             allocated_after: 1 << 20,
+            delta_known: true,
             unshared: 512,
+        });
+        // An ntfs3-style rewrite: counted as rewritten, excluded from the
+        // delta totals, shown on its own line.
+        stats.record(&Counted::Rewritten {
+            allocated_before: 1 << 20,
+            allocated_after: 1 << 20,
+            delta_known: false,
+            unshared: 0,
         });
         stats.record(&Counted::Already);
         stats.record(&Counted::Skipped {
@@ -926,19 +1010,23 @@ mod tests {
 
         let mut cfg = cfg(Path::new("/x"), Some(Some(15)), false, false);
         let out = render(&stats, &cfg, 0, 0);
-        assert!(out.starts_with("files compressed: 1 (already compressed: 1, skipped: 1)\n"));
+        assert!(out.starts_with("files compressed: 2 (already compressed: 1, skipped: 1)\n"));
         assert!(out.contains("data: 2.0 MiB → 1.0 MiB allocated"));
+        assert!(
+            out.contains("compressed (no size delta available on ntfs3): 1"),
+            "{out}"
+        );
         assert!(out.contains("sharing broken: 512 B became unshared"));
         assert!(out.contains("skips by reason: unsupported-fs 1"));
 
         cfg.algo = None;
         let out = render(&stats, &cfg, 3, 0);
-        assert!(out.starts_with("files rewritten: 1"));
+        assert!(out.starts_with("files rewritten: 2"));
         assert!(out.contains("walk errors: 3"));
 
         cfg.dry_run = true;
         let dry = render(&stats, &cfg, 0, 2);
-        assert!(dry.starts_with("files would be rewritten: 1"));
+        assert!(dry.starts_with("files would be rewritten: 2"));
         assert!(dry.contains("removed 2 leftover temporaries"), "{dry}");
         // Spec section 5: dry-run uses "would" phrasing — the sharing line
         // must not claim breakage that has not happened.

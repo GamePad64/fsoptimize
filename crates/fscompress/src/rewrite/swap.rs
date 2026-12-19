@@ -21,12 +21,22 @@ use crate::ffi;
 
 use super::TEMP_PREFIX;
 
+/// The filesystem-specific pre-clone hook: applied to the empty temporary
+/// before any data lands (the ntfs3 compressed-attribute setter).
+pub(crate) type PreFlags<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
+
 /// The protocol steps in order. Crate-visible so the crash tests can stop
 /// at every boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
     /// Sibling temporary created, empty.
     TempCreated,
+    /// Filesystem-specific pre-clone flags applied to the empty temporary
+    /// (only when the caller supplied a flag-setter): on Linux ntfs3 this
+    /// sets the compressed attribute before the data lands, so the kernel
+    /// compresses on write. A crash here leaves only the empty temporary —
+    /// the crash contract is unchanged.
+    FlagSet,
     /// The original reflink-cloned into the temporary (FICLONE).
     Cloned,
     /// Every data range rewritten byte-identical from the original; the
@@ -43,8 +53,9 @@ pub(crate) enum Step {
     OldRemoved,
 }
 
-pub(crate) const ALL_STEPS: [Step; 7] = [
+pub(crate) const ALL_STEPS: [Step; 8] = [
     Step::TempCreated,
+    Step::FlagSet,
     Step::Cloned,
     Step::RangesRewritten,
     Step::Synced,
@@ -56,10 +67,40 @@ pub(crate) const ALL_STEPS: [Step; 7] = [
 /// Rewrites `orig` in place per spec section 2.4: clone, rewrite the data
 /// ranges, sync, copy metadata, atomically swap, drop the old inode.
 pub fn swap_rewrite(orig: &Path, data_ranges: &[(u64, u64)], dry_run: bool) -> io::Result<()> {
+    swap_rewrite_with(orig, data_ranges, dry_run, None)
+}
+
+/// The flag-setting variant: `pre_flags` runs on the empty temporary
+/// before the clone (a [`Step::FlagSet`] inserted into the protocol). On
+/// Linux ntfs3 the setter sets the compressed attribute, so the clone and
+/// range rewrites compress on write.
+pub fn swap_rewrite_with(
+    orig: &Path,
+    data_ranges: &[(u64, u64)],
+    dry_run: bool,
+    pre_flags: Option<PreFlags<'_>>,
+) -> io::Result<()> {
     if dry_run {
         return Ok(());
     }
-    swap_rewrite_steps(orig, data_ranges, &ALL_STEPS)
+    match pre_flags {
+        // The ALL_STEPS prefix cannot be reused: it always contains
+        // FlagSet, which only makes sense with a setter present.
+        Some(_) => {
+            let steps = [
+                Step::TempCreated,
+                Step::FlagSet,
+                Step::Cloned,
+                Step::RangesRewritten,
+                Step::Synced,
+                Step::MetadataCopied,
+                Step::Exchanged,
+                Step::OldRemoved,
+            ];
+            swap_rewrite_steps_with(orig, data_ranges, &steps, pre_flags)
+        }
+        None => swap_rewrite_steps(orig, data_ranges, &ALL_STEPS),
+    }
 }
 
 /// Runs the protocol up to and including the given steps (a prefix of
@@ -68,6 +109,19 @@ pub(crate) fn swap_rewrite_steps(
     orig: &Path,
     data_ranges: &[(u64, u64)],
     steps: &[Step],
+) -> io::Result<()> {
+    swap_rewrite_steps_with(orig, data_ranges, steps, None)
+}
+
+/// The general form: the given steps, and — only if a flag-setter is
+/// supplied — the [`Step::FlagSet`] boundary applies it to the temporary.
+/// Without a setter a `FlagSet` step in `steps` is a no-op (the crash
+/// tests walk ALL_STEPS, which contains it).
+pub(crate) fn swap_rewrite_steps_with(
+    orig: &Path,
+    data_ranges: &[(u64, u64)],
+    steps: &[Step],
+    pre_flags: Option<PreFlags<'_>>,
 ) -> io::Result<()> {
     // The temporary lives across the steps; the path also addresses it
     // after the swap, where it names the swapped-out ORIGINAL.
@@ -82,6 +136,15 @@ pub(crate) fn swap_rewrite_steps(
         for &step in steps {
             match step {
                 Step::TempCreated => temp = Some(create_temp(orig)?),
+                Step::FlagSet => {
+                    // Applied to the empty temporary, before any data:
+                    // ntfs3 compresses on write, so the flag must land
+                    // first. Without a setter this step is a no-op.
+                    if let Some(set) = pre_flags {
+                        let path = temp_path(&temp).expect("steps run in order: TempCreated first");
+                        set(&path)?;
+                    }
+                }
                 Step::Cloned => {
                     let (_, tmp) = temp
                         .as_ref()

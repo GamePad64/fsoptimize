@@ -160,6 +160,7 @@ impl NtfsBackend {
                 logical: ctx.size,
                 allocated_before,
                 allocated_after: allocated_before,
+                delta_known: true,
                 unshared: 0,
             });
         }
@@ -184,6 +185,7 @@ impl NtfsBackend {
             logical: ctx.size,
             allocated_before,
             allocated_after,
+            delta_known: true,
             unshared: decide::shared_bytes(&ctx.extents),
         })
     }
@@ -219,6 +221,7 @@ impl NtfsBackend {
                 logical: ctx.size,
                 allocated_before,
                 allocated_after: allocated_before,
+                delta_known: true,
                 unshared: 0,
             });
         }
@@ -242,6 +245,7 @@ impl NtfsBackend {
             logical: ctx.size,
             allocated_before,
             allocated_after,
+            delta_known: true,
             unshared: decide::shared_bytes(&ctx.extents),
         })
     }

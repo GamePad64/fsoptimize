@@ -102,6 +102,7 @@ impl Backend for Btrfs {
             logical: ctx.size,
             allocated_before,
             allocated_after,
+            delta_known: true,
             unshared: shared,
         })
     }
@@ -258,6 +259,7 @@ mod tests {
                 allocated_before,
                 allocated_after,
                 unshared,
+                ..
             } => {
                 assert_eq!(logical, 8192);
                 assert_eq!(allocated_after, allocated_before);
@@ -330,6 +332,7 @@ mod tests {
                 allocated_before,
                 allocated_after,
                 unshared,
+                ..
             } => {
                 assert_eq!(logical, data.len() as u64);
                 assert_eq!(unshared, 0);
