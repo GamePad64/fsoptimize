@@ -49,9 +49,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumeInformationW,
     GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_COMPRESSED, FILE_COMPRESSION_INFO, FILE_NAME_NORMALIZED,
+    FILE_ATTRIBUTE_COMPRESSED, FILE_NAME_NORMALIZED,
     FILE_STANDARD_INFO, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, VOLUME_NAME_DOS,
-    WOF_PROVIDER_FILE, FileCompressionInfo, FileStandardInfo,
+    WOF_PROVIDER_FILE, FileStandardInfo, WofIsExternalFile,
 };
 use windows_sys::Win32::System::Ioctl::{
     DUPLICATE_EXTENTS_DATA, FILE_SET_SPARSE_BUFFER, FILE_ZERO_DATA_INFORMATION,
@@ -429,40 +429,51 @@ pub use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{FILE_PROVIDER_CURRENT_VERSION, WOF_CURRENT_VERSION};
 
-/// The compression format the file's stored representation uses, as the
-/// kernel answers it — `GetFileInformationByHandleEx(FileCompressionInfo)`
-/// → `FILE_COMPRESSION_INFO.CompressionFormat` (one of the windows-sys
-/// `COMPRESSION_FORMAT_*` values: NONE=0, DEFAULT=1, LZNT1=2,
-/// XPRESS=3, XPRESS_HUFF=4, XPRESS10=5). This is the WOF route's
-/// idempotency query: an externally backed file answers with the WOF
-/// FILE provider's format (XPRESS_HUFF for the xpress algorithms, LZX's
-/// own format for lzx), an uncompressed file answers NONE.
+/// Whether the file at `path` is externally backed by a WOF provider —
+/// the WOF route's idempotency query, answered by the documented WOF API
+/// `WofIsExternalFile` (wofutil.dll, the query compact.exe uses). Returns
+/// `(is_external, provider, info)` where `info` is `Some((algorithm,
+/// flags))` decoded from the provider's `FILE_PROVIDER_EXTERNAL_INFO_V1`
+/// when the call provided it for the WOF FILE provider (2).
 ///
-/// This is the THIRD marker tried for the WOF idempotency check, and the
-/// reliable one — live-verified on Windows 11 26300 (see the session
-/// notes in fscompress's windows.rs):
-/// 1. the reparse tag: `FileAttributeTagInfo` keeps answering tag 0 on
+/// This is the FOURTH marker tried for this check, and the documented
+/// one — the first three all fail live on Windows 11 26300 because the
+/// WOF filter hides the placeholder's state from the ordinary file
+/// queries (see the session notes in fscompress's windows.rs):
+/// 1. the reparse tag: `FileAttributeTagInfo` answers tag 0 on
 ///    externally backed files (fsutil reparsepoint query errors 4390);
-/// 2. the `:WofCompressedData:$DATA` stream: the WOF filter HIDES the
-///    placeholder's stream from enumeration APIs — FindFirstStreamW,
-///    `dir /r` and `Get-Item -Stream *` all show only `:$DATA` while
-///    `fsutil file layout` shows the ADS;
-/// 3. this by-handle info query: answered correctly through the WOF
-///    filter — it is how compact.exe distinguishes the states.
-pub fn compression_format(file: &File) -> io::Result<u16> {
-    let mut info: FILE_COMPRESSION_INFO = unsafe { std::mem::zeroed() };
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileCompressionInfo,
+/// 2. the `:WofCompressedData:$DATA` stream: hidden from enumeration —
+///    FindFirstStreamW, `dir /r`, `Get-Item -Stream *` show only `:$DATA`;
+/// 3. `FileCompressionInfo`: answers format NONE with the logical size
+///    even on an X-flagged WOF file (standalone probe, this session);
+/// 4. `WofIsExternalFile`: THE documented query.
+pub fn is_external_file(
+    path: &Path,
+) -> io::Result<(bool, u32, Option<(u32, u32)>)> {
+    let wide = wide_path(path);
+    let mut is_external: windows_sys::core::BOOL = 0;
+    let mut provider: u32 = 0;
+    // The out-buffer decodes as FILE_PROVIDER_EXTERNAL_INFO_V1 for the
+    // FILE provider; other providers would carry their own info layouts.
+    let mut info: FILE_PROVIDER_EXTERNAL_INFO_V1 = unsafe { std::mem::zeroed() };
+    let mut buffer_length = size_of::<FILE_PROVIDER_EXTERNAL_INFO_V1>() as u32;
+    let hresult = unsafe {
+        WofIsExternalFile(
+            wide.as_ptr(),
+            std::ptr::from_mut(&mut is_external).cast(),
+            std::ptr::from_mut(&mut provider),
             std::ptr::from_mut(&mut info).cast(),
-            size_of::<FILE_COMPRESSION_INFO>() as u32,
+            std::ptr::from_mut(&mut buffer_length),
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+    };
+    if hresult != 0 {
+        // An HRESULT, not a Win32 code — raw_os_error would lie.
+        return Err(io::Error::other(format!(
+            "WofIsExternalFile failed: {hresult:#x}"
+        )));
     }
-    Ok(info.CompressionFormat)
+    let info = (provider == WOF_PROVIDER_FILE).then(|| (info.Algorithm, info.Flags));
+    Ok((is_external != 0, provider, info))
 }
 
 /// The on-disk allocation of the open `file` —
@@ -861,10 +872,11 @@ const _: () = {
     assert!(FILE_PROVIDER_COMPRESSION_XPRESS16K == 3);
     // The query the route's metric reads.
     assert!(size_of::<FILE_STANDARD_INFO>() == 24);
-    // The query the WOF route's idempotency check reads: i64 size + u16
-    // format + three u8 shifts + [u8; 3] reserved = 16 bytes (8-byte
-    // aligned, no tail padding needed).
-    assert!(size_of::<FILE_COMPRESSION_INFO>() == 16);
-    assert!(std::mem::offset_of!(FILE_COMPRESSION_INFO, CompressionFormat) == 8);
-    assert!(COMPRESSION_FORMAT_NONE == 0u16);
+    // The WofIsExternalFile out-buffer for the FILE provider (wofutil.dll
+    // hands back this 12-byte record; the tuple math depends on the
+    // field order).
+    assert!(size_of::<FILE_PROVIDER_EXTERNAL_INFO_V1>() == 12);
+    assert!(std::mem::offset_of!(FILE_PROVIDER_EXTERNAL_INFO_V1, Version) == 0);
+    assert!(std::mem::offset_of!(FILE_PROVIDER_EXTERNAL_INFO_V1, Algorithm) == 4);
+    assert!(std::mem::offset_of!(FILE_PROVIDER_EXTERNAL_INFO_V1, Flags) == 8);
 };

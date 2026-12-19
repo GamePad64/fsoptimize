@@ -25,12 +25,12 @@
 //! - The LZNT1 before/after metric is `GetCompressedFileSizeW` (the
 //!   on-disk size), not `metadata().len()` — on a compressed NTFS file
 //!   the logical length does not move; only the allocation shrinks.
-//! - The WOF route's idempotency marker is the kernel's own compression-
-//!   format answer (`GetFileInformationByHandleEx(FileCompressionInfo)` —
-//!   fs-core's `compression_format`): a WOF file answers with the
-//!   provider's format (XPRESS_HUFF/LZX), an uncompressed file with NONE.
-//!   Three markers were tried live on Windows 11 26300 before this one
-//!   held, and the failures are the documentation:
+//! - The WOF route's idempotency marker is the documented WOF query
+//!   `WofIsExternalFile` (wofutil.dll — fs-core's `is_external_file`, the
+//!   query compact.exe uses). FOUR markers were tried live on Windows 11
+//!   26300 before this one held, and the failures are the documentation:
+//!   the WOF filter hides the placeholder's state from every ordinary
+//!   file query:
 //!   1. the reparse tag — invisible: `FileAttributeTagInfo` keeps
 //!      answering tag 0 on externally backed files (`fsutil reparsepoint
 //!      query` errors 4390, no ReparsePoint attribute), so a tag check
@@ -39,24 +39,25 @@
 //!      intercepts stream enumeration, so FindFirstStreamW, `dir /r` and
 //!      `Get-Item -Stream *` all show only `:$DATA` while `fsutil file
 //!      layout` shows the ADS — a stream check also re-compressed;
-//!   3. `FileCompressionInfo` — the reliable marker: a by-handle info
-//!      query answered correctly through the WOF filter (how compact.exe
-//!      distinguishes the states).
-//!   Because a non-NONE format means compressed by SOME mechanism and
-//!   algorithm conversion is out of scope (spec §2.5 as amended), the WOF
-//!   verdict answers AlreadyCompressed for ANY non-NONE format — an
-//!   LZNT1-native-compressed file meeting the WOF route is already
-//!   compressed, honestly. The LZNT1 route keeps its own marker (the
-//!   `FILE_ATTRIBUTE_COMPRESSED` attribute + `decide::plan`): the two
-//!   routes have different markers because their mechanisms answer
-//!   different queries — the attribute is the legacy NTFS compression
-//!   flag compact.exe's checkbox shows, while the compression format is
-//!   the kernel's stored-representation answer that covers both
-//!   mechanisms. The WOF route's before/after metric is
-//!   `FILE_STANDARD_INFO.AllocationSize` — a WOF placeholder's logical
-//!   length (and `GetCompressedFileSizeW` answer) stays the payload-free
-//!   logical size while the allocation collapses to the compressed
-//!   payload.
+//!   3. `FileCompressionInfo` — answers NONE even on an X-flagged WOF
+//!      file (standalone probe: format=0, CompressedFileSize = logical),
+//!      so a format check also re-compressed;
+//!   4. `WofIsExternalFile` — THE documented query, and the only one of
+//!      the four that sees the truth on this build.
+//!   Because the query also reports the provider and, for the FILE
+//!   provider (2), the algorithm and flags the file was compressed with,
+//!   the notes can say which mechanism holds a given file — but algorithm
+//!   conversion is out of scope (spec §2.5 as amended), so ANY external
+//!   file answers AlreadyCompressed regardless of its recorded algorithm.
+//!   The LZNT1 route keeps its own marker (the `FILE_ATTRIBUTE_COMPRESSED`
+//!   attribute + `decide::plan`): the two routes have different markers
+//!   because their mechanisms answer different queries — the attribute is
+//!   the legacy NTFS compression flag compact.exe's checkbox shows, while
+//!   `WofIsExternalFile` is the WOF-specific state query. The WOF route's
+//!   before/after metric is `FILE_STANDARD_INFO.AllocationSize` — a WOF
+//!   placeholder's logical length (and `GetCompressedFileSizeW` answer)
+//!   stays the payload-free logical size while the allocation collapses
+//!   to the compressed payload.
 //! - The two mechanisms are mutually exclusive per file (spec §2 fact 1),
 //!   and `--algo` names which one runs: lznt1 → the compression ioctl,
 //!   the WOF names → the external-backing ioctl. The orchestrator's
@@ -104,27 +105,14 @@ fn lznt1_verdict(attr_has_compressed: bool) -> bool {
     attr_has_compressed
 }
 
-/// The pure WOF idempotency verdict: does the kernel's compression-format
-/// answer settle this file? Any non-NONE format means the stored
-/// representation is already compressed by SOME mechanism, and algorithm
-/// conversion is out of scope (spec §2.5 as amended) — so the honest
-/// answer is AlreadyCompressed for any non-NONE format, including a
-/// LZNT1-native-compressed file meeting the WOF route. Windows-only
-/// callers, pure function: unit-tested on every platform.
-fn wof_verdict(format: u16) -> bool {
-    format != fs_core_consts::COMPRESSION_FORMAT_NONE
-}
-
-/// The windows-sys COMPRESSION_FORMAT constants the pure verdict above
-/// needs, mirrored locally for the same reason as the algorithm ids
-/// below: fs-core's `os::windows` (which re-exports the real constants)
-/// is compiled on Windows only. Pinned to fs-core on Windows.
-mod fs_core_consts {
-    pub const COMPRESSION_FORMAT_NONE: u16 = 0;
-
-    #[cfg(target_os = "windows")]
-    const _: () =
-        assert!(COMPRESSION_FORMAT_NONE == fs_core::fs::os::windows::COMPRESSION_FORMAT_NONE);
+/// The pure WOF idempotency verdict: does the `WofIsExternalFile` answer
+/// settle this file? Any externally backed file is already compressed by
+/// SOME mechanism, and algorithm conversion is out of scope (spec §2.5
+/// as amended) — so the honest answer is AlreadyCompressed for any
+/// external file, regardless of which provider or algorithm holds it.
+/// Windows-only callers, pure function: unit-tested on every platform.
+fn wof_verdict(is_external: bool) -> bool {
+    is_external
 }
 
 /// The `--algo` → WOF algorithm-identifier mapping (spec §4.2): the four
@@ -235,18 +223,26 @@ impl NtfsBackend {
         })
     }
 
-    /// The WOF route (spec §4.2): the kernel's compression-format answer
-    /// as the idempotency guard, the shared decision layer, then
+    /// The WOF route (spec §4.2): `WofIsExternalFile` as the idempotency
+    /// guard, the shared decision layer, then
     /// `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses the file
     /// itself and converts it to a WOF placeholder.
     fn process_wof(&self, ctx: &FileCtx, algo_id: u32) -> io::Result<Outcome> {
-        // 1. Idempotency: any non-NONE compression format means the file
-        //    is already compressed by some mechanism (see the module
-        //    notes — the reparse tag and the WofCompressedData stream are
-        //    both invisible to their queries on Win11 26300;
-        //    spec §2.5 as amended — conversion between algorithms is out
-        //    of scope).
-        if wof_verdict(compression_format(&ctx.file)?) {
+        // 1. Idempotency: an externally backed file is already compressed
+        //    (see the module notes — the reparse tag, the WofCompressedData
+        //    stream and the compression format are all invisible to their
+        //    queries on Win11 26300; spec §2.5 as amended — conversion
+        //    between algorithms is out of scope).
+        let (is_external, _provider, info) = is_external_file(&ctx.path)?;
+        if let Some((algorithm, _flags)) = info {
+            tracing::debug!(
+                path = %ctx.path.display(),
+                provider = _provider,
+                algorithm,
+                "file is already externally backed"
+            );
+        }
+        if wof_verdict(is_external) {
             return Ok(Outcome::AlreadyCompressed);
         }
 
@@ -327,12 +323,16 @@ fn compressed_size(_path: &std::path::Path) -> io::Result<u64> {
 }
 
 #[cfg(target_os = "windows")]
-fn compression_format(file: &std::fs::File) -> io::Result<u16> {
-    fs_core::fs::os::windows::compression_format(file)
+fn is_external_file(
+    path: &std::path::Path,
+) -> io::Result<(bool, u32, Option<(u32, u32)>)> {
+    fs_core::fs::os::windows::is_external_file(path)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn compression_format(_file: &std::fs::File) -> io::Result<u16> {
+fn is_external_file(
+    _path: &std::path::Path,
+) -> io::Result<(bool, u32, Option<(u32, u32)>)> {
     unreachable!("the NTFS backend is routed on Windows only")
 }
 
@@ -387,14 +387,14 @@ mod tests {
     }
 
     #[test]
-    fn wof_already_compressed_by_compression_format() {
-        // Any non-NONE kernel compression format settles the file for the
-        // WOF route — including LZNT1 (a native-compressed file meeting
-        // the WOF route is already compressed; conversion is out of
-        // scope). NONE (=0) does not.
-        assert!(wof_verdict(2)); // COMPRESSION_FORMAT_LZNT1
-        assert!(wof_verdict(4)); // COMPRESSION_FORMAT_XPRESS_HUFF (WOF xpress*)
-        assert!(!wof_verdict(fs_core_consts::COMPRESSION_FORMAT_NONE));
+    fn wof_already_compressed_by_wof_query() {
+        // Any externally backed file settles the WOF route (conversion is
+        // out of scope, whichever provider/algorithm holds it); a file
+        // the WOF query calls non-external does not. (The underlying
+        // WofIsExternalFile call is exercised live; this pins the
+        // verdict's polarity.)
+        assert!(wof_verdict(true));
+        assert!(!wof_verdict(false));
     }
 
     #[test]
