@@ -171,6 +171,26 @@ fn is_unsupported_errno(e: &io::Error) -> bool {
 /// pair on a held f2fs file means the clusters are compressed and held —
 /// nothing the tool could improve on this run — so it classifies as
 /// already-compressed; a shrink is a real compression.
+/// The belt's pure decision: what to do with a flagged file given its
+/// held-cluster count. `held > 0` means the ioctl state says compressed
+/// (even when FIEMAP ENCODED lags) → [`Belt::Already`]; `held == 0` is a
+/// flagged-but-never-compressed file (normal writes on a
+/// compress_mode=user volume) → [`Belt::Compress`], exactly the class the
+/// in-place route exists for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Belt {
+    Already,
+    Compress,
+}
+
+pub fn belt_decision(held: u64) -> Belt {
+    if held > 0 {
+        Belt::Already
+    } else {
+        Belt::Compress
+    }
+}
+
 pub fn classify_outcome(before: u64, after: u64) -> Outcome {
     if before == after {
         Outcome::AlreadyCompressed
@@ -234,26 +254,53 @@ impl Backend for F2fsBackend {
             // — a just-compressed held file intermittently reads
             // unencoded extents (reproduced 2/8 live runs) and decide
             // falls through to Rewrite. The ioctl state is authoritative:
-            // held clusters > 0 means the file IS compressed, so a
-            // flagged file with held clusters has nothing this tool could
-            // re-do — classify by the pair (the WOF rule: held keeps
-            // st_blocks full, so the pair is equal → AlreadyCompressed;
-            // zero held clusters on a flagged file is fully compressed
-            // with nothing held → AlreadyCompressed too).
-            // held > 0 is implied by reaching here with ENCODED lagged:
-            // held == 0 means fully compressed — either way the WOF rule
-            // applies and the file is already done. The ioctl is issued
-            // as verification (any error here is real: EIO/EBUSY on a
-            // flagged file should surface, not silently rewrite).
-            let _held = f2fs::get_compress_blocks(&ctx.file)?;
-            let after = allocated_bytes(&ctx.file.metadata()?);
-            return Ok(classify_outcome(allocated_before, after));
+            // held clusters > 0 means the file IS compressed and nothing
+            // is left to re-do — classify by the pair (the WOF rule: held
+            // keeps st_blocks full, so the pair is equal →
+            // AlreadyCompressed).
+            //
+            // held == 0 is a DIFFERENT beast and must NOT classify as
+            // already: a file flagged by `chattr +c` (or inherited) but
+            // never compressed — normal writes on a compress_mode=user
+            // volume hold nothing, carry no ENCODED, and decide says
+            // Rewrite. This is exactly the class the in-place ioctl route
+            // exists for, so it falls through to the compression attempt.
+            match belt_decision(f2fs::get_compress_blocks(&ctx.file)?) {
+                Belt::Compress => self.process_in_place(ctx, allocated_before),
+                Belt::Already => {
+                    let after = allocated_bytes(&ctx.file.metadata()?);
+                    Ok(classify_outcome(allocated_before, after))
+                }
+            }
+        } else {
+            self.process_swap(ctx, allocated_before)
         }
-        self.process_swap(ctx, allocated_before)
     }
 }
 
 impl F2fsBackend {
+    /// The in-place route: the file already carries `FS_COMPR_FL`, so
+    /// `F2FS_IOC_COMPRESS_FILE` forces the held clusters on the open fd.
+    fn process_in_place(&self, ctx: &FileCtx, allocated_before: u64) -> io::Result<Outcome> {
+        // Dry run: nothing changes on disk; the clusters would be held
+        // with st_blocks unchanged, so the pair is equal and the delta
+        // is not known.
+        if ctx.dry_run {
+            return Ok(self.held_outcome(ctx, allocated_before));
+        }
+        // The route: force the compression in place. A refusal here
+        // (mount flipped under us) skips the file as unsupported, not an
+        // error.
+        if let Err(e) = f2fs::compress_file(&ctx.file) {
+            tracing::debug!(path = %ctx.path.display(), error = %e, "COMPRESS_FILE on the target");
+            if is_unsupported_errno(&e) {
+                return Ok(Outcome::Skipped(SkipKind::CompressionUnsupported));
+            }
+            return Err(e);
+        }
+        self.finish(ctx, allocated_before, &ctx.file)
+    }
+
     /// The flag-first rewrite route: the flag travels on the EMPTY
     /// temporary (the kernel compresses the copy on write; the flag on a
     /// non-empty file is refused with EOPNOTSUPP — live-verified).
@@ -389,6 +436,23 @@ mod tests {
     #[test]
     fn classify_shrink_is_compressed() {
         assert!(matches!(classify_outcome(2048, 512), Outcome::Compressed { .. }));
+    }
+
+    // --- belt_decision: flagged-but-uncompressed must not count as done ---
+
+    #[test]
+    fn belt_flagged_with_held_clusters_is_already() {
+        // held > 0: the ioctl state says compressed, even with lagging
+        // ENCODED — nothing to re-do.
+        assert_eq!(belt_decision(1), Belt::Already);
+        assert_eq!(belt_decision(192), Belt::Already);
+    }
+
+    #[test]
+    fn belt_flagged_without_held_clusters_must_attempt_compression() {
+        // held == 0: chattr +c then normal writes on compress_mode=user —
+        // the class the in-place ioctl route exists for. Not Already.
+        assert_eq!(belt_decision(0), Belt::Compress);
     }
 
     // --- probe_verdict: mode detection ---

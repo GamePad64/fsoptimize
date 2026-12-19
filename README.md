@@ -427,9 +427,12 @@ released file is **write-locked** — every write fails — until
 `F2FS_IOC_RESERVE_COMPRESS_BLOCKS` restores the held clusters, so
 release only files you are done writing. On any other filesystem the
 flag skips files with `release-blocks-unsupported` rather than
-pretending. A second run over a held tree classifies it already
-compressed; a released file loses its ENCODED extent markers and
-re-compresses as a verified no-op, reported as an honest zero.
+pretending. A second run with `--release-blocks` over an already-held
+tree releases nothing — the held state is skipped as already-compressed;
+release requires a fresh compress run or the manual
+`F2FS_IOC_RELEASE_COMPRESS_BLOCKS`. A released file loses its ENCODED
+extent markers and re-compresses as a verified no-op, reported as an
+honest zero.
 
 On Android and OpenHarmony — the primary f2fs platforms — what works
 depends on where the data lives: private app directories and rooted

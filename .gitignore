@@ -3,3 +3,4 @@
 .tmp*
 .superpowers/
 /target-flags/
+target2/

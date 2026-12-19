@@ -58,6 +58,9 @@ Success criteria:
    until `F2FS_IOC_RESERVE_COMPRESS_BLOCKS` or truncate-to-zero. The route
    must NOT release blocks on files that may still be written (see §4
    decision), or must reserve afterwards — verify-at-impl.
+   (Superseded by §5a: RELEASE/RESERVE is no longer out of scope —
+   shipped as the opt-in `--release-blocks`, with this same
+   write-lock caution in the user-facing docs.)
 6. **FIEMAP**: f2fs sets `FIEMAP_EXTENT_DATA_COMPRESSED`? UNVERIFIED —
    the ntfs3 lesson (ntfs3 does not set it) means this must be a live
    probe-check at implementation time, not an assumption. If f2fs sets
@@ -210,7 +213,8 @@ Therefore:
   RESERVE = _IOW(, 19, u64); GETFLAGS/SETFLAGS are std).
   Const-asserts on the flag bit (F2FS_COMPR_FL = 0x00000004, cited).
 - fsparse: zero new code expected (§2.7) — one live harness test added.
-- Out of scope: `F2FS_IOC_RELEASE_COMPRESS_BLOCKS`/RESERVE (v1),
+- Out of scope: `F2FS_IOC_RELEASE_COMPRESS_BLOCKS`/RESERVE (v1 —
+  SUPERSEDED by §5a: shipped as the opt-in `--release-blocks` flag),
   compress_extension-based workflows.
 
 ## 6a. Android environments
