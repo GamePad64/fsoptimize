@@ -44,24 +44,32 @@ use crate::cli::Algo;
 use crate::decide::{self, Decision};
 
 /// The WOF constants the pure mapping and verdict below need — mirrored
-/// locally because fs-core's `os::windows` module (where the canonical
-/// definitions with the wof.h/winioctl.h citations live) is compiled on
-/// Windows only, while this module and its tests build everywhere. The
-/// const-assert block pins the mirrors to fs-core's constants on Windows,
-/// so the two cannot drift apart.
+/// locally because fs-core's `os::windows` module (where the re-exported
+/// windows-sys constants and the IO_REPARSE_TAG_WOF citation live) is
+/// compiled on Windows only, while this module and its tests build
+/// everywhere. The const-assert block pins the mirrors to fs-core's
+/// constants on Windows, so the two cannot drift apart: if a windows-sys
+/// upgrade or an fs-core edit moves a value, the Windows build stops here
+/// (the asserts compare REAL distinct constants — the mirror against the
+/// fs-core re-export — not a constant against itself).
+///
+/// Values per winioctl.h/wof.h as verified live on Windows: the FILE
+/// provider's algorithm numbering is XPRESS4K=0, LZX=1, XPRESS8K=2,
+/// XPRESS16K=3 (`FILE_PROVIDER_COMPRESSION_*`), and the externally
+/// backed reparse tag is 0x8000_0017.
 const WOF_ALGO_XPRESS4K: u32 = 0;
-const WOF_ALGO_XPRESS8K: u32 = 1;
-const WOF_ALGO_XPRESS16K: u32 = 2;
-const WOF_ALGO_LZX: u32 = 3;
+const WOF_ALGO_XPRESS8K: u32 = 2;
+const WOF_ALGO_XPRESS16K: u32 = 3;
+const WOF_ALGO_LZX: u32 = 1;
 const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
 
 #[cfg(target_os = "windows")]
 const _: () = {
-    assert!(WOF_ALGO_XPRESS4K == WOF_ALGO_XPRESS4K);
-    assert!(WOF_ALGO_XPRESS8K == WOF_ALGO_XPRESS8K);
-    assert!(WOF_ALGO_XPRESS16K == WOF_ALGO_XPRESS16K);
-    assert!(WOF_ALGO_LZX == WOF_ALGO_LZX);
-    assert!(IO_REPARSE_TAG_WOF == IO_REPARSE_TAG_WOF);
+    assert!(WOF_ALGO_XPRESS4K == fs_core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS4K);
+    assert!(WOF_ALGO_XPRESS8K == fs_core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS8K);
+    assert!(WOF_ALGO_XPRESS16K == fs_core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS16K);
+    assert!(WOF_ALGO_LZX == fs_core::fs::os::windows::FILE_PROVIDER_COMPRESSION_LZX);
+    assert!(IO_REPARSE_TAG_WOF == fs_core::fs::os::windows::IO_REPARSE_TAG_WOF);
 };
 
 /// The pure idempotency verdict: does the `FILE_ATTRIBUTE_COMPRESSED`
@@ -83,7 +91,7 @@ fn wof_verdict(reparse_tag: u32) -> bool {
 }
 
 /// The `--algo` → WOF algorithm-identifier mapping (spec §4.2): the four
-/// XPRESS/LZX names map to their `FILE_EXTERNAL_BACKING_ALGO_*` ids;
+/// XPRESS/LZX names map to their `FILE_PROVIDER_COMPRESSION_*` ids;
 /// everything else (lznt1 has its own ioctl; zstd/zlib/lzo are not NTFS
 /// names at all) is `None`. Pure function: unit-tested on every platform.
 fn wof_algo(algo: Algo) -> Option<u32> {
@@ -316,7 +324,7 @@ fn set_compression(_file: &std::fs::File) -> io::Result<()> {
 }
 
 /// The WOF route through `FSCTL_SET_EXTERNAL_BACKING` on the open handle
-/// with `algo_id` (a `FILE_EXTERNAL_BACKING_ALGO_*` constant): the kernel
+/// with `algo_id` (a `FILE_PROVIDER_COMPRESSION_*` constant): the kernel
 /// compresses and converts to a WOF placeholder (spec §4.2).
 #[cfg(target_os = "windows")]
 fn set_external_backing(file: &std::fs::File, algo_id: u32) -> io::Result<()> {
