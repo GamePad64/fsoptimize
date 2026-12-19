@@ -1192,6 +1192,9 @@ mod tests {
             }
             other => panic!("bcachefs must reject --algo, got {other:?}"),
         }
+        assert!(algo_rejection(Kind::Btrfs, &Algo::Zstd).is_none());
+        assert!(algo_rejection(Kind::Other, &Algo::Zstd).is_none());
+    }
 
     #[test]
     fn f2fs_rejects_non_native_algorithms_with_remedy() {
@@ -1209,9 +1212,6 @@ mod tests {
         assert!(algo_rejection(Kind::F2fs, &Algo::Lzo).is_none());
         // NTFS-native algos still rejected on f2fs; f2fs algos still rejected on NTFS.
         assert!(algo_rejection(Kind::Ntfs, &Algo::Lz4).is_some());
-    }
-        assert!(algo_rejection(Kind::Btrfs, &Algo::Zstd).is_none());
-        assert!(algo_rejection(Kind::Other, &Algo::Zstd).is_none());
     }
 
     #[test]
