@@ -127,7 +127,7 @@ fn wof_algo(algo: Algo) -> Option<u32> {
         Algo::Xpress8k => Some(WOF_ALGO_XPRESS8K),
         Algo::Xpress16k => Some(WOF_ALGO_XPRESS16K),
         Algo::Lzx => Some(WOF_ALGO_LZX),
-        Algo::Lznt1 | Algo::Zstd | Algo::Zlib | Algo::Lzo => None,
+        Algo::Lznt1 | Algo::Zstd | Algo::Zlib | Algo::Lzo | Algo::Lz4 => None,
     }
 }
 

@@ -68,6 +68,7 @@ pub enum Algo {
     Zstd,
     Zlib,
     Lzo,
+    Lz4,
     Lznt1,
     Xpress4k,
     Xpress8k,
@@ -82,6 +83,7 @@ impl Algo {
             Algo::Zstd => "zstd",
             Algo::Zlib => "zlib",
             Algo::Lzo => "lzo",
+            Algo::Lz4 => "lz4",
             Algo::Lznt1 => "lznt1",
             Algo::Xpress4k => "xpress4k",
             Algo::Xpress8k => "xpress8k",
@@ -93,7 +95,7 @@ impl Algo {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AlgoError {
-    #[error("unknown algorithm {0:?}; expected zstd, zlib, lzo, lznt1, xpress4k, xpress8k, xpress16k or lzx")]
+    #[error("unknown algorithm {0:?}; expected zstd, zlib, lzo, lz4, lznt1, xpress4k, xpress8k, xpress16k or lzx")]
     Unknown(String),
     #[error("{algo} takes no level; use --algo {algo}")]
     LevelNotAllowed { algo: String },
@@ -110,7 +112,8 @@ pub enum AlgoError {
 
 /// Parses the `name[:level]` shape the btrfs mount option uses. The level is
 /// validated per algorithm: zstd -15..=15 (negatives trade ratio for speed),
-/// zlib 1..=9, lzo takes no level at all.
+/// zlib 1..=9, lz4 3..=16 (the f2fs mount-option range), lzo takes no level
+/// at all.
 pub fn parse_algo(s: &str) -> Result<(Algo, Option<i8>), AlgoError> {
     let (name, level) = match s.split_once(':') {
         Some((n, l)) => (n, Some(l)),
@@ -120,6 +123,7 @@ pub fn parse_algo(s: &str) -> Result<(Algo, Option<i8>), AlgoError> {
         "zstd" => (Algo::Zstd, Some((-15, 15))),
         "zlib" => (Algo::Zlib, Some((1, 9))),
         "lzo" => (Algo::Lzo, None),
+        "lz4" => (Algo::Lz4, Some((3, 16))),
         "lznt1" => (Algo::Lznt1, None),
         "xpress4k" => (Algo::Xpress4k, None),
         "xpress8k" => (Algo::Xpress8k, None),
@@ -306,6 +310,20 @@ mod tests {
     }
 
     #[test]
+    fn lz4_parses_with_levels_3_to_16() {
+        assert_eq!(parse_algo("lz4"), Ok((Algo::Lz4, None)));
+        assert_eq!(parse_algo("lz4:7"), Ok((Algo::Lz4, Some(7))));
+        assert!(matches!(parse_algo("lz4:2"), Err(AlgoError::LevelOutOfRange { lo: 3, hi: 16, .. })));
+        assert!(matches!(parse_algo("lz4:17"), Err(AlgoError::LevelOutOfRange { .. })));
+        assert!(matches!(parse_algo("lz4:x"), Err(AlgoError::BadLevel { .. })));
+    }
+
+    #[test]
+    fn lz4_name_roundtrips() {
+        assert_eq!(Algo::Lz4.name(), "lz4");
+    }
+
+    #[test]
     fn ntfs_algorithms_parse_without_level() {
         for (s, want) in [
             ("lznt1", Algo::Lznt1),
@@ -341,6 +359,7 @@ mod tests {
             (Algo::Zstd, "zstd"),
             (Algo::Zlib, "zlib"),
             (Algo::Lzo, "lzo"),
+            (Algo::Lz4, "lz4"),
         ] {
             assert_eq!(algo.name(), name);
         }

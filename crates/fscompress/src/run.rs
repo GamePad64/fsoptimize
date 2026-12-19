@@ -144,7 +144,7 @@ fn parent_dir_of(path: &std::path::Path) -> std::path::PathBuf {
 fn backend_for(kind: Kind) -> &'static dyn Backend {
     match kind {
         Kind::Btrfs => &Btrfs,
-        Kind::Zfs | Kind::Bcachefs => &SwapRewriteBackend,
+        Kind::Zfs | Kind::Bcachefs | Kind::F2fs => &SwapRewriteBackend,
         // Linux ntfs3: the flag-setting copy-swap route (Task 5).
         // `detect` never routes Other here; the orchestrator skips it
         // before choosing a backend.
@@ -188,7 +188,7 @@ static REJECTION_REASONS: OnceLock<HashMap<(&'static str, &'static str), &'stati
 pub(crate) fn rejected_reason(template: &'static str, algo: &Algo) -> &'static str {
     let table = REJECTION_REASONS.get_or_init(|| {
         let mut m = HashMap::new();
-        let templates: [(&'static str, fn(&str) -> String); 4] = [
+        let templates: [(&'static str, fn(&str) -> String); 5] = [
             ("zfs", |n| {
                 format!("algo-rejected-zfs-{n} (remedy: zfs set compression=<algo> <dataset>)")
             }),
@@ -203,11 +203,17 @@ pub(crate) fn rejected_reason(template: &'static str, algo: &Algo) -> &'static s
             ("btrfs", |n| {
                 format!("algo-rejected-btrfs-{n} (remedy: use --algo zstd|zlib|lzo)")
             }),
+            ("f2fs", |n| {
+                format!(
+                    "algo-rejected-f2fs-{n} (remedy: remount with compress_algorithm=<algo> and compress_mode=user)"
+                )
+            }),
         ];
-        let names: [&'static str; 8] = [
+        let names: [&'static str; 9] = [
             "zstd",
             "zlib",
             "lzo",
+            "lz4",
             "lznt1",
             "xpress4k",
             "xpress8k",
@@ -281,7 +287,19 @@ fn algo_rejection(kind: Kind, algo: &Algo) -> Option<(&'static str, SkipKind)> {
                 },
             ))
         }
-        Kind::Btrfs | Kind::Other => None,
+        // f2fs accepts only its own mount-option algorithms; everything
+        // else has no per-file knob on it (spec §2).
+        Kind::F2fs if !matches!(algo, Algo::Lz4 | Algo::Zstd | Algo::Lzo) => {
+            let reason = rejected_reason("f2fs", algo);
+            Some((
+                reason,
+                SkipKind::AlgoRejected {
+                    reason,
+                    remedy: "remount with compress_algorithm=<algo> and compress_mode=user",
+                },
+            ))
+        }
+        Kind::Btrfs | Kind::Other | Kind::F2fs => None,
     }
 }
 
@@ -345,6 +363,16 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
             "NTFS needs an explicit --algo (lznt1, or xpress4k|xpress8k|xpress16k|lzx on Windows)"
         );
         return skip("algo-required-ntfs");
+    }
+    // f2fs's compress_mode=user only rewritable-marked files with an
+    // explicit algorithm; without --algo there is nothing to route (spec
+    // §2). Same shape as the NTFS gate above.
+    if kind == Kind::F2fs && cfg.algo.is_none() {
+        tracing::warn!(
+            path = %entry.path.display(),
+            "f2fs needs an explicit --algo (lz4, zstd or lzo, per the compress_algorithm mount option)"
+        );
+        return skip("algo-required-f2fs");
     }
     // Spec section 2.2: --algo has no per-file knob outside btrfs; refuse
     // the file naming the property command to run instead. The help text
@@ -1164,6 +1192,24 @@ mod tests {
             }
             other => panic!("bcachefs must reject --algo, got {other:?}"),
         }
+
+    #[test]
+    fn f2fs_rejects_non_native_algorithms_with_remedy() {
+        assert!(algo_rejection(Kind::F2fs, &Algo::Lznt1).is_some());
+        assert!(algo_rejection(Kind::F2fs, &Algo::Xpress8k).is_some());
+        let (reason, SkipKind::AlgoRejected { remedy, .. }) =
+            algo_rejection(Kind::F2fs, &Algo::Xpress4k).unwrap()
+        else {
+            panic!("must be AlgoRejected");
+        };
+        assert!(reason.contains("algo-rejected-f2fs-xpress4k"), "{reason}");
+        assert!(remedy.contains("compress_algorithm"), "{remedy}");
+        assert!(algo_rejection(Kind::F2fs, &Algo::Lz4).is_none());
+        assert!(algo_rejection(Kind::F2fs, &Algo::Zstd).is_none());
+        assert!(algo_rejection(Kind::F2fs, &Algo::Lzo).is_none());
+        // NTFS-native algos still rejected on f2fs; f2fs algos still rejected on NTFS.
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Lz4).is_some());
+    }
         assert!(algo_rejection(Kind::Btrfs, &Algo::Zstd).is_none());
         assert!(algo_rejection(Kind::Other, &Algo::Zstd).is_none());
     }

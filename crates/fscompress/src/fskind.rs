@@ -6,7 +6,7 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use rustix::fs::statfs;
 
-/// `statfs(2)` `f_type` magics: btrfs and bcachefs from
+/// `statfs(2)` `f_type` magics: btrfs, bcachefs and f2fs from
 /// `include/uapi/linux/magic.h`, ZFS from OpenZFS's `include/sys/fs/zfs.h`
 /// (the module is out of tree, so its magic is not in the UAPI headers).
 #[cfg(target_os = "linux")]
@@ -15,6 +15,9 @@ const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
 #[cfg(target_os = "linux")]
 const BCACHEFS_SUPER_MAGIC: i64 = 0xCA45_1A4E;
+/// uapi/linux/magic.h: `#define F2FS_SUPER_MAGIC 0xF2F52010`.
+#[cfg(target_os = "linux")]
+const F2FS_SUPER_MAGIC: i64 = 0xF2F5_2010;
 /// Live-verified: `stat -f` on a mounted ntfs3 volume prints 0x7366746e
 /// (ASCII "ntfs"). 0x5346544E is the OLD read-only ntfs driver — do not
 /// use it.
@@ -28,6 +31,7 @@ pub enum Kind {
     Zfs,
     Bcachefs,
     Ntfs,
+    F2fs,
     Other,
 }
 
@@ -39,6 +43,7 @@ impl Kind {
             BTRFS_SUPER_MAGIC => Self::Btrfs,
             ZFS_SUPER_MAGIC => Self::Zfs,
             BCACHEFS_SUPER_MAGIC => Self::Bcachefs,
+            F2FS_SUPER_MAGIC => Self::F2fs,
             NTFS3_MAGIC => Self::Ntfs,
             _ => Self::Other,
         }
@@ -125,6 +130,12 @@ mod tests {
         // (ASCII "ntfs"). 0x5346544E is the old read-only ntfs driver.
         assert_eq!(Kind::from_magic(0x7366746e), Kind::Ntfs);
         assert_eq!(Kind::from_magic(0x5346544e), Kind::Other);
+    }
+
+    #[test]
+    fn f2fs_magic_maps_to_f2fs() {
+        // uapi/linux/magic.h: F2FS_SUPER_MAGIC 0xF2F52010.
+        assert_eq!(Kind::from_magic(0xF2F5_2010), Kind::F2fs);
     }
 
     #[test]
