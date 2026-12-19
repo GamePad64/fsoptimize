@@ -54,14 +54,16 @@ pub enum Outcome {
     /// kernel may rewrite without compressing, so the report must not claim
     /// compression the bytes do not show — the delta
     /// `allocated_before -> allocated_after` is the honest signal.
-    ///
-    /// `delta_known`: whether that delta means anything. False on Linux
-    /// ntfs3, whose `st_blocks` stays constant across a compressed rewrite
-    /// (spec §2 fact 4) — the report there must not print a byte figure.
     Compressed {
         logical: u64,
         allocated_before: u64,
         allocated_after: u64,
+        /// Whether that delta means anything. False on Linux ntfs3 (whose
+        /// `st_blocks` stays constant across a compressed rewrite — spec
+        /// §2 fact 4) and on a held f2fs file (whose compression is held
+        /// by the cluster map until RELEASE — spec §5a); the report lists
+        /// those files without a byte figure, under a filesystem-specific
+        /// phrasing carried in [`Counted::Rewritten`].
         delta_known: bool,
         /// Bytes that were shared before the rewrite: the sharing this file
         /// gave up (spec section 2.6 — compress everything, report it).

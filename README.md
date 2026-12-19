@@ -26,7 +26,7 @@ approximated.
 |---|---|---|---|
 | fsdedup | btrfs, XFS, bcachefs via `FIDEDUPERANGE`; ZFS when its kernel ships it | wave 2 (whole-file `clonefile` mode) | **ReFS only**, via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`; other volumes refuse at startup |
 | fsparse | `fallocate(PUNCH_HOLE)` on filesystems that punch — btrfs, XFS, ext4, f2fs | `fcntl(F_PUNCHHOLE)` — APFS, HFS+ | `FSCTL_SET_ZERO_DATA` on sparse-capable volumes (NTFS, ReFS) |
-| fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite), NTFS (ntfs3 ≥ 6.15, `--algo lznt1` via copy-swap) | wave 2 (decmpfs) | NTFS: `--algo lznt1` (`FSCTL_SET_COMPRESSION`, in-place) or `--algo xpress4k\|xpress8k\|xpress16k\|lzx` (WOF, `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses); ReFS/exFAT/FAT skipped loudly |
+| fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite), NTFS (ntfs3 ≥ 6.15, `--algo lznt1` via copy-swap), f2fs (`--algo lz4\|zstd\|lzo`; user-mode ioctl or fs-mode copy-swap; `--release-blocks` for real savings — write-locks until RESERVE) | wave 2 (decmpfs) | NTFS: `--algo lznt1` (`FSCTL_SET_COMPRESSION`, in-place) or `--algo xpress4k\|xpress8k\|xpress16k\|lzx` (WOF, `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses); ReFS/exFAT/FAT skipped loudly |
 | fsoptimize | all three phases | sparse phase only; the dedup phase refuses (no macOS capability probe in v1) and the compress phase skips | sparse phase only; the dedup phase follows the ReFS rule below |
 
 **fsdedup on Windows needs ReFS.** Block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`)
@@ -402,6 +402,43 @@ or on a volume that does not actually compress on write (the startup probe
 compresses a scratch file and checks), files skip loudly as
 `compression-unsupported`. NTFS on macOS is unsupported.
 
+### f2fs: the clusters are held until you release them
+
+    fscompress --algo lz4:7 /mnt/f2fs
+    fscompress --algo zstd --release-blocks /mnt/f2fs
+
+f2fs accepts `--algo lz4|zstd|lzo` (with the same `:level` shape as its
+`compress_algorithm` mount option, zstd levels negated) and recompresses
+through the `F2FS_IOC_COMPRESS_FILE` ioctl or a flag-first copy-swap
+rewrite — the compress flag is only honored on an empty file, so an
+existing file must be rewritten through an empty flagged temporary on
+both `compress_mode=user` and `compress_mode=fs` volumes. But the space
+saved is **held**, not freed: compressed clusters stay in f2fs's cluster
+map, `st_blocks` keeps counting the full allocation, and only
+`F2FS_IOC_RELEASE_COMPRESS_BLOCKS` returns the space to the filesystem.
+The report is honest about that — held files render as
+`compressed (blocks held; space visible after F2FS_IOC_RELEASE_COMPRESS_BLOCKS)`
+with no byte figure, since `du` does not see the saving yet.
+
+`--release-blocks` is the opt-in that makes the saving real: after each
+file compresses, the route releases its held clusters and reports the
+freed bytes. The price is documented kernel behavior, live-verified: a
+released file is **write-locked** — every write fails — until
+`F2FS_IOC_RESERVE_COMPRESS_BLOCKS` restores the held clusters, so
+release only files you are done writing. On any other filesystem the
+flag skips files with `release-blocks-unsupported` rather than
+pretending. A second run over a held tree classifies it already
+compressed; a released file loses its ENCODED extent markers and
+re-compresses as a verified no-op, reported as an honest zero.
+
+On Android and OpenHarmony — the primary f2fs platforms — what works
+depends on where the data lives: private app directories and rooted
+devices reach the lower f2fs and get full functionality, but shared
+storage (`/storage/emulated`) is a FUSE view whose passthrough covers
+only read/write/mmap — the compression ioctls are not passthrough
+operations, so even with All files access granted the phases probe-fail
+and skip loudly.
+
 ### Sharing breaks, and the report says so
 
 Compressing a shared extent breaks the sharing — the filesystem copies the
@@ -454,7 +491,8 @@ removes.
 |---|---|---|
 | `PATHS` | required | Directories or files to recompress |
 | `--dry-run` | off | Report what would change; changes nothing about your files — except removing the tool's own crash leftovers (`.fscompress-tmp-*`) |
-| `--algo ALGO[:LEVEL]` | none | Algorithm and level; btrfs (`zstd\|zlib\|lzo`), NTFS (`lznt1`, or WOF algorithms on Windows; required — see above) |
+| `--algo ALGO[:LEVEL]` | none | Algorithm and level; btrfs (`zstd\|zlib\|lzo`), f2fs (`lz4\|zstd\|lzo`), NTFS (`lznt1`, or WOF algorithms on Windows; required — see above) |
+| `--release-blocks` | off | f2fs only: release the held clusters after compressing so the saving shows in `du` — the file is write-locked until RESERVE (see above); other filesystems skip with `release-blocks-unsupported` |
 | `--skip-shared` | off | Skip files with shared extents; report them instead |
 | `--min-size` | `0` | Skip files smaller than this, in bytes |
 | `--exclude` | none | Skip paths matching a glob; repeatable |
@@ -474,7 +512,8 @@ fsdedup's shipped behavior.
 Filesystem support: btrfs (in-place ioctl; `--algo` accepted), ZFS and
 bcachefs (copy-swap rewrite; `--algo` rejected — see above), NTFS (Windows:
 `FSCTL_SET_COMPRESSION` or WOF; Linux ntfs3 ≥ 6.15: lznt1 via copy-swap —
-see above). Files on any other filesystem are skipped as `unsupported-fs`.
+see above), f2fs (`--algo lz4|zstd|lzo`; held clusters, `--release-blocks`
+— see above). Files on any other filesystem are skipped as `unsupported-fs`.
 Live-tested on btrfs; the ZFS/bcachefs and NTFS smokes are manual steps in
 the executor's final report.
 
@@ -531,6 +570,7 @@ dedup after nothing skips extents that compression was about to reshape.
 | `--min-hole-size SZ` | filesystem block size, per file | Sparse phase: smallest zero run worth punching |
 | `--algo ALGO[:LEVEL]` | none | Compress phase: algorithm and level, e.g. `zstd:15`; btrfs only, same rules as fscompress. Absent: whatever the filesystem is configured with |
 | `--skip-shared` | off | Compress phase: leave files with shared extents alone and report them, instead of breaking the sharing |
+| `--release-blocks` | off | Compress phase: f2fs only — release the held clusters after compressing (write-locks each file until RESERVE); same rules as fscompress's flag |
 | `--min-match SZ` | `64K` | Dedup phase: ignore matches shorter than this |
 | `--block-size SZ` | `4K` | Dedup phase: hashing block size |
 | `--anchor-rate N` | `32` | Dedup phase: index one block in N; must be a power of two |

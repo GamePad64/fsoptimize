@@ -59,6 +59,15 @@ pub struct Args {
     #[arg(long)]
     pub skip_shared: bool,
 
+    /// Compress phase: after compressing on f2fs, release the held
+    /// clusters' space (F2FS_IOC_RELEASE_COMPRESS_BLOCKS) so the saving
+    /// shows in `du`. f2fs-only — files on any other filesystem skip with
+    /// `release-blocks-unsupported` — and each released file is
+    /// write-locked until F2FS_IOC_RESERVE_COMPRESS_BLOCKS reverts the
+    /// release.
+    #[arg(long)]
+    pub release_blocks: bool,
+
     /// Dedup phase: ignore matches shorter than this, e.g. 64K
     #[arg(long, value_name = "SZ", default_value = "64K")]
     pub min_match: String,
@@ -118,6 +127,9 @@ pub struct Config {
     /// the filesystem is currently configured with".
     pub algo: Option<(Algo, Option<i8>)>,
     pub skip_shared: bool,
+    /// Compress phase: release f2fs's held clusters after compressing
+    /// (see the flag's doc above for the write-lock caveat).
+    pub release_blocks: bool,
     pub min_match: u64,
     pub block_size: u32,
     pub anchor_rate: u32,
@@ -195,6 +207,7 @@ impl Config {
             min_hole_size,
             algo,
             skip_shared: args.skip_shared,
+            release_blocks: args.release_blocks,
             min_match,
             block_size,
             anchor_rate: args.anchor_rate,
@@ -416,6 +429,15 @@ mod tests {
             cli(&["--algo", "garbage", "/data"]).is_err(),
             "unknown algorithm"
         );
+    }
+
+    #[test]
+    fn release_blocks_passes_through_to_the_compress_phase() {
+        // Default off; the flag flips the passthrough. Whether the volume
+        // can honor it is the compress phase's business (fscompress skips
+        // `release-blocks-unsupported` off f2fs).
+        assert!(!parse(&["--compress", "/data"]).release_blocks);
+        assert!(parse(&["--compress", "--release-blocks", "/data"]).release_blocks);
     }
 
     #[test]

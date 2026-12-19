@@ -254,28 +254,6 @@ impl Backend for F2fsBackend {
 }
 
 impl F2fsBackend {
-    /// The in-place route: the file already carries `FS_COMPR_FL`, so
-    /// `F2FS_IOC_COMPRESS_FILE` forces the held clusters on the open fd.
-    fn process_in_place(&self, ctx: &FileCtx, allocated_before: u64) -> io::Result<Outcome> {
-        // Dry run: nothing changes on disk; the clusters would be held
-        // with st_blocks unchanged, so the pair is equal and the delta
-        // is not known.
-        if ctx.dry_run {
-            return Ok(self.held_outcome(ctx, allocated_before));
-        }
-        // The route: force the compression in place. A refusal here
-        // (mount flipped under us) skips the file as unsupported, not an
-        // error.
-        if let Err(e) = f2fs::compress_file(&ctx.file) {
-            tracing::debug!(path = %ctx.path.display(), error = %e, "COMPRESS_FILE on the target");
-            if is_unsupported_errno(&e) {
-                return Ok(Outcome::Skipped(SkipKind::CompressionUnsupported));
-            }
-            return Err(e);
-        }
-        self.finish(ctx, allocated_before, &ctx.file)
-    }
-
     /// The flag-first rewrite route: the flag travels on the EMPTY
     /// temporary (the kernel compresses the copy on write; the flag on a
     /// non-empty file is refused with EOPNOTSUPP — live-verified).

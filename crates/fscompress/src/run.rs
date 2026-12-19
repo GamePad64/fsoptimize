@@ -315,10 +315,17 @@ enum Counted {
         allocated_before: u64,
         allocated_after: u64,
         /// Whether the before/after allocation delta means anything:
-        /// false on Linux ntfs3, whose `st_blocks` does not move across a
-        /// compressed rewrite (spec §2 fact 4) — the report shows those
-        /// files without a byte figure.
+        /// false on Linux ntfs3 (whose `st_blocks` does not move across a
+        /// compressed rewrite — spec §2 fact 4) and on a held f2fs file
+        /// (whose compression is held by the cluster map until RELEASE —
+        /// spec §5a). The report shows those files without a byte
+        /// figure, under the filesystem's own phrasing.
         delta_known: bool,
+        /// Why the delta is not known, rendered as the no-delta class's
+        /// name (`no size delta available on ntfs3`, `blocks held; space
+        /// visible after F2FS_IOC_RELEASE_COMPRESS_BLOCKS`). `None` when
+        /// `delta_known` is true.
+        no_delta_reason: Option<&'static str>,
         unshared: u64,
     },
     Already,
@@ -468,6 +475,7 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
             allocated_before,
             allocated_after,
             delta_known,
+            no_delta_reason: (!delta_known).then(|| kind.no_delta_reason()),
             unshared,
         },
         Ok(Outcome::AlreadyCompressed) => Counted::Already,
@@ -507,9 +515,11 @@ pub struct Stats {
     allocated_before: u64,
     allocated_after: u64,
     unshared: u64,
-    /// Rewritten files whose allocation delta is not informative (Linux
-    /// ntfs3, the st_blocks gotcha): the totals above must not count them.
-    no_delta_known: u64,
+    /// Rewritten files whose allocation delta is not informative, keyed
+    /// by the reason (Linux ntfs3's st_blocks gotcha, f2fs's held
+    /// clusters): the totals above must not count them, and each reason
+    /// renders on its own line.
+    no_delta_known: BTreeMap<&'static str, u64>,
     /// Bytes that `--skip-shared` preserved: the shared totals of the
     /// shared skips.
     shared_preserved: u64,
@@ -529,15 +539,20 @@ impl Stats {
                 allocated_before,
                 allocated_after,
                 delta_known,
+                no_delta_reason,
                 unshared,
             } => {
                 self.rewritten += 1;
-                if delta_known {
+                if let Some(reason) = no_delta_reason.filter(|_| !delta_known) {
+                    *self.no_delta_known.entry(reason).or_default() += 1;
+                } else if delta_known {
                     self.allocated_before += allocated_before;
                     self.allocated_after += allocated_after;
                     self.unshared += unshared;
                 } else {
-                    self.no_delta_known += 1;
+                    // delta_known=false without a reason: count honestly,
+                    // render under the generic phrasing.
+                    *self.no_delta_known.entry("no size delta available").or_default() += 1;
                 }
             }
             Counted::Already => self.already += 1,
@@ -700,11 +715,8 @@ pub fn render(stats: &Stats, cfg: &Config, walk_errors: u64, swept: usize) -> St
         format_bytes(stats.allocated_before),
         format_bytes(stats.allocated_after)
     ));
-    if stats.no_delta_known > 0 {
-        out.push_str(&format!(
-            "compressed (no size delta available on ntfs3): {}\n",
-            stats.no_delta_known
-        ));
+    for (reason, count) in &stats.no_delta_known {
+        out.push_str(&format!("compressed ({reason}): {count}\n"));
     }
     if stats.unshared > 0 {
         let verb = if cfg.dry_run {
@@ -1054,6 +1066,7 @@ mod tests {
             allocated_before: 2 << 20,
             allocated_after: 1 << 20,
             delta_known: true,
+            no_delta_reason: None,
             unshared: 512,
         });
         // An ntfs3-style rewrite: counted as rewritten, excluded from the
@@ -1062,6 +1075,17 @@ mod tests {
             allocated_before: 1 << 20,
             allocated_after: 1 << 20,
             delta_known: false,
+            no_delta_reason: Some("no size delta available on ntfs3"),
+            unshared: 0,
+        });
+        // An f2fs held file: same shape, the filesystem's own phrasing —
+        // it names the ioctl that releases the space, never a byte
+        // figure.
+        stats.record(&Counted::Rewritten {
+            allocated_before: 1 << 20,
+            allocated_after: 1 << 20,
+            delta_known: false,
+            no_delta_reason: Some("blocks held; space visible after F2FS_IOC_RELEASE_COMPRESS_BLOCKS"),
             unshared: 0,
         });
         stats.record(&Counted::Already);
@@ -1080,10 +1104,18 @@ mod tests {
 
         let mut cfg = cfg(Path::new("/x"), Some(Some(15)), false, false);
         let out = render(&stats, &cfg, 0, 0);
-        assert!(out.starts_with("files compressed: 2 (already compressed: 1, skipped: 3)\n"));
+        assert!(out.starts_with("files compressed: 3 (already compressed: 1, skipped: 3)\n"));
         assert!(out.contains("data: 2.0 MiB → 1.0 MiB allocated"));
         assert!(
             out.contains("compressed (no size delta available on ntfs3): 1"),
+            "{out}"
+        );
+        // The f2fs held line (spec §5a): names the release ioctl, no
+        // freed-bytes figure.
+        assert!(
+            out.contains(
+                "compressed (blocks held; space visible after F2FS_IOC_RELEASE_COMPRESS_BLOCKS): 1"
+            ),
             "{out}"
         );
         assert!(out.contains("sharing broken: 512 B became unshared"));
@@ -1097,12 +1129,12 @@ mod tests {
 
         cfg.algo = None;
         let out = render(&stats, &cfg, 3, 0);
-        assert!(out.starts_with("files rewritten: 2"));
+        assert!(out.starts_with("files rewritten: 3"));
         assert!(out.contains("walk errors: 3"));
 
         cfg.dry_run = true;
         let dry = render(&stats, &cfg, 0, 2);
-        assert!(dry.starts_with("files would be rewritten: 2"));
+        assert!(dry.starts_with("files would be rewritten: 3"));
         assert!(dry.contains("removed 2 leftover temporaries"), "{dry}");
         // Spec section 5: dry-run uses "would" phrasing — the sharing line
         // must not claim breakage that has not happened.

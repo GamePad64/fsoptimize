@@ -48,6 +48,19 @@ impl Kind {
             _ => Self::Other,
         }
     }
+
+    /// The no-delta class's phrasing for a filesystem whose rewritten
+    /// files do not show an allocation delta: ntfs3's `st_blocks` gotcha
+    /// (spec §2 fact 4) and f2fs's held clusters (spec §5a). Only called
+    /// for a `delta_known: false` outcome; the backend that answers
+    /// false owns the phrasing, so this stays a per-kind constant.
+    pub fn no_delta_reason(self) -> &'static str {
+        match self {
+            Self::Ntfs => "no size delta available on ntfs3",
+            Self::F2fs => "blocks held; space visible after F2FS_IOC_RELEASE_COMPRESS_BLOCKS",
+            _ => "no size delta available",
+        }
+    }
 }
 
 /// Detects the filesystem `path` lives on: one `statfs(2)`, whose `f_type`
