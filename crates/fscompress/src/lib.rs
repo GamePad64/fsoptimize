@@ -17,6 +17,8 @@ pub mod decide;
 #[cfg(target_os = "linux")]
 pub mod f2fs;
 #[cfg(target_os = "linux")]
+pub mod f2fs_backend;
+#[cfg(target_os = "linux")]
 pub mod ffi;
 pub mod fskind;
 #[cfg(target_os = "linux")]

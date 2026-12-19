@@ -298,6 +298,9 @@ pub fn compress_config(cfg: &Config) -> anyhow::Result<fscompress::cli::Config> 
         one_file_system: cfg.one_file_system,
         jobs: cfg.jobs,
         strict: cfg.strict,
+        // --release-blocks is fsoptimize-invisible for now (the tool's CLI
+        // does not carry it); the fscompress default (false) stands.
+        release_blocks: false,
     })
 }
 

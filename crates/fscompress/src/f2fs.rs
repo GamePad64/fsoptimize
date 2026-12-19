@@ -78,6 +78,29 @@ pub fn set_compress_flag(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+// include/uapi/linux/fs.h: FS_INLINE_DATA_FL — f2fs marks fresh files
+// with it and parks small writes inside the inode; an inline inode
+// refuses F2FS_IOC_RELEASE_COMPRESS_BLOCKS with EBUSY (live-verified).
+pub const FS_INLINE_DATA_FL: u64 = 0x1000_0000;
+
+/// `FS_IOC_SETFLAGS`: clear `FS_INLINE_DATA_FL`, keeping every other
+/// flag (the caller sets `FS_COMPR_FL` first). f2fs only compresses
+/// clusters, so the data must be forced out of the inode.
+pub fn clear_inline_data_flag(file: &File) -> io::Result<()> {
+    // SAFETY: as in `set_compress_flag` — the fd is valid, `Getter` owns the
+    // output buffer the `_IOR('f', 1, long)` kernel handler fills.
+    let flags: u64 = unsafe { ioctl::ioctl(file, Getter::<{ FS_IOC_GETFLAGS }, u64>::new())? };
+    // SAFETY: as in `set_compress_flag` — `Setter` owns the value; the
+    // kernel reads it from the `_IOW('f', 2, long)` pointer.
+    unsafe {
+        ioctl::ioctl(
+            file,
+            ioctl::Setter::<{ FS_IOC_SETFLAGS }, u64>::new(flags & !FS_INLINE_DATA_FL),
+        )?
+    };
+    Ok(())
+}
+
 /// `FS_IOC_GETFLAGS`: whether `FS_COMPR_FL` is set.
 pub fn has_compress_flag(file: &File) -> io::Result<bool> {
     // SAFETY: as in `set_compress_flag` — the fd is valid, `Getter` owns the
@@ -158,6 +181,12 @@ mod tests {
     fn compr_flag_value_is_0x4() {
         // linux/fs.h FS_COMPR_FL, cited.
         assert_eq!(FS_COMPR_FL, 0x4);
+    }
+
+    #[test]
+    fn inline_data_flag_value_is_0x10000000() {
+        // linux/fs.h FS_INLINE_DATA_FL, cited.
+        assert_eq!(FS_INLINE_DATA_FL, 0x1000_0000);
     }
 
     #[test]

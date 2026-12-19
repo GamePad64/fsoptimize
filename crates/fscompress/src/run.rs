@@ -29,6 +29,8 @@ use crate::backend::allocated_bytes;
 use crate::backend::{Backend, FileCtx, Outcome, SkipKind};
 #[cfg(target_os = "linux")]
 use crate::btrfs::Btrfs;
+#[cfg(target_os = "linux")]
+use crate::f2fs_backend::F2FS_BACKEND;
 use crate::cli::{Algo, Config};
 use crate::decide;
 #[cfg(target_os = "linux")]
@@ -52,7 +54,7 @@ struct SwapRewriteBackend;
 
 #[cfg(target_os = "linux")]
 impl Backend for SwapRewriteBackend {
-    fn process_file(&self, ctx: &FileCtx) -> io::Result<Outcome> {
+    fn process_file(&self, ctx: &mut FileCtx) -> io::Result<Outcome> {
         match decide::plan(&ctx.extents, ctx.algo.is_some(), ctx.skip_shared) {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
@@ -98,7 +100,7 @@ struct NtfsSwapBackend;
 
 #[cfg(target_os = "linux")]
 impl Backend for NtfsSwapBackend {
-    fn process_file(&self, ctx: &FileCtx) -> io::Result<Outcome> {
+    fn process_file(&self, ctx: &mut FileCtx) -> io::Result<Outcome> {
         // Decision first (Already/SkipShared identical to SwapRewriteBackend).
         match decide::plan(&ctx.extents, ctx.algo.is_some(), ctx.skip_shared) {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
@@ -144,7 +146,10 @@ fn parent_dir_of(path: &std::path::Path) -> std::path::PathBuf {
 fn backend_for(kind: Kind) -> &'static dyn Backend {
     match kind {
         Kind::Btrfs => &Btrfs,
-        Kind::Zfs | Kind::Bcachefs | Kind::F2fs => &SwapRewriteBackend,
+        // f2fs: the ioctl route (flag-carrying files) with the flag-first
+        // copy rewrite fallback, decided inside the backend.
+        Kind::F2fs => &F2FS_BACKEND,
+        Kind::Zfs | Kind::Bcachefs => &SwapRewriteBackend,
         // Linux ntfs3: the flag-setting copy-swap route (Task 5).
         // `detect` never routes Other here; the orchestrator skips it
         // before choosing a backend.
@@ -374,6 +379,16 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         );
         return skip("algo-required-f2fs");
     }
+    // --release-blocks is an f2fs-only mechanism (spec §5a): the release
+    // ioctl exists nowhere else, so refuse the file naming the scope.
+    if cfg.release_blocks && kind != Kind::F2fs {
+        tracing::warn!(
+            path = %entry.path.display(),
+            remedy = "f2fs only",
+            "--release-blocks has no route on this filesystem"
+        );
+        return skip("release-blocks-unsupported");
+    }
     // Spec section 2.2: --algo has no per-file knob outside btrfs; refuse
     // the file naming the property command to run instead. The help text
     // promises exactly this.
@@ -432,7 +447,7 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         }
     };
 
-    let ctx = FileCtx {
+    let mut ctx = FileCtx {
         path: entry.path.clone(),
         file,
         size: entry.size,
@@ -440,8 +455,9 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         dry_run: cfg.dry_run,
         algo: cfg.algo,
         skip_shared: cfg.skip_shared,
+        release_blocks: cfg.release_blocks,
     };
-    match backend_for(kind).process_file(&ctx) {
+    match backend_for(kind).process_file(&mut ctx) {
         Ok(Outcome::Compressed {
             allocated_before,
             allocated_after,
@@ -810,6 +826,7 @@ mod tests {
             one_file_system: false,
             jobs: 2,
             strict,
+            release_blocks: false,
         }
     }
 

@@ -65,7 +65,7 @@ fn allocated_bytes(file: &std::fs::File) -> io::Result<u64> {
 }
 
 impl Backend for Btrfs {
-    fn process_file(&self, ctx: &FileCtx) -> io::Result<Outcome> {
+    fn process_file(&self, ctx: &mut FileCtx) -> io::Result<Outcome> {
         // Spec section 3 routes per file; `plan` owns that order.
         let shared = decide::shared_bytes(&ctx.extents);
         match decide::plan(&ctx.extents, ctx.algo.is_some(), ctx.skip_shared) {
@@ -144,6 +144,7 @@ mod tests {
             dry_run: false,
             algo: None,
             skip_shared: false,
+            release_blocks: false,
         }
     }
 
@@ -216,7 +217,7 @@ mod tests {
         let f = std::fs::File::open(&path).unwrap();
 
         let exts = vec![extent(8192, fs_core::fs::FIEMAP_EXTENT_ENCODED)];
-        let outcome = Btrfs.process_file(&ctx(exts, &f, &path)).unwrap();
+        let outcome = Btrfs.process_file(&mut ctx(exts, &f, &path)).unwrap();
         assert_eq!(outcome, Outcome::AlreadyCompressed);
     }
 
@@ -233,7 +234,7 @@ mod tests {
         let exts = vec![extent(8192, fs_core::fs::FIEMAP_EXTENT_SHARED)];
         let mut c = ctx(exts, &f, &path);
         c.skip_shared = true;
-        let outcome = Btrfs.process_file(&c).unwrap();
+        let outcome = Btrfs.process_file(&mut c).unwrap();
         assert_eq!(outcome, Outcome::Skipped(SkipKind::Shared));
     }
 
@@ -253,7 +254,7 @@ mod tests {
         let mut c = ctx(exts, &f, &path);
         c.dry_run = true;
         c.algo = Some((Algo::Zstd, Some(15)));
-        match Btrfs.process_file(&c).unwrap() {
+        match Btrfs.process_file(&mut c).unwrap() {
             Outcome::Compressed {
                 logical,
                 allocated_before,
@@ -323,7 +324,7 @@ mod tests {
         let exts = vec![extent(data.len() as u64, fs_core::fs::FIEMAP_EXTENT_LAST)];
         let mut c = ctx(exts, &f, &path);
         c.algo = Some((Algo::Zstd, Some(15)));
-        let outcome = Btrfs.process_file(&c).unwrap();
+        let outcome = Btrfs.process_file(&mut c).unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), data, "content changed");
         match outcome {
@@ -362,7 +363,7 @@ mod tests {
         let be = LinuxBackend;
         let h = be.open_ro(&path).unwrap();
         let exts = be.extents(&h).unwrap();
-        let c = FileCtx {
+        let mut c = FileCtx {
             path: path.clone(),
             file: be.open_rw(&path).unwrap(),
             size: data.len() as u64,
@@ -370,8 +371,9 @@ mod tests {
             dry_run: false,
             algo: Some((Algo::Zstd, Some(15))),
             skip_shared: false,
+            release_blocks: false,
         };
-        assert_eq!(Btrfs.process_file(&c).unwrap(), Outcome::AlreadyCompressed);
+        assert_eq!(Btrfs.process_file(&mut c).unwrap(), Outcome::AlreadyCompressed);
         assert_eq!(std::fs::read(&path).unwrap(), data, "content changed");
     }
 }

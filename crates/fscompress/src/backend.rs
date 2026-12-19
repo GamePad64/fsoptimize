@@ -94,13 +94,22 @@ pub struct FileCtx {
     pub dry_run: bool,
     pub algo: Option<(Algo, Option<i8>)>,
     pub skip_shared: bool,
+    /// f2fs only (spec §5a): after compressing, also
+    /// `F2FS_IOC_RELEASE_COMPRESS_BLOCKS` the held clusters so `st_blocks`
+    /// shows the real saving — at the price of the kernel write-lock,
+    /// reverted only by `F2FS_IOC_RESERVE_COMPRESS_BLOCKS`. False on every
+    /// other backend's route.
+    pub release_blocks: bool,
 }
 
 /// A filesystem that can recompress a file's stored representation.
 pub trait Backend {
     /// Classify one file and — unless the context is a dry-run — make its
-    /// stored representation use the filesystem's compression.
-    fn process_file(&self, ctx: &FileCtx) -> io::Result<Outcome>;
+    /// stored representation use the filesystem's compression. The context
+    /// is exclusive (`&mut`) so a route that swaps the inode (f2fs) can
+    /// retire the stale handle: an open fd on the replaced original breaks
+    /// f2fs's RELEASE ioctl with EBUSY.
+    fn process_file(&self, ctx: &mut FileCtx) -> io::Result<Outcome>;
 }
 
 /// On-disk usage in bytes: `st_blocks` counts 512-byte sectors, and on the

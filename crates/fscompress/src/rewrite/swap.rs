@@ -236,6 +236,14 @@ fn temp_path(dir: &Path) -> PathBuf {
     dir.join(format!("{TEMP_PREFIX}{}-{n}", std::process::id()))
 }
 
+/// A fresh temporary path under [`TEMP_PREFIX`] in `dir`: the f2fs
+/// flag-first rewrite (which cannot reuse the reflink-based protocol —
+/// f2fs has no FICLONE) names its own temporary the same way, so the
+/// run-start sweep still owns every leftover.
+pub(crate) fn temp_path_for(dir: &Path) -> PathBuf {
+    temp_path(dir)
+}
+
 fn create_temp(orig: &Path) -> io::Result<(PathBuf, File)> {
     let (dir, _) = ffi::parent_dir(orig)?;
     loop {
@@ -301,7 +309,7 @@ fn write_all_at(f: &File, buf: &[u8], offset: u64) -> io::Result<()> {
 }
 
 /// Owner, mode, xattrs, timestamps — spec section 2.4, in that order.
-fn copy_metadata(orig: &Path, tmp: &Path) -> io::Result<()> {
+pub(crate) fn copy_metadata(orig: &Path, tmp: &Path) -> io::Result<()> {
     let md = std::fs::metadata(orig)?;
     std::os::unix::fs::chown(tmp, Some(md.uid()), Some(md.gid()))?;
     std::fs::set_permissions(

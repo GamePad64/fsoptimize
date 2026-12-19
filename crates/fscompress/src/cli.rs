@@ -53,6 +53,13 @@ pub struct Args {
     #[arg(long)]
     pub strict: bool,
 
+    /// After compressing on f2fs, release the held clusters' space
+    /// (F2FS_IOC_RELEASE_COMPRESS_BLOCKS) so the saving shows in `du`.
+    /// f2fs-only; the file is write-locked until
+    /// F2FS_IOC_RESERVE_COMPRESS_BLOCKS reverts the release.
+    #[arg(long)]
+    pub release_blocks: bool,
+
     /// Increase log verbosity (repeatable)
     #[arg(short, long, action = clap::ArgAction::Count)]
     pub verbose: u8,
@@ -168,6 +175,10 @@ pub struct Config {
     pub one_file_system: bool,
     pub jobs: usize,
     pub strict: bool,
+    /// `--release-blocks`: f2fs-only release of the held clusters after a
+    /// compress (spec §5a). Enforced at routing: set on any other
+    /// filesystem, the file skips with `release-blocks-unsupported`.
+    pub release_blocks: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -194,6 +205,7 @@ impl Args {
             one_file_system: self.one_file_system,
             jobs: self.jobs.unwrap_or_else(default_jobs),
             strict: self.strict,
+            release_blocks: self.release_blocks,
         })
     }
 }
@@ -219,6 +231,7 @@ mod tests {
             one_file_system: false,
             jobs: None,
             strict: false,
+            release_blocks: false,
             verbose: 0,
             no_progress: false,
         }
@@ -384,6 +397,7 @@ mod tests {
         assert!(cfg.excludes.is_empty());
         assert!(!cfg.one_file_system);
         assert!(!cfg.strict);
+        assert!(!cfg.release_blocks);
     }
 
     #[test]

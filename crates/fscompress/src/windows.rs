@@ -139,7 +139,7 @@ fn wof_algo(algo: Algo) -> Option<u32> {
 pub struct NtfsBackend;
 
 impl Backend for NtfsBackend {
-    fn process_file(&self, ctx: &FileCtx) -> io::Result<Outcome> {
+    fn process_file(&self, ctx: &mut FileCtx) -> io::Result<Outcome> {
         // The orchestrator carries `--algo` into every context; on NTFS it
         // is mandatory (the no-algo files were skipped before the backend
         // ran), so this is a defensive arm, not a reachable one.
