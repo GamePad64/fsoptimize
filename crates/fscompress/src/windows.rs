@@ -42,17 +42,24 @@
 //!      stubbed on this build);
 //!   5. `NtQueryInformationFile` classes 60-78 — all masked.
 //!   Only fsutil's raw-MFT layout sees the truth — nothing in-process
-//!   does. So the design is POST-hoc: `FSCTL_SET_EXTERNAL_BACKING` is
+//!   does, including this route's OWN metric queries: on these insider
+//!   builds `GetCompressedFileSizeW` and the pre-ioctl `allocated_size`
+//!   reading are masked too (they answer the decompressed view — live:
+//!   320K and 276K read where the true allocation is 176K).
+//!   So the design is POST-hoc: `FSCTL_SET_EXTERNAL_BACKING` is
 //!   idempotent at the FS level (live-verified: re-running it on an
 //!   already-WOF file succeeds and changes nothing, allocation stable),
 //!   so the route measures the allocation before and after and lets
 //!   [`classify_outcome`] decide — an EQUAL pair means the call was a
 //!   no-op and the honest outcome is AlreadyCompressed; a shrink is real
 //!   work. Metric honesty: on masking builds the pre-ioctl `allocated_size`
-//!   reads the decompressed view (live: 320K on a 176K-WOF file), so a
-//!   `Compressed` pair may overstate the delta for previously-WOF files
-//!   there; on normal builds the pair is exact. The equal→already rule
-//!   sidesteps the masking entirely. fs-core keeps `is_external_file`
+//!   reads the decompressed view, so an already-WOF file can be
+//!   classified `Compressed` with an INFLATED before/after pair there —
+//!   the file itself is untouched (the no-op ioctl is byte-safe), only
+//!   the report overstates; on builds where the queries are honest (all
+//!   stable Windows builds to date) the equal→already rule is exact, and
+//!   re-running is byte-safe either way (see docs/KNOWN-ISSUES.md).
+//!   fs-core keeps `is_external_file`
 //!   (correct per MS docs and the right answer on builds where wofutil
 //!   works — known-stubbed on 26300 insider builds; verified returning
 //!   FALSE on confirmed-WOF files, see above) but the route no longer

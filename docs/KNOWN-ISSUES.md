@@ -92,6 +92,27 @@ Ordered roughly by severity, as triaged in the final whole-branch review.
   fsdedup's part. The label is a reasonable default, not a proof of a tool
   bug, when it fires under concurrent modification.
 
+- **WOF state introspection on Windows 11 insider builds (26300).** On
+  these builds every user-mode query presents the DECOMPRESSED view of a
+  WOF-backed file: `GetFileAttributesW`, `FileAttributeTagInfo` (tag 0,
+  even opened `OPEN_REPARSE_POINT|BACKUP_SEMANTICS`), `FindFirstStreamW`
+  (only `:$DATA`, the `WofCompressedData` ADS hidden),
+  `GetFileInformationByHandleEx(FileCompressionInfo)` (format NONE),
+  `WofIsExternalFile` (wofutil.dll stubbed — S_OK, is_external=FALSE),
+  `NtQueryInformationFile` classes 60–78, `GetCompressedFileSizeW`, and
+  `FILE_STANDARD_INFO.AllocationSize` — all masked; verified with a
+  standalone probe against a compact-confirmed WOF file (2026-12-19; only
+  `fsutil file layout`'s raw-MFT view shows the truth). fscompress's WOF
+  route therefore cannot distinguish an already-compressed file there:
+  re-running `--algo xpress*|lzx` over a WOF tree is byte-safe and
+  idempotent at the filesystem level (the `FSCTL_SET_EXTERNAL_BACKING`
+  call is a verified no-op on WOF files), but the file may be re-reported
+  as "Compressed" with an inflated allocated-before/after pair, since the
+  before reading takes the decompressed view and the after reading the
+  true (smaller) one. On stable Windows builds — all tested builds to
+  date — the queries are honest and the equal-allocation no-op
+  classification is exact.
+
 ## Architectural debt worth naming
 
 Three independently-reported minor review items turned out, in the final
