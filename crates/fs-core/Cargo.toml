@@ -14,11 +14,13 @@ rusqlite_migration = "2"
 tempfile = "3"      # test-only usage today; keep until tests move prove otherwise
 tracing = "0.1"
 
-# Linux vendors SQLite (hermetic; no system lib involved). Off Linux the
-# `bundled` build would need a cross C toolchain even for `cargo check`,
-# so those targets link the system sqlite3 via pkg-config instead — the
-# standard arrangement for a native macOS/Windows build.
-[target.'cfg(target_os = "linux")'.dependencies]
+# Linux vendors SQLite (hermetic; no system lib involved). Windows follows
+# the same arrangement once a cross C toolchain exists (mingw-w64 provides
+# one): no libsqlite3 binary package exists for the Ubuntu mingw target, so
+# the bundled amalgamation is the only linkable option there. macOS keeps
+# linking the system sqlite3 via pkg-config — the standard arrangement for
+# a native macOS build.
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 rusqlite = { version = "0.40", features = ["bundled"] }
 
 # macOS backend: lseek(SEEK_DATA/SEEK_HOLE) and statfs (os-port task 2).
