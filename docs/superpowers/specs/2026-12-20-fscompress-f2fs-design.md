@@ -178,6 +178,13 @@ with no code branches — this section documents expectations:
   granting `media_rw` are the only unrooted path to ioctl access on
   shared storage; out of scope for us, but the tools work unchanged if
   the policy exists.
+- **OpenHarmony / HarmonyOS devices** are f2fs platforms too: userdata
+  formats as f2fs (make_f2fs) or ext4 (fallback), system/vendor are
+  read-only EROFS with ext4 fallback (startup_init fstab_mount.c). The
+  same Linux binary applies on their standard profile; EROFS partitions
+  skip as `Kind::Other` (read-only by design), f2fs userdata gets the
+  full backend, ext4 userdata gets fsparse only. Shared storage uses
+  the same FUSE-view pattern with the same passthrough limits.
 
 The upstream targets remain Linux hosts (f2fs is a first-class kernel
 filesystem — ChromeOS, embedded, enthusiasts); Android support falls
