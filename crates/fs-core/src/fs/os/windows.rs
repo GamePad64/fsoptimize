@@ -43,15 +43,15 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_HANDLE_EOF, ERROR_MORE_DATA, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
 use windows_sys::Win32::Storage::FileSystem::{
-    FindClose, FindFirstStreamW, FindNextStreamW, GetCompressedFileSizeW, GetDiskFreeSpaceW,
+    GetCompressedFileSizeW, GetDiskFreeSpaceW,
     GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumeInformationW,
-    GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_COMPRESSED,
-    FILE_NAME_NORMALIZED, FILE_STANDARD_INFO, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE,
-    VOLUME_NAME_DOS, WIN32_FIND_STREAM_DATA, WOF_PROVIDER_FILE, FileStandardInfo,
-    FindStreamInfoStandard,
+    GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_COMPRESSED, FILE_COMPRESSION_INFO, FILE_NAME_NORMALIZED,
+    FILE_STANDARD_INFO, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, VOLUME_NAME_DOS,
+    WOF_PROVIDER_FILE, FileCompressionInfo, FileStandardInfo,
 };
 use windows_sys::Win32::System::Ioctl::{
     DUPLICATE_EXTENTS_DATA, FILE_SET_SPARSE_BUFFER, FILE_ZERO_DATA_INFORMATION,
@@ -429,68 +429,40 @@ pub use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{FILE_PROVIDER_CURRENT_VERSION, WOF_CURRENT_VERSION};
 
-/// The name of the alternate data stream a WOF-compressed file carries
-/// its compressed payload in (live-verified on Windows 11 26300:
-/// `fsutil file layout` shows `:WofCompressedData:$DATA` on an externally
-/// backed file). Stream-name comparisons are case-insensitive on NTFS,
-/// but the kernel always creates it with this exact spelling.
-pub const WOF_STREAM_NAME: &str = ":WofCompressedData:$DATA";
-
-/// Whether the file at `path` is already externally backed — i.e. it
-/// carries the [`WOF_STREAM_NAME`] alternate data stream. This is the WOF
-/// route's idempotency query: `FindFirstStreamW`/`FindNextStreamW` over
-/// the file's PATH (the same by-path pattern as
-/// [`compressed_file_size`]; there is no by-handle stream query in the
-/// exported API).
+/// The compression format the file's stored representation uses, as the
+/// kernel answers it — `GetFileInformationByHandleEx(FileCompressionInfo)`
+/// → `FILE_COMPRESSION_INFO.CompressionFormat` (one of the windows-sys
+/// `COMPRESSION_FORMAT_*` values: NONE=0, DEFAULT=1, LZNT1=2,
+/// XPRESS=3, XPRESS_HUFF=4, XPRESS10=5). This is the WOF route's
+/// idempotency query: an externally backed file answers with the WOF
+/// FILE provider's format (XPRESS_HUFF for the xpress algorithms, LZX's
+/// own format for lzx), an uncompressed file answers NONE.
 ///
-/// NOT the reparse tag: live-verified on Windows 11 26300, an
-/// externally backed file keeps answering
-/// `GetFileInformationByHandleEx(FileAttributeTagInfo)` with tag 0 (and
-/// `fsutil reparsepoint query` errors 4390, Explorer shows no
-/// ReparsePoint attribute) even though `fsutil file layout` shows both a
-/// reparse-point attribute and the WofCompressedData stream — the tag is
-/// invisible to that query on this build, and the stream is the reliable
-/// marker.
-pub fn has_wof_stream(path: &Path) -> io::Result<bool> {
-    let wide = wide_path(path);
-    let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
-    let handle = unsafe {
-        FindFirstStreamW(
-            wide.as_ptr(),
-            FindStreamInfoStandard,
-            std::ptr::from_mut(&mut data).cast(),
-            0,
+/// This is the THIRD marker tried for the WOF idempotency check, and the
+/// reliable one — live-verified on Windows 11 26300 (see the session
+/// notes in fscompress's windows.rs):
+/// 1. the reparse tag: `FileAttributeTagInfo` keeps answering tag 0 on
+///    externally backed files (fsutil reparsepoint query errors 4390);
+/// 2. the `:WofCompressedData:$DATA` stream: the WOF filter HIDES the
+///    placeholder's stream from enumeration APIs — FindFirstStreamW,
+///    `dir /r` and `Get-Item -Stream *` all show only `:$DATA` while
+///    `fsutil file layout` shows the ADS;
+/// 3. this by-handle info query: answered correctly through the WOF
+///    filter — it is how compact.exe distinguishes the states.
+pub fn compression_format(file: &File) -> io::Result<u16> {
+    let mut info: FILE_COMPRESSION_INFO = unsafe { std::mem::zeroed() };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileCompressionInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_COMPRESSION_INFO>() as u32,
         )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        // ERROR_HANDLE_EOF (38): the file has no alternate streams at all.
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
-            return Ok(false);
-        }
-        return Err(err);
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
     }
-    let _guard = FindHandle(handle);
-    let mut found = wide_to_string(&data.cStreamName).contains(WOF_STREAM_NAME);
-    while !found {
-        if unsafe {
-            FindNextStreamW(handle, std::ptr::from_mut(&mut data).cast())
-        } == 0
-        {
-            // ERROR_NO_MORE_FILES (18): enumeration complete, not found.
-            return Ok(false);
-        }
-        found = wide_to_string(&data.cStreamName).contains(WOF_STREAM_NAME);
-    }
-    Ok(true)
-}
-
-/// Closes a `FindFirstStreamW` handle on drop (kernel32 `FindClose`).
-struct FindHandle(windows_sys::Win32::Foundation::HANDLE);
-impl Drop for FindHandle {
-    fn drop(&mut self) {
-        unsafe { FindClose(self.0); }
-    }
+    Ok(info.CompressionFormat)
 }
 
 /// The on-disk allocation of the open `file` —
@@ -889,4 +861,10 @@ const _: () = {
     assert!(FILE_PROVIDER_COMPRESSION_XPRESS16K == 3);
     // The query the route's metric reads.
     assert!(size_of::<FILE_STANDARD_INFO>() == 24);
+    // The query the WOF route's idempotency check reads: i64 size + u16
+    // format + three u8 shifts + [u8; 3] reserved = 16 bytes (8-byte
+    // aligned, no tail padding needed).
+    assert!(size_of::<FILE_COMPRESSION_INFO>() == 16);
+    assert!(std::mem::offset_of!(FILE_COMPRESSION_INFO, CompressionFormat) == 8);
+    assert!(COMPRESSION_FORMAT_NONE == 0u16);
 };
