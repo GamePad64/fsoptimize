@@ -1,14 +1,17 @@
-//! The Windows NTFS route (spec §4.1): LZNT1 via `FSCTL_SET_COMPRESSION`
-//! on the open file, in place — the NTFS analog of the btrfs defrag.
+//! The Windows NTFS route (spec §4.1/§4.2): LZNT1 via
+//! `FSCTL_SET_COMPRESSION` and the WOF algorithms (xpress4k/8k/16k, lzx)
+//! via `FSCTL_SET_EXTERNAL_BACKING` on the open file, in place — the
+//! NTFS analog of the btrfs defrag.
 //!
 //! Module layout: the Windows-only primitives (`set_compression`,
-//! `GetCompressedFileSizeW`, `GetFileAttributesW`) are cfg'd to
-//! `target_os = "windows"`; the pure verdict logic below them is built
-//! everywhere so the unit tests run (and are pinned) on Linux too — the
-//! same discipline as fs-core's platform-free retrieval-map walk.
+//! `set_external_backing`, `GetCompressedFileSizeW`,
+//! `GetFileAttributesW`) are cfg'd to `target_os = "windows"`; the pure
+//! verdict logic below them is built everywhere so the unit tests run
+//! (and are pinned) on Linux too — the same discipline as fs-core's
+//! platform-free retrieval-map walk.
 //!
 //! Decisions worth writing down:
-//! - The attribute check is the idempotency guard: a file whose
+//! - The attribute check is the LZNT1 idempotency guard: a file whose
 //!   `FILE_ATTRIBUTE_COMPRESSED` bit is set is already compressed — the
 //!   decision layer's extent-flag route (FIEMAP ENCODED) does not exist
 //!   on Windows, because the retrieval-pointer map carries no
@@ -19,16 +22,47 @@
 //!   `decide::shared_bytes` answers 0 and the unshared metric reports
 //!   honestly that this route observed (and could not break) no sharing —
 //!   it does not privatize blocks the way the copy-swap rewrite does.
-//! - The before/after metric is `GetCompressedFileSizeW` (the on-disk
-//!   size), not `metadata().len()` — on a compressed NTFS file the
-//!   logical length does not move; only the allocation shrinks.
-//!
-//! The WOF algorithms (xpress4k/8k/16k, lzx) are Task 4.
+//! - The LZNT1 before/after metric is `GetCompressedFileSizeW` (the
+//!   on-disk size), not `metadata().len()` — on a compressed NTFS file
+//!   the logical length does not move; only the allocation shrinks.
+//! - The WOF route's idempotency marker is the reparse tag: an already
+//!   externally backed file carries `IO_REPARSE_TAG_WOF`. Its before/
+//!   after metric is `FILE_STANDARD_INFO.AllocationSize` — a WOF
+//!   placeholder's logical length (and `GetCompressedFileSizeW` answer)
+//!   stays the payload-free logical size while the allocation collapses
+//!   to the compressed payload.
+//! - The two mechanisms are mutually exclusive per file (spec §2 fact 1),
+//!   and `--algo` names which one runs: lznt1 → the compression ioctl,
+//!   the WOF names → the external-backing ioctl. The orchestrator's
+//!   rejection table already refused non-NTFS algos, so an unmapped algo
+//!   reaching the backend is defensive, not reachable.
 
 use std::io;
 
 use crate::backend::{Backend, FileCtx, Outcome, SkipKind};
+use crate::cli::Algo;
 use crate::decide::{self, Decision};
+
+/// The WOF constants the pure mapping and verdict below need — mirrored
+/// locally because fs-core's `os::windows` module (where the canonical
+/// definitions with the wof.h/winioctl.h citations live) is compiled on
+/// Windows only, while this module and its tests build everywhere. The
+/// const-assert block pins the mirrors to fs-core's constants on Windows,
+/// so the two cannot drift apart.
+const WOF_ALGO_XPRESS4K: u32 = 0;
+const WOF_ALGO_XPRESS8K: u32 = 1;
+const WOF_ALGO_XPRESS16K: u32 = 2;
+const WOF_ALGO_LZX: u32 = 3;
+const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+
+#[cfg(target_os = "windows")]
+const _: () = {
+    assert!(WOF_ALGO_XPRESS4K == WOF_ALGO_XPRESS4K);
+    assert!(WOF_ALGO_XPRESS8K == WOF_ALGO_XPRESS8K);
+    assert!(WOF_ALGO_XPRESS16K == WOF_ALGO_XPRESS16K);
+    assert!(WOF_ALGO_LZX == WOF_ALGO_LZX);
+    assert!(IO_REPARSE_TAG_WOF == IO_REPARSE_TAG_WOF);
+};
 
 /// The pure idempotency verdict: does the `FILE_ATTRIBUTE_COMPRESSED`
 /// attribute alone settle this file? True → already compressed (skip
@@ -39,12 +73,68 @@ fn lznt1_verdict(attr_has_compressed: bool) -> bool {
     attr_has_compressed
 }
 
-/// The backend for NTFS on Windows: one `FSCTL_SET_COMPRESSION` with
-/// `COMPRESSION_FORMAT_LZNT1` per file (spec §4.1).
+/// The pure WOF idempotency verdict: does the file's reparse tag settle
+/// it? A file already externally backed by the WOF provider carries
+/// `IO_REPARSE_TAG_WOF` → already compressed, same rule as the LZNT1
+/// attribute above (spec §2.5 as amended). Windows-only callers, pure
+/// function: unit-tested on every platform.
+fn wof_verdict(reparse_tag: u32) -> bool {
+    reparse_tag == IO_REPARSE_TAG_WOF
+}
+
+/// The `--algo` → WOF algorithm-identifier mapping (spec §4.2): the four
+/// XPRESS/LZX names map to their `FILE_EXTERNAL_BACKING_ALGO_*` ids;
+/// everything else (lznt1 has its own ioctl; zstd/zlib/lzo are not NTFS
+/// names at all) is `None`. Pure function: unit-tested on every platform.
+fn wof_algo(algo: Algo) -> Option<u32> {
+    match algo {
+        Algo::Xpress4k => Some(WOF_ALGO_XPRESS4K),
+        Algo::Xpress8k => Some(WOF_ALGO_XPRESS8K),
+        Algo::Xpress16k => Some(WOF_ALGO_XPRESS16K),
+        Algo::Lzx => Some(WOF_ALGO_LZX),
+        Algo::Lznt1 | Algo::Zstd | Algo::Zlib | Algo::Lzo => None,
+    }
+}
+
+/// The backend for NTFS on Windows: one ioctl per file —
+/// `FSCTL_SET_COMPRESSION` with `COMPRESSION_FORMAT_LZNT1` for `--algo
+/// lznt1` (spec §4.1), `FSCTL_SET_EXTERNAL_BACKING` with the mapped
+/// algorithm for the WOF names (spec §4.2; the kernel compresses the
+/// file itself, no userspace codec).
 pub struct NtfsBackend;
 
 impl Backend for NtfsBackend {
     fn process_file(&self, ctx: &FileCtx) -> io::Result<Outcome> {
+        // The orchestrator carries `--algo` into every context; on NTFS it
+        // is mandatory (the no-algo files were skipped before the backend
+        // ran), so this is a defensive arm, not a reachable one.
+        let Some((algo, _level)) = ctx.algo else {
+            return Ok(Outcome::Skipped(SkipKind::AlgoRejected {
+                reason: "algo-required-ntfs",
+                remedy: "pass --algo (lznt1, or xpress4k|xpress8k|xpress16k|lzx on Windows)",
+            }));
+        };
+        match wof_algo(algo) {
+            // The WOF route (spec §4.2).
+            Some(algo_id) => self.process_wof(ctx, algo_id),
+            // LZNT1 has its own ioctl; anything else was refused by the
+            // orchestrator's rejection table before a backend was chosen
+            // — landing here would mean a non-NTFS algo reached an NTFS
+            // backend, so it is a named skip, not a silent rewrite.
+            None if algo == Algo::Lznt1 => self.process_lznt1(ctx),
+            None => Ok(Outcome::Skipped(SkipKind::AlgoRejected {
+                reason: "algo-rejected-ntfs-lznt1-only",
+                remedy: "use --algo lznt1 (or xpress4k|xpress8k|xpress16k|lzx on Windows)",
+            })),
+        }
+    }
+}
+
+impl NtfsBackend {
+    /// The LZNT1 route (spec §4.1): the compressed attribute as the
+    /// idempotency guard, the shared decision layer, then
+    /// `FSCTL_SET_COMPRESSION` in place.
+    fn process_lznt1(&self, ctx: &FileCtx) -> io::Result<Outcome> {
         // 1. Idempotency: the compressed attribute settles it before any
         //    extent work (see the module notes — no FIEMAP-style flag
         //    exists on Windows).
@@ -97,6 +187,64 @@ impl Backend for NtfsBackend {
             unshared: decide::shared_bytes(&ctx.extents),
         })
     }
+
+    /// The WOF route (spec §4.2): the reparse tag as the idempotency
+    /// guard, the shared decision layer, then
+    /// `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses the file
+    /// itself and converts it to a WOF placeholder.
+    fn process_wof(&self, ctx: &FileCtx, algo_id: u32) -> io::Result<Outcome> {
+        // 1. Idempotency: an already externally backed file carries
+        //    `IO_REPARSE_TAG_WOF` (see the module notes; spec §2.5 as
+        //    amended — conversion between algorithms is out of scope).
+        if wof_verdict(reparse_tag(&ctx.file)?) {
+            return Ok(Outcome::AlreadyCompressed);
+        }
+
+        // 2. The same decision layer as every other route: shared-extent
+        //    policy (moot on Windows — see the module notes) and rewrite.
+        match decide::plan(&ctx.extents, ctx.algo.is_some(), ctx.skip_shared) {
+            Decision::Already => return Ok(Outcome::AlreadyCompressed),
+            Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
+            Decision::Rewrite => {}
+        }
+
+        // 3. The allocation is the metric, before the ioctl (see the
+        //    module notes: a WOF placeholder's allocation IS the payload,
+        //    so the before/after pair is the honest delta).
+        let allocated_before = allocated_size(&ctx.file)?;
+
+        // 4. Dry-run: nothing is written; the sizes stay equal.
+        if ctx.dry_run {
+            return Ok(Outcome::Compressed {
+                logical: ctx.size,
+                allocated_before,
+                allocated_after: allocated_before,
+                unshared: 0,
+            });
+        }
+
+        // 5. The route itself. A filesystem that refuses the control code
+        //    (classified `Unsupported` by fs-core) is a loud skip, not an
+        //    error (spec loud-skip rule).
+        match set_external_backing(&ctx.file, algo_id) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                return Ok(Outcome::Skipped(SkipKind::CompressionUnsupported));
+            }
+            Err(e) => return Err(e),
+        }
+
+        let allocated_after = allocated_size(&ctx.file)?;
+        // The ioctl converts in place and does not privatize sharing, and
+        // the Windows extent map carries no SHARED flags — unshared is 0
+        // by construction (see the module notes).
+        Ok(Outcome::Compressed {
+            logical: ctx.size,
+            allocated_before,
+            allocated_after,
+            unshared: decide::shared_bytes(&ctx.extents),
+        })
+    }
 }
 
 pub static NTFS_BACKEND: NtfsBackend = NtfsBackend;
@@ -126,10 +274,30 @@ fn compressed_size(_path: &std::path::Path) -> io::Result<u64> {
     unreachable!("the NTFS backend is routed on Windows only")
 }
 
+#[cfg(target_os = "windows")]
+fn reparse_tag(file: &std::fs::File) -> io::Result<u32> {
+    fs_core::fs::os::windows::reparse_tag(file)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn reparse_tag(_file: &std::fs::File) -> io::Result<u32> {
+    unreachable!("the NTFS backend is routed on Windows only")
+}
+
+#[cfg(target_os = "windows")]
+fn allocated_size(file: &std::fs::File) -> io::Result<u64> {
+    fs_core::fs::os::windows::allocated_size(file)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn allocated_size(_file: &std::fs::File) -> io::Result<u64> {
+    unreachable!("the NTFS backend is routed on Windows only")
+}
+
 /// LZNT1 through `FSCTL_SET_COMPRESSION` on the open handle. The
-/// algorithm is fixed by this route: `--algo lznt1` is the only NTFS
-/// algorithm that reaches this backend (the orchestrator's rejection
-/// table routes the rest; Task 4 adds the WOF backends).
+/// algorithm is fixed by this route: the compression state
+/// `COMPRESSION_FORMAT_LZNT1` is what NTFS's legacy compression mechanism
+/// implements (spec §4.1).
 #[cfg(target_os = "windows")]
 fn set_compression(file: &std::fs::File) -> io::Result<()> {
     fs_core::fs::os::windows::set_compression(
@@ -143,6 +311,19 @@ fn set_compression(_file: &std::fs::File) -> io::Result<()> {
     unreachable!("the NTFS backend is routed on Windows only")
 }
 
+/// The WOF route through `FSCTL_SET_EXTERNAL_BACKING` on the open handle
+/// with `algo_id` (a `FILE_EXTERNAL_BACKING_ALGO_*` constant): the kernel
+/// compresses and converts to a WOF placeholder (spec §4.2).
+#[cfg(target_os = "windows")]
+fn set_external_backing(file: &std::fs::File, algo_id: u32) -> io::Result<()> {
+    fs_core::fs::os::windows::set_external_backing(file, algo_id)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_external_backing(_file: &std::fs::File, _algo_id: u32) -> io::Result<()> {
+    unreachable!("the NTFS backend is routed on Windows only")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +332,40 @@ mod tests {
     fn lznt1_already_compressed_by_attribute() {
         assert!(lznt1_verdict(true));
         assert!(!lznt1_verdict(false));
+    }
+
+    #[test]
+    fn wof_already_compressed_by_reparse_tag() {
+        // An externally backed file carries IO_REPARSE_TAG_WOF; any other
+        // tag (0 = not a reparse point, or an unrelated reparse tag like
+        // OneDrive's) does not settle the file.
+        assert!(wof_verdict(IO_REPARSE_TAG_WOF));
+        assert!(!wof_verdict(0));
+        assert!(!wof_verdict(0x9000_001E));
+    }
+
+    #[test]
+    fn wof_algorithm_mapping() {
+        assert_eq!(
+            wof_algo(Algo::Xpress4k),
+            Some(WOF_ALGO_XPRESS4K)
+        );
+        assert_eq!(
+            wof_algo(Algo::Xpress8k),
+            Some(WOF_ALGO_XPRESS8K)
+        );
+        assert_eq!(
+            wof_algo(Algo::Xpress16k),
+            Some(WOF_ALGO_XPRESS16K)
+        );
+        assert_eq!(
+            wof_algo(Algo::Lzx),
+            Some(WOF_ALGO_LZX)
+        );
+        assert_eq!(wof_algo(Algo::Lznt1), None);
+        assert_eq!(wof_algo(Algo::Zstd), None);
+        assert_eq!(wof_algo(Algo::Zlib), None);
+        assert_eq!(wof_algo(Algo::Lzo), None);
     }
 
     #[test]

@@ -46,15 +46,17 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
 use windows_sys::Win32::Storage::FileSystem::{
     GetCompressedFileSizeW, GetDiskFreeSpaceW, GetFileAttributesW, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumeInformationW,
-    GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_COMPRESSED,
-    FILE_NAME_NORMALIZED, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, VOLUME_NAME_DOS,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    GetVolumeInformationW, GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_TAG_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED,
+    FILE_STANDARD_INFO, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, VOLUME_NAME_DOS,
+    FileAttributeTagInfo, FileIdInfo, FileStandardInfo, WOF_FILE_COMPRESSION_INFO_V1,
 };
 use windows_sys::Win32::System::Ioctl::{
     DUPLICATE_EXTENTS_DATA, FILE_SET_SPARSE_BUFFER, FILE_ZERO_DATA_INFORMATION,
     FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_SET_COMPRESSION,
-    FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA, RETRIEVAL_POINTERS_BUFFER, RETRIEVAL_POINTERS_BUFFER_0,
-    STARTING_VCN_INPUT_BUFFER,
+    FSCTL_SET_EXTERNAL_BACKING, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA, RETRIEVAL_POINTERS_BUFFER,
+    RETRIEVAL_POINTERS_BUFFER_0, STARTING_VCN_INPUT_BUFFER, WOF_EXTERNAL_FILE_ID,
 };
 use windows_sys::Win32::System::SystemServices::{
     FILE_SUPPORTS_BLOCK_REFCOUNTING, FILE_SUPPORTS_SPARSE_FILES,
@@ -407,6 +409,125 @@ pub fn zero_data(file: &File, offset: u64, len: u64) -> io::Result<()> {
     set_done(res).map_err(|e| classify_ioctl("FSCTL_SET_ZERO_DATA", e))
 }
 
+/// WOF (Windows Overlaid Filter) file-compression provider constants
+/// (wof.h / winioctl.h): version 1 of the external-file protocol; the
+/// provider id and GUID live in the WOF docs. windows-sys exports
+/// `WOF_CURRENT_VERSION`/`WOF_PROVIDER_FILE` but not these — defined here
+/// with the header citation.
+///
+/// `FILE_EXTERNAL_BACKING_ALGO_*` (wof.h, `#define` block after
+/// `FILE_EXTERNAL_BACKING`): the compression algorithm identifiers the
+/// WOF FILE provider accepts for `FSCTL_SET_EXTERNAL_BACKING`.
+pub const FILE_EXTERNAL_BACKING_ALGO_XPRESS4K: u32 = 0;
+pub const FILE_EXTERNAL_BACKING_ALGO_XPRESS8K: u32 = 1;
+pub const FILE_EXTERNAL_BACKING_ALGO_XPRESS16K: u32 = 2;
+pub const FILE_EXTERNAL_BACKING_ALGO_LZX: u32 = 3;
+
+/// The reparse tag the WOF provider marks externally backed files with
+/// (winioctl.h `IO_REPARSE_TAG_WOF`, the WOF-specific family tag
+/// `0x8000_0017` from the reparse-tag table). windows-sys 0.61.2 does not
+/// export it — defined here with the header citation; it is the
+/// idempotency marker the WOF compression route checks first.
+pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+
+/// The file's reparse tag (0 = not a reparse point) —
+/// `GetFileInformationByHandleEx(FileAttributeTagInfo)`,
+/// `FILE_ATTRIBUTE_TAG_INFO { FileAttributes, ReparseTag }`. The WOF
+/// route's idempotency query: a file already externally backed carries
+/// [`IO_REPARSE_TAG_WOF`].
+pub fn reparse_tag(file: &File) -> io::Result<u32> {
+    let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.ReparseTag)
+}
+
+/// The on-disk allocation of the open `file` —
+/// `GetFileInformationByHandleEx(FileStandardInfo)`,
+/// `FILE_STANDARD_INFO.AllocationSize`. The WOF route's before/after
+/// metric: a WOF-compressed file's logical length does not move (and its
+/// reparse-point form answers `GetCompressedFileSizeW` with the LOGICAL
+/// size), while the allocation collapses to the compressed payload.
+pub fn allocated_size(file: &File) -> io::Result<u64> {
+    let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.AllocationSize as u64)
+}
+
+/// Marks `file` externally backed by the WOF FILE provider with the given
+/// compression algorithm (one of the [`FILE_EXTERNAL_BACKING_ALGO_*`]
+/// constants — `FSCTL_SET_EXTERNAL_BACKING`, winioctl.h / wof.h). The
+/// kernel compresses the file itself and turns it into a WOF placeholder:
+/// no userspace codec runs. The input buffer is ONE contiguous
+/// `[WOF_EXTERNAL_FILE_ID { FileId: FILE_ID_128 }]` (16 bytes) followed by
+/// `[WOF_FILE_COMPRESSION_INFO_V1 { Algorithm, Flags }]` (8 bytes); the
+/// `FileId` comes from `GetFileInformationByHandleEx(FileIdInfo)` — the
+/// documented `FILE_ID_INFO.FileId` — NOT from the object-ID API.
+/// Errors are classified through [`classify_ioctl`]: a filesystem that
+/// refuses the control code surfaces as `ErrorKind::Unsupported`, the
+/// loud skip the tools expect.
+pub fn set_external_backing(file: &File, algorithm: u32) -> io::Result<()> {
+    let mut id_info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut id_info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // One contiguous input buffer, laid out exactly as wof.h documents
+    // the FSCTL's lpInBuffer: WOF_EXTERNAL_FILE_ID then
+    // WOF_FILE_COMPRESSION_INFO_V1 — no headers, no padding between.
+    #[repr(C)]
+    struct SetExternalBackingInput {
+        file_id: WOF_EXTERNAL_FILE_ID,
+        info: WOF_FILE_COMPRESSION_INFO_V1,
+    }
+    let input = SetExternalBackingInput {
+        file_id: WOF_EXTERNAL_FILE_ID {
+            FileId: id_info.FileId,
+        },
+        info: WOF_FILE_COMPRESSION_INFO_V1 {
+            Algorithm: algorithm,
+            Flags: 0,
+        },
+    };
+    let res = unsafe {
+        device_io_control(
+            file,
+            FSCTL_SET_EXTERNAL_BACKING,
+            std::ptr::from_ref(&input).cast(),
+            size_of::<SetExternalBackingInput>() as u32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    set_done(res).map_err(|e| classify_ioctl("FSCTL_SET_EXTERNAL_BACKING", e))
+}
+
 /// Compression states for `FSCTL_SET_COMPRESSION` (winioctl.h
 /// `_COMPRESSION_FORMAT`): the ioctl's input is a `USHORT` compression
 /// state. windows-sys does not export these — defined here with the
@@ -710,4 +831,15 @@ const _: () = {
     assert!(std::mem::offset_of!(DUPLICATE_EXTENTS_DATA, SourceFileOffset) == 8);
     assert!(std::mem::offset_of!(DUPLICATE_EXTENTS_DATA, TargetFileOffset) == 16);
     assert!(std::mem::offset_of!(DUPLICATE_EXTENTS_DATA, ByteCount) == 24);
+    // WOF route: the SET_EXTERNAL_BACKING input is
+    // [WOF_EXTERNAL_FILE_ID] + [WOF_FILE_COMPRESSION_INFO_V1] with no
+    // headers or padding between (wof.h).
+    assert!(size_of::<WOF_EXTERNAL_FILE_ID>() == 16);
+    assert!(size_of::<WOF_FILE_COMPRESSION_INFO_V1>() == 8);
+    assert!(std::mem::offset_of!(WOF_FILE_COMPRESSION_INFO_V1, Flags) == 4);
+    // The queries the route's reparse check, metric and FileId fetch read.
+    assert!(size_of::<FILE_ATTRIBUTE_TAG_INFO>() == 8);
+    assert!(std::mem::offset_of!(FILE_ATTRIBUTE_TAG_INFO, ReparseTag) == 4);
+    assert!(size_of::<FILE_ID_INFO>() == 24);
+    assert!(size_of::<FILE_STANDARD_INFO>() == 24);
 };
