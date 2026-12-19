@@ -6,12 +6,12 @@
 //! compress phase through; the binary is a thin caller of the same
 //! functions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 #[cfg(target_os = "linux")]
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::Context;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -105,39 +105,38 @@ fn backend_for(_kind: Kind) -> &'static dyn Backend {
     unreachable!("no fscompress backend exists off Linux in v1")
 }
 
-/// Builds a report reason that names the rejected algorithm. The report
-/// keys are `&'static str` (spec section 5); the algo names are a fixed
-/// set of 8, so the handful of composed strings leaked here is bounded
-/// and each is built at most once per run.
-fn rejected_reason(template: &str, algo: &Algo) -> &'static str {
-    match algo {
-        Algo::Zstd => leak_reason(template, "zstd"),
-        Algo::Zlib => leak_reason(template, "zlib"),
-        Algo::Lzo => leak_reason(template, "lzo"),
-        Algo::Lznt1 => leak_reason(template, "lznt1"),
-        Algo::Xpress4k => leak_reason(template, "xpress4k"),
-        Algo::Xpress8k => leak_reason(template, "xpress8k"),
-        Algo::Xpress16k => leak_reason(template, "xpress16k"),
-        Algo::Lzx => leak_reason(template, "lzx"),
-    }
-}
+/// The composed report reasons, memoized: each (template, algo-name) pair
+/// is formatted and leaked exactly once per process, on first use. The
+/// report keys are `&'static str` (spec section 5), so the composed
+/// strings must live forever; the table bounds the total at
+/// templates x algos (4 x 8) strings for the whole process.
+static REJECTION_REASONS: OnceLock<HashMap<(&'static str, &'static str), &'static str>> =
+    OnceLock::new();
 
-fn leak_reason(template: &str, name: &str) -> &'static str {
-    match template {
-        "zfs" => Box::leak(format!(
-            "algo-rejected-zfs-{name} (remedy: zfs set compression=<algo> <dataset>)"
-        ).into_boxed_str()),
-        "bcachefs" => Box::leak(format!(
-            "algo-rejected-bcachefs-{name} (remedy: bcachefs set-fs-option compress=<algo>)"
-        ).into_boxed_str()),
-        "ntfs" => Box::leak(format!(
-            "algo-rejected-ntfs-{name} (remedy: run on Windows, or use --algo lznt1)"
-        ).into_boxed_str()),
-        "btrfs" => Box::leak(format!(
-            "algo-rejected-btrfs-{name} (remedy: use --algo zstd|zlib|lzo)"
-        ).into_boxed_str()),
-        _ => unreachable!("unknown reason template"),
-    }
+/// Builds a report reason that names the rejected algorithm, from the
+/// memoized table above.
+fn rejected_reason(template: &'static str, algo: &Algo) -> &'static str {
+    let table = REJECTION_REASONS.get_or_init(|| {
+        let mut m = HashMap::new();
+        let templates: [(&'static str, fn(&str) -> String); 4] = [
+            ("zfs", |n| format!("algo-rejected-zfs-{n} (remedy: zfs set compression=<algo> <dataset>)")),
+            ("bcachefs", |n| format!("algo-rejected-bcachefs-{n} (remedy: bcachefs set-fs-option compress=<algo>)")),
+            ("ntfs", |n| format!("algo-rejected-ntfs-{n} (remedy: run on Windows, or use --algo lznt1)")),
+            ("btrfs", |n| format!("algo-rejected-btrfs-{n} (remedy: use --algo zstd|zlib|lzo)")),
+        ];
+        let names: [&'static str; 8] = [
+            "zstd", "zlib", "lzo", "lznt1", "xpress4k", "xpress8k", "xpress16k", "lzx",
+        ];
+        for (tpl, fmt) in templates {
+            for name in names {
+                let reason: &'static str = Box::leak(fmt(name).into_boxed_str());
+                m.insert((tpl, name), reason);
+            }
+        }
+        m
+    });
+    let name = algo.name();
+    table[&(template, name)]
 }
 
 /// Spec section 2.2: `--algo` has no per-file knob outside btrfs, and the
@@ -162,20 +161,27 @@ fn algo_rejection(kind: Kind, algo: &Algo) -> Option<(&'static str, SkipKind)> {
                 remedy: "bcachefs set-fs-option compress=<algo>",
             },
         )),
-        // NTFS accepts only lznt1 (the native mechanism); the WOF
-        // algorithms have no Linux route and the other algos are not NTFS
-        // mechanisms at all. The reason names the algo and the remedy.
-        Kind::Ntfs if algo != &Algo::Lznt1 => {
-            let reason = rejected_reason("ntfs", algo);
-            Some((
-                reason,
-                SkipKind::AlgoRejected {
-                    reason,
-                    remedy: "run on Windows, or use --algo lznt1",
-                },
-            ))
-        }
+        // NTFS is per-platform: on Windows the WOF algorithms are the
+        // route (spec §3, Task 4), so nothing NTFS names is rejected
+        // here; elsewhere (Linux ntfs3) only lznt1 has a route and the
+        // rest is refused, naming the algo and the remedy.
+        #[cfg(target_os = "windows")]
         Kind::Ntfs => None,
+        #[cfg(not(target_os = "windows"))]
+        Kind::Ntfs => {
+            if algo == &Algo::Lznt1 {
+                None
+            } else {
+                let reason = rejected_reason("ntfs", algo);
+                Some((
+                    reason,
+                    SkipKind::AlgoRejected {
+                        reason,
+                        remedy: "run on Windows, or use --algo lznt1",
+                    },
+                ))
+            }
+        }
         // btrfs accepts only the mount-option algorithms; the NTFS names
         // have no btrfs route at all.
         Kind::Btrfs if !matches!(algo, Algo::Zstd | Algo::Zlib | Algo::Lzo) => {
@@ -1028,9 +1034,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "windows"))]
     fn ntfs_without_algo_is_rejected_at_routing() {
-        // The orchestrator checks algo presence separately; the table itself
-        // must reject every named algo on the wrong platform.
+        // The orchestrator checks algo presence separately; the table
+        // itself must reject every named algo on the wrong platform —
+        // off Windows, the WOF algorithms have no NTFS route.
         assert!(
             algo_rejection(Kind::Ntfs, &Algo::Xpress8k).is_some(),
             "WOF has no Linux route"
@@ -1040,6 +1048,19 @@ mod tests {
         assert!(algo_rejection(Kind::Ntfs, &Algo::Lznt1).is_none());
         assert!(algo_rejection(Kind::Zfs, &Algo::Lznt1).is_some());
         assert!(algo_rejection(Kind::Btrfs, &Algo::Lznt1).is_some());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn ntfs_accepts_the_wof_route_on_windows() {
+        // Spec §3: xpress4k|xpress8k|xpress16k|lzx compress through WOF
+        // on Windows; lznt1 needs no rejection either. Nothing NTFS names
+        // is rejected at routing on Windows.
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Xpress4k).is_none());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Xpress8k).is_none());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Xpress16k).is_none());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Lzx).is_none());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Lznt1).is_none());
     }
 
     #[test]
