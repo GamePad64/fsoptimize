@@ -67,10 +67,9 @@ Success criteria:
 7. **fsparse on f2fs**: `fallocate(PUNCH_HOLE)` is supported (kernel
    docs); the existing Linux punch path works as-is, gated by the usual
    probe. No new code expected.
-8. **Android context**: app data on modern devices is f2fs, but app
-   sandboxes lack the ioctls' privileges on unrooted devices (the tools
-   honestly skip there). Targets: Linux hosts, Termux-with-root,
-   rooted Android, embedded images.
+8. **Android context**: app data on modern devices is f2fs (see §6a for
+   the per-environment breakdown). Targets: Linux hosts first-class
+   (ChromeOS, embedded, enthusiasts); Android via the same Linux binary.
 
 ## 3. Routing and CLI
 
@@ -151,9 +150,38 @@ the probe report names which route was taken (warn line, not silent).
   `include/uapi/linux/f2fs.h`: F2FS_IOC_COMPRESS_FILE = _IOW(F2FS_IOCTL_MAGIC, 15, ...), DECOMPRESS = 16, GETFLAGS/SETFLAGS are std).
   Const-asserts on the flag bit (F2FS_COMPR_FL = 0x00000004, cited).
 - fsparse: zero new code expected (§2.7) — one live harness test added.
-- Out of scope: `F2FS_IOC_RELEASE_COMPRESS_BLOCKS`/RESERVE (v1), Android
-  packaging (Termux/rooted setups work through the existing Linux paths),
+- Out of scope: `F2FS_IOC_RELEASE_COMPRESS_BLOCKS`/RESERVE (v1),
   compress_extension-based workflows.
+
+## 6a. Android environments
+
+Android is the primary f2fs platform; what the tools can do there depends
+on the access level, and the probe-first design resolves it per-volume
+with no code branches — this section documents expectations:
+
+- **Private app dir** (`/data/data/<pkg>`, Termux home): the lower
+  ext4/f2fs, no FUSE in between. All phases applicable to own files if
+  the SELinux `untrusted_app` policy allows FS_IOC_* on own files
+  (verify-at-impl on a real device; typically yes for SETFLAGS/GETFLAGS).
+- **Shared storage** (`/storage/emulated`, FUSE view): `MANAGE_EXTERNAL_STORAGE`
+  ("All files access") grants full path-level access and FUSE
+  passthrough (Android 12+) removes the daemon from the read/write/mmap
+  data path — but passthrough covers ONLY read/write/mmap. The ioctls
+  our tools need (FS_IOC_SETFLAGS, F2FS_IOC_COMPRESS_FILE,
+  FIDEDUPERANGE) are NOT passthrough operations: they forward to the
+  FUSE daemon, which does not proxy them to the lower filesystem.
+  Consequence: on shared storage the phases probe-fail and skip loudly
+  — correct, honest behavior even with All files access granted.
+- **Rooted devices** (Magisk su): full lower-filesystem access
+  (`/data/media/0` and raw volumes) — the entire toolset applies.
+- Enterprise/kiosk device-owner setups with a custom SELinux policy
+  granting `media_rw` are the only unrooted path to ioctl access on
+  shared storage; out of scope for us, but the tools work unchanged if
+  the policy exists.
+
+The upstream targets remain Linux hosts (f2fs is a first-class kernel
+filesystem — ChromeOS, embedded, enthusiasts); Android support falls
+out of the same Linux binary, not a separate port.
 
 ## 7. Testing
 
