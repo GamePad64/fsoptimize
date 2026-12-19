@@ -15,6 +15,11 @@ const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
 #[cfg(target_os = "linux")]
 const BCACHEFS_SUPER_MAGIC: i64 = 0xCA45_1A4E;
+/// Live-verified: `stat -f` on a mounted ntfs3 volume prints 0x7366746e
+/// (ASCII "ntfs"). 0x5346544E is the OLD read-only ntfs driver — do not
+/// use it.
+#[cfg(target_os = "linux")]
+const NTFS3_MAGIC: i64 = 0x7366746e;
 
 /// The filesystems fscompress can rewrite, and the catch-all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +27,7 @@ pub enum Kind {
     Btrfs,
     Zfs,
     Bcachefs,
+    Ntfs,
     Other,
 }
 
@@ -33,6 +39,7 @@ impl Kind {
             BTRFS_SUPER_MAGIC => Self::Btrfs,
             ZFS_SUPER_MAGIC => Self::Zfs,
             BCACHEFS_SUPER_MAGIC => Self::Bcachefs,
+            NTFS3_MAGIC => Self::Ntfs,
             _ => Self::Other,
         }
     }
@@ -51,13 +58,25 @@ pub fn detect(path: &Path) -> io::Result<Kind> {
     Ok(Kind::from_magic(fs.f_type as i64))
 }
 
-/// Off Linux no compression backend exists in v1 (os-port spec §1, §8):
-/// every filesystem answers [`Kind::Other`], which the orchestrator turns
-/// into the per-file `unsupported-fs` skip. The wave-2 macOS/Windows
-/// routes will replace this arm together with their backends.
-#[cfg(not(target_os = "linux"))]
+/// Off Linux, macOS still has no compression backend in v1 (os-port spec
+/// §1, §8): every filesystem answers [`Kind::Other`], which the
+/// orchestrator turns into the per-file `unsupported-fs` skip. Windows
+/// detects NTFS by name (spec §3); ReFS, exFAT and FAT answer their own
+/// names and stay [`Kind::Other`] -> `unsupported-fs`.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn detect(_path: &Path) -> io::Result<Kind> {
     Ok(Kind::Other)
+}
+
+#[cfg(target_os = "windows")]
+pub fn detect(path: &Path) -> io::Result<Kind> {
+    // Empirical name check first; the per-volume capability probe runs
+    // later, on the scratch file (Task 4). "NTFS" only: ReFS, exFAT, FAT
+    // answer their own names and stay Other -> unsupported-fs.
+    match fs_core::fs::os::windows::fs_type_name(path)?.as_str() {
+        "NTFS" => Ok(Kind::Ntfs),
+        _ => Ok(Kind::Other),
+    }
 }
 
 // Live statfs tests: the magic table they pin is Linux's `f_type`.
@@ -98,6 +117,14 @@ mod tests {
         // ext4's magic, and no magic at all.
         assert_eq!(Kind::from_magic(0xEF53), Kind::Other);
         assert_eq!(Kind::from_magic(0), Kind::Other);
+    }
+
+    #[test]
+    fn ntfs3_magic_maps_to_ntfs() {
+        // Live-verified: stat -f on a mounted ntfs3 volume prints 0x7366746e
+        // (ASCII "ntfs"). 0x5346544E is the old read-only ntfs driver.
+        assert_eq!(Kind::from_magic(0x7366746e), Kind::Ntfs);
+        assert_eq!(Kind::from_magic(0x5346544e), Kind::Other);
     }
 
     #[test]
