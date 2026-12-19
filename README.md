@@ -25,7 +25,7 @@ approximated.
 | Tool | Linux | macOS | Windows |
 |---|---|---|---|
 | fsdedup | btrfs, XFS, bcachefs via `FIDEDUPERANGE`; ZFS when its kernel ships it | wave 2 (whole-file `clonefile` mode) | **ReFS only**, via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`; other volumes refuse at startup |
-| fsparse | `fallocate(PUNCH_HOLE)` on filesystems that punch | `fcntl(F_PUNCHHOLE)` — APFS, HFS+ | `FSCTL_SET_ZERO_DATA` on sparse-capable volumes (NTFS, ReFS) |
+| fsparse | `fallocate(PUNCH_HOLE)` on filesystems that punch — btrfs, XFS, ext4, f2fs | `fcntl(F_PUNCHHOLE)` — APFS, HFS+ | `FSCTL_SET_ZERO_DATA` on sparse-capable volumes (NTFS, ReFS) |
 | fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite), NTFS (ntfs3 ≥ 6.15, `--algo lznt1` via copy-swap) | wave 2 (decmpfs) | NTFS: `--algo lznt1` (`FSCTL_SET_COMPRESSION`, in-place) or `--algo xpress4k\|xpress8k\|xpress16k\|lzx` (WOF, `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses); ReFS/exFAT/FAT skipped loudly |
 | fsoptimize | all three phases | sparse phase only; the dedup phase refuses (no macOS capability probe in v1) and the compress phase skips | sparse phase only; the dedup phase follows the ReFS rule below |
 
