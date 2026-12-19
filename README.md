@@ -26,7 +26,7 @@ approximated.
 |---|---|---|---|
 | fsdedup | btrfs, XFS, bcachefs via `FIDEDUPERANGE`; ZFS when its kernel ships it | wave 2 (whole-file `clonefile` mode) | **ReFS only**, via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`; other volumes refuse at startup |
 | fsparse | `fallocate(PUNCH_HOLE)` on filesystems that punch | `fcntl(F_PUNCHHOLE)` — APFS, HFS+ | `FSCTL_SET_ZERO_DATA` on sparse-capable volumes (NTFS, ReFS) |
-| fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite) | wave 2 (decmpfs) | wave 2 (`FSCTL_SET_COMPRESSION`) |
+| fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite), NTFS (ntfs3 ≥ 6.15, `--algo lznt1` via copy-swap) | wave 2 (decmpfs) | NTFS: `--algo lznt1` (`FSCTL_SET_COMPRESSION`, in-place) or `--algo xpress4k\|xpress8k\|xpress16k\|lzx` (WOF, `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses); ReFS/exFAT/FAT skipped loudly |
 | fsoptimize | all three phases | sparse phase only; the dedup phase refuses (no macOS capability probe in v1) and the compress phase skips | sparse phase only; the dedup phase follows the ReFS rule below |
 
 **fsdedup on Windows needs ReFS.** Block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`)
@@ -362,7 +362,7 @@ then rewrites the existing files under it:
     zfs set compression=zstd <dataset>
     bcachefs set-fs-option compress=zstd
 
-### `--algo`: btrfs only
+### `--algo`: btrfs, and required on NTFS
 
     fscompress --algo zstd:15 /mnt/data
 
@@ -374,6 +374,28 @@ recompresses with whatever the inode property or mount default already
 selects — the ioctl's algorithm parameter is simply omitted. On ZFS and
 bcachefs there is no per-file algorithm knob, so `--algo` is rejected there
 with an error naming the property command to run instead.
+
+**NTFS has no default algorithm.** Windows exposes two mutually exclusive
+compressed file states: classic NTFS compression (`FSCTL_SET_COMPRESSION`,
+LZNT1, stored in the file itself) and Windows Overlay Filter
+(`FSCTL_SET_EXTERNAL_BACKING`, `xpress4k`/`xpress8k`/`xpress16k`/`lzx` — the
+kernel compresses the data out of line). A file cannot carry both — applying
+WOF to an NTFS-compressed file fails and vice versa, and overwriting a WOF
+file decompresses it — so which mechanism to use is a routing decision, not
+a default. NTFS files run without `--algo` are skipped as `algo-required-ntfs`;
+an algorithm with no route on the current platform is skipped as
+`algo-rejected-ntfs-<algo>`. ReFS, exFAT and FAT volumes skip loudly.
+
+On Linux, NTFS mounted through ntfs3 (kernel ≥ 6.15, which added
+`system.ntfs_attrib` handling for the compressed flag) takes `--algo lznt1`
+via the same crash-safe copy-swap rewrite as ZFS and bcachefs: clone the
+file, rewrite it, set the compressed attribute, swap the names. ntfs3 does
+not report compressed allocation sizes — `st_blocks` does not see NTFS
+compression — so the report lists those files under `compressed (no size
+delta available on ntfs3)` without a byte figure. On ntfs3 older than 6.15,
+or on a volume that does not actually compress on write (the startup probe
+compresses a scratch file and checks), files skip loudly as
+`compression-unsupported`. NTFS on macOS is unsupported.
 
 ### Sharing breaks, and the report says so
 
@@ -427,7 +449,7 @@ removes.
 |---|---|---|
 | `PATHS` | required | Directories or files to recompress |
 | `--dry-run` | off | Report what would change; changes nothing about your files — except removing the tool's own crash leftovers (`.fscompress-tmp-*`) |
-| `--algo ALGO[:LEVEL]` | none | Algorithm and level; btrfs only (see above) |
+| `--algo ALGO[:LEVEL]` | none | Algorithm and level; btrfs (`zstd\|zlib\|lzo`), NTFS (`lznt1`, or WOF algorithms on Windows; required — see above) |
 | `--skip-shared` | off | Skip files with shared extents; report them instead |
 | `--min-size` | `0` | Skip files smaller than this, in bytes |
 | `--exclude` | none | Skip paths matching a glob; repeatable |
@@ -445,9 +467,11 @@ walk root is not fatal: it surfaces as walk errors in the report, matching
 fsdedup's shipped behavior.
 
 Filesystem support: btrfs (in-place ioctl; `--algo` accepted), ZFS and
-bcachefs (copy-swap rewrite; `--algo` rejected — see above). Files on any
-other filesystem are skipped as `unsupported-fs`. Live-tested on btrfs; the
-ZFS/bcachefs smokes are manual steps in the executor's final report.
+bcachefs (copy-swap rewrite; `--algo` rejected — see above), NTFS (Windows:
+`FSCTL_SET_COMPRESSION` or WOF; Linux ntfs3 ≥ 6.15: lznt1 via copy-swap —
+see above). Files on any other filesystem are skipped as `unsupported-fs`.
+Live-tested on btrfs; the ZFS/bcachefs and NTFS smokes are manual steps in
+the executor's final report.
 
 ### Building and testing fscompress
 

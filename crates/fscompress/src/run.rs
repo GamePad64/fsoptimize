@@ -1007,17 +1007,32 @@ mod tests {
             reason: "unsupported-fs",
             shared_bytes: 0,
         });
+        stats.record(&Counted::Skipped {
+            reason: "algo-required-ntfs",
+            shared_bytes: 0,
+        });
+        stats.record(&Counted::Skipped {
+            reason: "algo-rejected-ntfs-lzx",
+            shared_bytes: 0,
+        });
 
         let mut cfg = cfg(Path::new("/x"), Some(Some(15)), false, false);
         let out = render(&stats, &cfg, 0, 0);
-        assert!(out.starts_with("files compressed: 2 (already compressed: 1, skipped: 1)\n"));
+        assert!(out.starts_with("files compressed: 2 (already compressed: 1, skipped: 3)\n"));
         assert!(out.contains("data: 2.0 MiB → 1.0 MiB allocated"));
         assert!(
             out.contains("compressed (no size delta available on ntfs3): 1"),
             "{out}"
         );
         assert!(out.contains("sharing broken: 512 B became unshared"));
-        assert!(out.contains("skips by reason: unsupported-fs 1"));
+        assert!(out.contains("unsupported-fs 1"));
+        // NTFS routing keys render alongside the rest: the no-default rule,
+        // and the per-algo rejection naming the remedy filesystem.
+        assert!(
+            out.contains("algo-required-ntfs 1")
+                && out.contains("algo-rejected-ntfs-lzx 1"),
+            "{out}"
+        );
 
         cfg.algo = None;
         let out = render(&stats, &cfg, 3, 0);
