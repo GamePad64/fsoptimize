@@ -43,14 +43,15 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_HANDLE_EOF, ERROR_MORE_DATA, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetCompressedFileSizeW, GetDiskFreeSpaceW, GetFileAttributesW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-    GetVolumeInformationW, GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_TAG_INFO, FILE_NAME_NORMALIZED,
-    FILE_STANDARD_INFO, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, VOLUME_NAME_DOS,
-    WOF_PROVIDER_FILE, FileAttributeTagInfo, FileStandardInfo,
+    FindClose, FindFirstStreamW, FindNextStreamW, GetCompressedFileSizeW, GetDiskFreeSpaceW,
+    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumeInformationW,
+    GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_COMPRESSED,
+    FILE_NAME_NORMALIZED, FILE_STANDARD_INFO, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE,
+    VOLUME_NAME_DOS, WIN32_FIND_STREAM_DATA, WOF_PROVIDER_FILE, FileStandardInfo,
+    FindStreamInfoStandard,
 };
 use windows_sys::Win32::System::Ioctl::{
     DUPLICATE_EXTENTS_DATA, FILE_SET_SPARSE_BUFFER, FILE_ZERO_DATA_INFORMATION,
@@ -428,32 +429,68 @@ pub use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{FILE_PROVIDER_CURRENT_VERSION, WOF_CURRENT_VERSION};
 
-/// The reparse tag the WOF provider marks externally backed files with
-/// (winioctl.h `IO_REPARSE_TAG_WOF`, the WOF-specific family tag
-/// `0x8000_0017` from the reparse-tag table). windows-sys 0.61.2 does not
-/// export it — defined here with the header citation; it is the
-/// idempotency marker the WOF compression route checks first.
-pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+/// The name of the alternate data stream a WOF-compressed file carries
+/// its compressed payload in (live-verified on Windows 11 26300:
+/// `fsutil file layout` shows `:WofCompressedData:$DATA` on an externally
+/// backed file). Stream-name comparisons are case-insensitive on NTFS,
+/// but the kernel always creates it with this exact spelling.
+pub const WOF_STREAM_NAME: &str = ":WofCompressedData:$DATA";
 
-/// The file's reparse tag (0 = not a reparse point) —
-/// `GetFileInformationByHandleEx(FileAttributeTagInfo)`,
-/// `FILE_ATTRIBUTE_TAG_INFO { FileAttributes, ReparseTag }`. The WOF
-/// route's idempotency query: a file already externally backed carries
-/// [`IO_REPARSE_TAG_WOF`].
-pub fn reparse_tag(file: &File) -> io::Result<u32> {
-    let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileAttributeTagInfo,
-            std::ptr::from_mut(&mut info).cast(),
-            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+/// Whether the file at `path` is already externally backed — i.e. it
+/// carries the [`WOF_STREAM_NAME`] alternate data stream. This is the WOF
+/// route's idempotency query: `FindFirstStreamW`/`FindNextStreamW` over
+/// the file's PATH (the same by-path pattern as
+/// [`compressed_file_size`]; there is no by-handle stream query in the
+/// exported API).
+///
+/// NOT the reparse tag: live-verified on Windows 11 26300, an
+/// externally backed file keeps answering
+/// `GetFileInformationByHandleEx(FileAttributeTagInfo)` with tag 0 (and
+/// `fsutil reparsepoint query` errors 4390, Explorer shows no
+/// ReparsePoint attribute) even though `fsutil file layout` shows both a
+/// reparse-point attribute and the WofCompressedData stream — the tag is
+/// invisible to that query on this build, and the stream is the reliable
+/// marker.
+pub fn has_wof_stream(path: &Path) -> io::Result<bool> {
+    let wide = wide_path(path);
+    let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstStreamW(
+            wide.as_ptr(),
+            FindStreamInfoStandard,
+            std::ptr::from_mut(&mut data).cast(),
+            0,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        // ERROR_HANDLE_EOF (38): the file has no alternate streams at all.
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+            return Ok(false);
+        }
+        return Err(err);
     }
-    Ok(info.ReparseTag)
+    let _guard = FindHandle(handle);
+    let mut found = wide_to_string(&data.cStreamName).contains(WOF_STREAM_NAME);
+    while !found {
+        if unsafe {
+            FindNextStreamW(handle, std::ptr::from_mut(&mut data).cast())
+        } == 0
+        {
+            // ERROR_NO_MORE_FILES (18): enumeration complete, not found.
+            return Ok(false);
+        }
+        found = wide_to_string(&data.cStreamName).contains(WOF_STREAM_NAME);
+    }
+    Ok(true)
+}
+
+/// Closes a `FindFirstStreamW` handle on drop (kernel32 `FindClose`).
+struct FindHandle(windows_sys::Win32::Foundation::HANDLE);
+impl Drop for FindHandle {
+    fn drop(&mut self) {
+        unsafe { FindClose(self.0); }
+    }
 }
 
 /// The on-disk allocation of the open `file` —
@@ -850,8 +887,6 @@ const _: () = {
     assert!(FILE_PROVIDER_COMPRESSION_LZX == 1);
     assert!(FILE_PROVIDER_COMPRESSION_XPRESS8K == 2);
     assert!(FILE_PROVIDER_COMPRESSION_XPRESS16K == 3);
-    // The queries the route's reparse check and metric read.
-    assert!(size_of::<FILE_ATTRIBUTE_TAG_INFO>() == 8);
-    assert!(std::mem::offset_of!(FILE_ATTRIBUTE_TAG_INFO, ReparseTag) == 4);
+    // The query the route's metric reads.
     assert!(size_of::<FILE_STANDARD_INFO>() == 24);
 };

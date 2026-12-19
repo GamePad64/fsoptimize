@@ -25,9 +25,15 @@
 //! - The LZNT1 before/after metric is `GetCompressedFileSizeW` (the
 //!   on-disk size), not `metadata().len()` — on a compressed NTFS file
 //!   the logical length does not move; only the allocation shrinks.
-//! - The WOF route's idempotency marker is the reparse tag: an already
-//!   externally backed file carries `IO_REPARSE_TAG_WOF`. Its before/
-//!   after metric is `FILE_STANDARD_INFO.AllocationSize` — a WOF
+//! - The WOF route's idempotency marker is the `:WofCompressedData:$DATA`
+//!   alternate stream (fs-core's `has_wof_stream`), NOT the reparse tag:
+//!   live-verified on Windows 11 26300, an externally backed file keeps
+//!   answering `GetFileInformationByHandleEx(FileAttributeTagInfo)` with
+//!   tag 0 — `fsutil reparsepoint query` errors 4390 and Explorer shows
+//!   no ReparsePoint attribute even though `fsutil file layout` shows a
+//!   reparse-point attribute and the WofCompressedData stream — so a
+//!   tag-based check re-compresses already-WOF files every run. Its
+//!   before/after metric is `FILE_STANDARD_INFO.AllocationSize` — a WOF
 //!   placeholder's logical length (and `GetCompressedFileSizeW` answer)
 //!   stays the payload-free logical size while the allocation collapses
 //!   to the compressed payload.
@@ -43,25 +49,23 @@ use crate::backend::{Backend, FileCtx, Outcome, SkipKind};
 use crate::cli::Algo;
 use crate::decide::{self, Decision};
 
-/// The WOF constants the pure mapping and verdict below need — mirrored
-/// locally because fs-core's `os::windows` module (where the re-exported
-/// windows-sys constants and the IO_REPARSE_TAG_WOF citation live) is
-/// compiled on Windows only, while this module and its tests build
-/// everywhere. The const-assert block pins the mirrors to fs-core's
-/// constants on Windows, so the two cannot drift apart: if a windows-sys
-/// upgrade or an fs-core edit moves a value, the Windows build stops here
-/// (the asserts compare REAL distinct constants — the mirror against the
-/// fs-core re-export — not a constant against itself).
+/// The WOF algorithm ids the pure mapping below needs — mirrored locally
+/// because fs-core's `os::windows` module (where the re-exported
+/// windows-sys constants live) is compiled on Windows only, while this
+/// module and its tests build everywhere. The const-assert block pins the
+/// mirrors to fs-core's constants on Windows, so the two cannot drift
+/// apart: if a windows-sys upgrade or an fs-core edit moves a value, the
+/// Windows build stops here (the asserts compare REAL distinct constants
+/// — the mirror against the fs-core re-export — not a constant against
+/// itself).
 ///
-/// Values per winioctl.h/wof.h as verified live on Windows: the FILE
-/// provider's algorithm numbering is XPRESS4K=0, LZX=1, XPRESS8K=2,
-/// XPRESS16K=3 (`FILE_PROVIDER_COMPRESSION_*`), and the externally
-/// backed reparse tag is 0x8000_0017.
+/// Values per winioctl.h as verified live on Windows: the FILE provider's
+/// algorithm numbering is XPRESS4K=0, LZX=1, XPRESS8K=2, XPRESS16K=3
+/// (`FILE_PROVIDER_COMPRESSION_*`).
 const WOF_ALGO_XPRESS4K: u32 = 0;
 const WOF_ALGO_XPRESS8K: u32 = 2;
 const WOF_ALGO_XPRESS16K: u32 = 3;
 const WOF_ALGO_LZX: u32 = 1;
-const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
 
 #[cfg(target_os = "windows")]
 const _: () = {
@@ -69,7 +73,6 @@ const _: () = {
     assert!(WOF_ALGO_XPRESS8K == fs_core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS8K);
     assert!(WOF_ALGO_XPRESS16K == fs_core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS16K);
     assert!(WOF_ALGO_LZX == fs_core::fs::os::windows::FILE_PROVIDER_COMPRESSION_LZX);
-    assert!(IO_REPARSE_TAG_WOF == fs_core::fs::os::windows::IO_REPARSE_TAG_WOF);
 };
 
 /// The pure idempotency verdict: does the `FILE_ATTRIBUTE_COMPRESSED`
@@ -81,13 +84,14 @@ fn lznt1_verdict(attr_has_compressed: bool) -> bool {
     attr_has_compressed
 }
 
-/// The pure WOF idempotency verdict: does the file's reparse tag settle
-/// it? A file already externally backed by the WOF provider carries
-/// `IO_REPARSE_TAG_WOF` → already compressed, same rule as the LZNT1
-/// attribute above (spec §2.5 as amended). Windows-only callers, pure
-/// function: unit-tested on every platform.
-fn wof_verdict(reparse_tag: u32) -> bool {
-    reparse_tag == IO_REPARSE_TAG_WOF
+/// The pure WOF idempotency verdict: does the stream-presence query
+/// settle this file? A file already externally backed by the WOF provider
+/// carries the `:WofCompressedData:$DATA` alternate stream → already
+/// compressed, same rule as the LZNT1 attribute above (spec §2.5 as
+/// amended). Windows-only callers, pure function: unit-tested on every
+/// platform.
+fn wof_verdict(has_wof_stream: bool) -> bool {
+    has_wof_stream
 }
 
 /// The `--algo` → WOF algorithm-identifier mapping (spec §4.2): the four
@@ -198,15 +202,17 @@ impl NtfsBackend {
         })
     }
 
-    /// The WOF route (spec §4.2): the reparse tag as the idempotency
-    /// guard, the shared decision layer, then
+    /// The WOF route (spec §4.2): the WofCompressedData stream as the
+    /// idempotency guard, the shared decision layer, then
     /// `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses the file
     /// itself and converts it to a WOF placeholder.
     fn process_wof(&self, ctx: &FileCtx, algo_id: u32) -> io::Result<Outcome> {
-        // 1. Idempotency: an already externally backed file carries
-        //    `IO_REPARSE_TAG_WOF` (see the module notes; spec §2.5 as
-        //    amended — conversion between algorithms is out of scope).
-        if wof_verdict(reparse_tag(&ctx.file)?) {
+        // 1. Idempotency: an already externally backed file carries the
+        //    `:WofCompressedData:$DATA` stream (see the module notes —
+        //    the reparse tag is invisible via FileAttributeTagInfo on
+        //    Win11 26300; spec §2.5 as amended — conversion between
+        //    algorithms is out of scope).
+        if wof_verdict(has_wof_stream(&ctx.path)?) {
             return Ok(Outcome::AlreadyCompressed);
         }
 
@@ -287,12 +293,12 @@ fn compressed_size(_path: &std::path::Path) -> io::Result<u64> {
 }
 
 #[cfg(target_os = "windows")]
-fn reparse_tag(file: &std::fs::File) -> io::Result<u32> {
-    fs_core::fs::os::windows::reparse_tag(file)
+fn has_wof_stream(path: &std::path::Path) -> io::Result<bool> {
+    fs_core::fs::os::windows::has_wof_stream(path)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn reparse_tag(_file: &std::fs::File) -> io::Result<u32> {
+fn has_wof_stream(_path: &std::path::Path) -> io::Result<bool> {
     unreachable!("the NTFS backend is routed on Windows only")
 }
 
@@ -347,13 +353,12 @@ mod tests {
     }
 
     #[test]
-    fn wof_already_compressed_by_reparse_tag() {
-        // An externally backed file carries IO_REPARSE_TAG_WOF; any other
-        // tag (0 = not a reparse point, or an unrelated reparse tag like
-        // OneDrive's) does not settle the file.
-        assert!(wof_verdict(IO_REPARSE_TAG_WOF));
-        assert!(!wof_verdict(0));
-        assert!(!wof_verdict(0x9000_001E));
+    fn wof_already_compressed_by_stream_presence() {
+        // A file carrying the WofCompressedData stream is settled; its
+        // absence is not (fs-core's has_wof_stream does the by-path
+        // enumeration; this pins the verdict's polarity).
+        assert!(wof_verdict(true));
+        assert!(!wof_verdict(false));
     }
 
     #[test]
