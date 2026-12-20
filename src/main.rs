@@ -286,16 +286,24 @@ mod tests {
 #[cfg(test)]
 mod testsupport;
 
+// The end-to-end suite drives the real Linux machinery (FICLONE, FIEMAP,
+// fallocate, btrfs fixtures) — nothing to compose on other targets yet
+// (os-port Task 1 review: it cannot build off Linux).
+#[cfg(all(test, target_os = "linux"))]
 mod e2e {
     use std::fs::File;
     use std::os::unix::fs::MetadataExt; // mtime_nsec
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     use crate::core::fs::os::linux::LinuxBackend;
     use crate::core::fs::{FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_SHARED, FsBackend};
+
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    
+    
 
     use super::*;
     use crate::plan::Plan;

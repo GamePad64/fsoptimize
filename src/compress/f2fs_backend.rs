@@ -688,7 +688,8 @@ mod tests {
         let dir;
         let _vol;
         if crate::testsupport::loop_matrix_enabled() && crate::testsupport::available("ext4") {
-            _vol = crate::testsupport::volume("ext4", 64, None).unwrap();
+            _vol = crate::testsupport::volume("ext4", 64, None)
+                .unwrap_or_else(|e| panic!("loop volume setup failed on the CI runner: {e}"));
             dir = std::path::PathBuf::from(&_vol.mount);
         } else {
             let t = tempfile::tempdir().unwrap();

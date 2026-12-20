@@ -10,7 +10,7 @@
 //! test failure; a drop-failure prints a warning naming the device (a
 //! leaked loop device survives until reboot — the operator must see it).
 
-#![cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#![cfg(unix)]
 #![cfg(test)]
 
 use std::fmt;
