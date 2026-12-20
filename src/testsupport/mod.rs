@@ -174,8 +174,10 @@ pub fn volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<T
     if !out.status.success() {
         let _ = std::fs::remove_file(&image);
         return Err(io::Error::other(format!(
-            "volume setup failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            "volume setup failed (status {:?}): stderr={:?} stdout={:?}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
         )));
     }
     let loop_dev = String::from_utf8_lossy(&out.stdout).trim().to_string();
