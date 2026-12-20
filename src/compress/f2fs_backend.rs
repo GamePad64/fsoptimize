@@ -150,7 +150,25 @@ pub fn f2fs_probe(dir: &Path) -> io::Result<ProbeResult> {
     // implied by the cluster count on f2fs, but a wrong count with zero
     // clusters would mean the data was never held.
     let scratch = File::open(&scratch_path)?;
-    let blocks = f2fs::get_compress_blocks(&scratch)?;
+    // A non-f2fs volume accepts the flag (tmpfs honors FS_COMPR_FL) but
+    // refuses the compress-blocks ioctl: that refusal IS the unsupported
+    // verdict, not a probe error — loud via the debug log, never a
+    // propagated Err that would poison the cache.
+    let blocks = match f2fs::get_compress_blocks(&scratch) {
+        Ok(b) => b,
+        Err(e) if is_unsupported_errno(&e) => {
+            tracing::debug!(
+                dir = %dir.display(),
+                error = %e,
+                "GET_COMPRESS_BLOCKS refused: not an f2fs volume"
+            );
+            return Ok(ProbeResult {
+                supported: false,
+                mode: ProbeMode::User,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let verdict = probe_verdict(ioctl_ok, blocks);
     // Nothing was RELEASEd on the scratch, so no reserve dance is needed
     // before removal — the write-lock only comes with release.

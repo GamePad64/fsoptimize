@@ -526,7 +526,12 @@ mod tests {
         let got = seek_data_extents(
             |_off, which| {
                 assert_eq!(which, SeekWhich::Data, "must give up after the first probe");
-                Err(io::Error::from_raw_os_error(22)) // EINVAL
+                // Portable EINVAL: from_raw_os_error(22) classifies as
+                // Uncategorized on Windows (22 is not a Windows code).
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "EINVAL from the platform's whence probe",
+                ))
             },
             4096,
         )
@@ -540,7 +545,10 @@ mod tests {
             |off, which| match (off, which) {
                 (0, SeekWhich::Data) => Ok(0),
                 (0, SeekWhich::Hole) => Ok(4096),
-                _ => Err(io::Error::from_raw_os_error(22)),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "EINVAL mid-iteration",
+                )),
             },
             16384,
         );

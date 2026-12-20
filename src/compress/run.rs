@@ -280,12 +280,29 @@ fn algo_rejection(kind: Kind, algo: &Algo, level: Option<i8>) -> Option<(&'stati
                 remedy: "bcachefs set-fs-option compress=<algo>",
             },
         )),
-        // NTFS is per-platform: on Windows the WOF algorithms are the
-        // route (spec §3, Task 4), so nothing NTFS names is rejected
-        // here; elsewhere (Linux ntfs3) only lznt1 has a route and the
-        // rest is refused, naming the algo and the remedy.
+        // NTFS is per-platform: on Windows the LZNT1 and WOF algorithms
+        // are the routes (spec §3, Task 4) — the f2fs/btrfs names have no
+        // NTFS route and are refused; elsewhere (Linux ntfs3) only lznt1
+        // has a route and the rest is refused, naming the algo and the
+        // remedy.
         #[cfg(target_os = "windows")]
-        Kind::Ntfs => None,
+        Kind::Ntfs => {
+            if matches!(
+                algo,
+                Algo::Lznt1 | Algo::Xpress4k | Algo::Xpress8k | Algo::Xpress16k | Algo::Lzx
+            ) {
+                None
+            } else {
+                let reason = rejected_reason("ntfs", algo);
+                Some((
+                    reason,
+                    SkipKind::AlgoRejected {
+                        reason,
+                        remedy: "use --algo lznt1, or --algo xpress4k|xpress8k|xpress16k|lzx",
+                    },
+                ))
+            }
+        }
         #[cfg(not(target_os = "windows"))]
         Kind::Ntfs => {
             if algo == &Algo::Lznt1 {
@@ -1343,7 +1360,10 @@ mod tests {
         assert!(algo_rejection(Kind::F2fs, &Algo::Lz4, None).is_none());
         assert!(algo_rejection(Kind::F2fs, &Algo::Zstd, None).is_none());
         assert!(algo_rejection(Kind::F2fs, &Algo::Lzo, None).is_none());
-        // NTFS-native algos still rejected on f2fs; f2fs algos still rejected on NTFS.
+        // NTFS-native algos still rejected on f2fs; f2fs algos still
+        // rejected on NTFS outside Windows (on Windows the NTFS arm
+        // accepts WOF names, but lz4 is still refused there — the
+        // routing-level LevelNotAllowed path covers it).
         assert!(algo_rejection(Kind::Ntfs, &Algo::Lz4, None).is_some());
     }
 
