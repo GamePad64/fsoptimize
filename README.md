@@ -408,7 +408,7 @@ per-file format Apple's own tools write: zlib inline in the
 `com.apple.decmpfs` xattr for small files (payload fits 3802 bytes),
 lzfse in 64 KiB chunks in a compressed resource fork above that, and
 `UF_COMPRESSED` set on the inode to commit. Files under 60 KiB skip as
-`too-small`, over 256 MiB as `too-big` (the route reads whole files),
+`too-small`, over 256 MiB as `file-too-big` (the route reads whole files),
 and a file whose compression grew it skips as `compression-grew`. The
 already-compressed check is `st_flags & UF_COMPRESSED`, made before the
 write open (an `O_RDWR` open strips the flag). The format is
