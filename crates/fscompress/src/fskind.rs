@@ -33,7 +33,9 @@ pub enum Kind {
     Ntfs,
     F2fs,
     /// APFS — the macOS decmpfs route (wave 2). Detected on macOS by
-    /// `statfs(2)` `f_fstypename == "APFS"`.
+    /// `statfs(2)` `f_fstypename` (case-insensitive: the kernel returns
+    /// lowercase "apfs" on macOS 27.2 — live-verified via the E2E run,
+    /// where the exact-case "APFS" match classified every volume Other).
     Apfs,
     Other,
 }
@@ -87,24 +89,35 @@ pub fn detect(path: &Path) -> io::Result<Kind> {
 /// names and stay [`Kind::Other`] -> `unsupported-fs`.
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn detect(path: &Path) -> io::Result<Kind> {
-    match fs_core::fs::os::macos::fs_type_name(path)?.as_str() {
-        "APFS" => Ok(Kind::Apfs),
-        _ => Ok(Kind::Other),
+    Ok(from_type_name(&fs_core::fs::os::macos::fs_type_name(path)?))
+}
+
+/// The name→Kind map for the name-reporting platforms, pure for tests:
+/// APFS and NTFS are matched case-insensitively because both names are
+/// the kernel's own string, not an API contract — Darwin reports
+/// lowercase "apfs" (E2E-live-verified on macOS 27.2, where an
+/// exact-case "APFS" match classified every real APFS volume Other).
+fn from_type_name(name: &str) -> Kind {
+    if name.eq_ignore_ascii_case("apfs") {
+        Kind::Apfs
+    } else if name.eq_ignore_ascii_case("ntfs") {
+        Kind::Ntfs
+    } else {
+        Kind::Other
     }
 }
+
 #[cfg(target_os = "windows")]
 pub fn detect(path: &Path) -> io::Result<Kind> {
     // Empirical name check first; the per-volume capability probe runs
     // later, on the scratch file (Task 4). "NTFS" only: ReFS, exFAT, FAT
     // answer their own names and stay Other -> unsupported-fs.
-    match fs_core::fs::os::windows::fs_type_name(path)?.as_str() {
-        "NTFS" => Ok(Kind::Ntfs),
-        _ => Ok(Kind::Other),
-    }
+    Ok(from_type_name(&fs_core::fs::os::windows::fs_type_name(path)?))
 }
 
-// Live statfs tests: the magic table they pin is Linux's `f_type`.
-#[cfg(all(test, target_os = "linux"))]
+// Live statfs tests: the magic table they pin is Linux's `f_type`; the
+// name-map tests run everywhere.
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -112,6 +125,7 @@ mod tests {
     /// Directory for temporary files. Defaults to the current one (the
     /// repository lives on btrfs); overridden via an environment variable
     /// when the tests run on a machine whose cwd is not on btrfs.
+    #[cfg(target_os = "linux")]
     fn test_dir() -> PathBuf {
         std::env::var_os("FSCOMPRESS_TEST_DIR")
             .map(PathBuf::from)
@@ -122,6 +136,7 @@ mod tests {
     /// an environment variable — the same convention as fs-core's
     /// FSDEDUP_ALLOW_NO_DEDUP. The test filesystem here is btrfs, so by
     /// default the tests must run and fail for real if something is wrong.
+    #[cfg(target_os = "linux")]
     fn skip_if_not_allowed(test: &str) -> bool {
         if std::env::var_os("FSCOMPRESS_ALLOW_NO_BTRFS").is_some() {
             eprintln!(
@@ -133,7 +148,41 @@ mod tests {
         }
     }
 
+    // --- from_type_name: the name-reporting platforms' map ---
+
     #[test]
+    fn apfs_matches_case_insensitively() {
+        // The live finding: Darwin's f_fstypename returns lowercase.
+        assert_eq!(from_type_name("apfs"), Kind::Apfs);
+        assert_eq!(from_type_name("APFS"), Kind::Apfs);
+        assert_eq!(from_type_name("Apfs"), Kind::Apfs);
+        assert_eq!(from_type_name("hfs"), Kind::Other);
+        assert_eq!(from_type_name("exfat"), Kind::Other);
+        assert_eq!(from_type_name(""), Kind::Other);
+    }
+
+    #[test]
+    fn ntfs_matches_case_insensitively() {
+        assert_eq!(from_type_name("NTFS"), Kind::Ntfs);
+        assert_eq!(from_type_name("ntfs"), Kind::Ntfs);
+        assert_eq!(from_type_name("refs"), Kind::Other);
+        assert_eq!(from_type_name("fat32"), Kind::Other);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_tmp_detects_as_apfs() {
+        let Some(dir) = std::env::var_os("FSCOMPRESS_MACOS_TEST_DIR").map(PathBuf::from) else {
+            eprintln!("skip: live_tmp_detects_as_apfs (FSCOMPRESS_MACOS_TEST_DIR is not set)");
+            return;
+        };
+        // The real statfs on the live APFS volume, through the real
+        // detect: this is the check the exact-case bug slipped past.
+        assert_eq!(detect(&dir).unwrap(), Kind::Apfs, "f_fstypename must route to Apfs");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn magics_route_to_kinds() {
         assert_eq!(Kind::from_magic(0x9123_683E), Kind::Btrfs);
         assert_eq!(Kind::from_magic(0x2FC1_2FC1), Kind::Zfs);
@@ -144,6 +193,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn ntfs3_magic_maps_to_ntfs() {
         // Live-verified: stat -f on a mounted ntfs3 volume prints 0x7366746e
         // (ASCII "ntfs"). 0x5346544E is the old read-only ntfs driver.
@@ -152,12 +202,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn f2fs_magic_maps_to_f2fs() {
         // uapi/linux/magic.h: F2FS_SUPER_MAGIC 0xF2F52010.
         assert_eq!(Kind::from_magic(0xF2F5_2010), Kind::F2fs);
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_tempdir_on_the_repo_is_btrfs() {
         if skip_if_not_allowed("a_tempdir_on_the_repo_is_btrfs") {
             return;
@@ -167,6 +219,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn proc_paths_are_other() {
         // procfs is a filesystem, just not one of ours.
         assert_eq!(detect(Path::new("/proc")).unwrap(), Kind::Other);
