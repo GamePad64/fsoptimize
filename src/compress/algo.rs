@@ -212,6 +212,29 @@ pub enum AlgoError {
     BadLevel { algo: String, level: String },
 }
 
+/// Parses a bare algorithm name (`"zstd"`, `"lzfse"`, …). Name:level
+/// forms go through [`parse_algo`], which also validates the level
+/// against [`Algo::level_range`].
+impl std::str::FromStr for Algo {
+    type Err = AlgoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "zstd" => Ok(Algo::Zstd),
+            "zlib" => Ok(Algo::Zlib),
+            "lzo" => Ok(Algo::Lzo),
+            "lz4" => Ok(Algo::Lz4),
+            "lznt1" => Ok(Algo::Lznt1),
+            "xpress4k" => Ok(Algo::Xpress4k),
+            "xpress8k" => Ok(Algo::Xpress8k),
+            "xpress16k" => Ok(Algo::Xpress16k),
+            "lzx" => Ok(Algo::Lzx),
+            "lzfse" => Ok(Algo::Lzfse),
+            _ => Err(AlgoError::Unknown(s.to_owned())),
+        }
+    }
+}
+
 /// Parses the `name[:level]` shape the btrfs mount option uses. The level
 /// is validated against the algorithm's own [`Algo::level_range`].
 pub fn parse_algo(s: &str) -> Result<(Algo, Option<i8>), AlgoError> {
@@ -518,4 +541,19 @@ mod tests {
             assert_eq!(algo.decmpfs_type(), None, "{algo:?} is not decmpfs");
         }
     }
+}
+
+#[test]
+fn from_str_parses_bare_names_and_rejects_level_forms() {
+    use std::str::FromStr;
+    assert_eq!(Algo::from_str("lz4"), Ok(Algo::Lz4));
+    assert_eq!(Algo::from_str("lzfse"), Ok(Algo::Lzfse));
+    assert!(
+        Algo::from_str("lz4:7").is_err(),
+        "levels belong to parse_algo"
+    );
+    assert!(matches!(
+        Algo::from_str("nope"),
+        Err(AlgoError::Unknown(ref n)) if n == "nope"
+    ));
 }
