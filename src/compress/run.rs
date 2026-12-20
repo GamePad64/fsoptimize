@@ -27,21 +27,22 @@ use crate::core::fs::os::linux::ffi as core_ffi;
 use crate::core::id::FileId;
 use crate::core::walk::{WalkEntry, WalkParams, WalkStream};
 
+use crate::compress::algo::Algo;
 #[cfg(target_os = "linux")]
 use crate::compress::backend::allocated_bytes;
 use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind};
 #[cfg(target_os = "linux")]
 use crate::compress::btrfs::Btrfs;
-use crate::compress::cli::{Algo, Config};
+use crate::compress::config::Config;
 use crate::compress::decide;
 #[cfg(target_os = "linux")]
 use crate::compress::decide::Decision;
 #[cfg(target_os = "linux")]
 use crate::compress::f2fs_backend::F2FS_BACKEND;
-use crate::compress::fskind::{self, Kind};
 use crate::compress::rewrite;
 #[cfg(target_os = "windows")]
 use crate::compress::windows;
+use crate::core::fs::kind::{self, Kind};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 
@@ -50,8 +51,8 @@ use std::path::Path;
 /// section 2.4) — the mechanism is filesystem-independent, only the
 /// detection routes to it. Linux-only in v1: both routes are Linux
 /// mechanisms (the btrfs ioctl; FICLONE + renameat2), and off Linux
-/// `detect` answers only `Kind::Other`, which the orchestrator skips
-/// before any backend is chosen (os-port spec §1, §8).
+/// `detect` answers `Ok(None)` for everything it cannot name, which the
+/// orchestrator skips before any backend is chosen (os-port spec §1, §8).
 #[cfg(target_os = "linux")]
 struct SwapRewriteBackend;
 
@@ -151,8 +152,8 @@ fn parent_dir_of(path: &std::path::Path) -> std::path::PathBuf {
 /// exhaustiveness). Windows has only the NTFS route (spec §4.1, the
 /// LZNT1 ioctl; Task 4 adds the WOF algorithms behind the same
 /// backend); macOS routes APFS to the decmpfs backend (wave 2, spec
-/// §4.2) — every other name stays `Kind::Other`, which the orchestrator
-/// skips before choosing a backend.
+/// §4.2) — every other name is `None` from `detect`, which the
+/// orchestrator skips before choosing a backend.
 fn backend_for(kind: Kind) -> &'static dyn Backend {
     core::cfg_select! {
         target_os = "linux" => {
@@ -164,25 +165,28 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
                 Kind::F2fs => &F2FS_BACKEND,
                 Kind::Zfs | Kind::Bcachefs => &SwapRewriteBackend,
                 // Linux ntfs3: the flag-setting copy-swap route (Task 5).
-                // `detect` never routes Other here; the orchestrator skips
-                // it before choosing a backend.
+                // `detect` never routes an unknown fs here; the
+                // orchestrator skips it before choosing a backend.
                 Kind::Ntfs => &NtfsSwapBackend,
                 // APFS detection never fires on Linux (the magic table has
                 // no APFS entry) — the arm exists for exhaustiveness.
-                Kind::Apfs | Kind::Other => &SwapRewriteBackend,
+                Kind::Apfs => &SwapRewriteBackend,
             }
         }
         target_os = "windows" => {
             match kind {
                 Kind::Ntfs => &windows::NTFS_BACKEND,
-                Kind::Other => unreachable!("the orchestrator skips Kind::Other before backend_for"),
+                // No Kind::Other anymore: detect answers None for an
+                // unknown fs, which the orchestrator skips before a
+                // backend is chosen. The remaining kinds have no route
+                // on Windows.
                 _ => unreachable!("no route for {kind:?} on Windows"),
             }
         }
         target_os = "macos" => {
             match kind {
                 Kind::Apfs => &crate::compress::macos_backend::MACOS_BACKEND,
-                _ => unreachable!("the orchestrator skips Kind::Other before backend_for"),
+                _ => unreachable!("no route for {kind:?} on macOS"),
             }
         }
         _ => {
@@ -297,9 +301,10 @@ fn algo_rejection(kind: Kind, algo: &Algo, level: Option<i8>) -> Option<(&'stati
                 ))
             }
         }
-        // btrfs accepts only the mount-option algorithms; the NTFS names
-        // have no btrfs route at all.
-        Kind::Btrfs if !matches!(algo, Algo::Zstd | Algo::Zlib | Algo::Lzo) => {
+        // btrfs accepts only the mount-option algorithms (the table lives
+        // in Algo::btrfs_compress_type, algo.rs); the NTFS names have no
+        // btrfs route at all.
+        Kind::Btrfs if algo.btrfs_compress_type().is_none() => {
             let reason = rejected_reason("btrfs", algo);
             Some((
                 reason,
@@ -309,9 +314,10 @@ fn algo_rejection(kind: Kind, algo: &Algo, level: Option<i8>) -> Option<(&'stati
                 },
             ))
         }
-        // f2fs accepts only its own mount-option algorithms; everything
-        // else has no per-file knob on it (spec §2).
-        Kind::F2fs if !matches!(algo, Algo::Lz4 | Algo::Zstd | Algo::Lzo) => {
+        // f2fs accepts only its own mount-option algorithms (the table
+        // lives in Algo::f2fs_algorithm_id, algo.rs); everything else has
+        // no per-file knob on it (spec §2).
+        Kind::F2fs if algo.f2fs_algorithm_id().is_none() => {
             let reason = rejected_reason("f2fs", algo);
             Some((
                 reason,
@@ -321,14 +327,13 @@ fn algo_rejection(kind: Kind, algo: &Algo, level: Option<i8>) -> Option<(&'stati
                 },
             ))
         }
-        // macOS (wave 2, spec §4.2): the decmpfs route speaks exactly
-        // lzfse and zlib — and zlib takes no level here (libcompression
-        // has no level knob; Ruling R1 rejects zlib-with-level at
-        // routing, standard LevelNotAllowed-style key).
+        // macOS (wave 2, spec §4.2): the decmpfs route speaks exactly the
+        // algorithms with a decmpfs type (the table lives in
+        // Algo::decmpfs_type, algo.rs) — and zlib takes no level here
+        // (libcompression has no level knob; Ruling R1 rejects
+        // zlib-with-level at routing, standard LevelNotAllowed-style key).
         #[cfg(target_os = "macos")]
-        Kind::Apfs if algo == &Algo::Lzfse && level.is_none() => None,
-        #[cfg(target_os = "macos")]
-        Kind::Apfs if algo == &Algo::Zlib && level.is_none() => None,
+        Kind::Apfs if algo.decmpfs_type().is_some() && level.is_none() => None,
         #[cfg(target_os = "macos")]
         Kind::Apfs => {
             let reason = rejected_reason("macos", algo);
@@ -340,12 +345,12 @@ fn algo_rejection(kind: Kind, algo: &Algo, level: Option<i8>) -> Option<(&'stati
                 },
             ))
         }
-        // APFS never reaches here off macOS (detect answers Other there),
+        // APFS never reaches here off macOS (detect answers None there),
         // so the arm above is the only Apfs route.
         #[cfg(not(target_os = "macos"))]
-        Kind::Apfs | Kind::Btrfs | Kind::Other | Kind::F2fs => None,
+        Kind::Apfs | Kind::Btrfs | Kind::F2fs => None,
         #[cfg(target_os = "macos")]
-        Kind::Btrfs | Kind::Other | Kind::F2fs => None,
+        Kind::Btrfs | Kind::F2fs => None,
     }
 }
 
@@ -398,16 +403,16 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         );
         return skip("own-temporary");
     }
-    let kind = match fskind::detect(&entry.path) {
-        Ok(kind) => kind,
+    // None from detect is an unknown filesystem, not an error: skip it
+    // like every other unsupported filesystem.
+    let kind = match kind::detect(&entry.path) {
+        Ok(Some(kind)) => kind,
+        Ok(None) => return skip("unsupported-fs"),
         Err(e) => {
             tracing::warn!(path = %entry.path.display(), error = %e, "cannot detect the filesystem");
             return skip("io-error");
         }
     };
-    if kind == Kind::Other {
-        return skip("unsupported-fs");
-    }
     // NTFS carries two mutually exclusive mechanisms (spec §2 fact 1):
     // no default — an explicit --algo is the routing decision.
     if kind == Kind::Ntfs && cfg.algo.is_none() {
@@ -858,7 +863,7 @@ mod tests {
 
     use crate::core::walk::build_globset;
 
-    use crate::compress::cli::Algo;
+    use crate::compress::algo::Algo;
 
     /// Directory for temporary files. Defaults to the current one (the
     /// repository lives on btrfs); overridden via an environment variable
@@ -1321,7 +1326,7 @@ mod tests {
             other => panic!("bcachefs must reject --algo, got {other:?}"),
         }
         assert!(algo_rejection(Kind::Btrfs, &Algo::Zstd, None).is_none());
-        assert!(algo_rejection(Kind::Other, &Algo::Zstd, None).is_none());
+        assert!(algo_rejection(Kind::F2fs, &Algo::Zstd, None).is_none());
     }
 
     #[test]

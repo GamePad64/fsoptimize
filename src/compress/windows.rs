@@ -78,37 +78,9 @@
 
 use std::io;
 
+use crate::compress::algo::Algo;
 use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind};
-use crate::compress::cli::Algo;
 use crate::compress::decide::{self, Decision};
-
-/// The WOF algorithm ids the pure mapping below needs — mirrored locally
-/// because fs-core's `os::windows` module (where the re-exported
-/// windows-sys constants live) is compiled on Windows only, while this
-/// module and its tests build everywhere. The const-assert block pins the
-/// mirrors to fs-core's constants on Windows, so the two cannot drift
-/// apart: if a windows-sys upgrade or an fs-core edit moves a value, the
-/// Windows build stops here (the asserts compare REAL distinct constants
-/// — the mirror against the fs-core re-export — not a constant against
-/// itself).
-///
-/// Values per winioctl.h as verified live on Windows: the FILE provider's
-/// algorithm numbering is XPRESS4K=0, LZX=1, XPRESS8K=2, XPRESS16K=3
-/// (`FILE_PROVIDER_COMPRESSION_*`).
-const WOF_ALGO_XPRESS4K: u32 = 0;
-const WOF_ALGO_XPRESS8K: u32 = 2;
-const WOF_ALGO_XPRESS16K: u32 = 3;
-const WOF_ALGO_LZX: u32 = 1;
-
-#[cfg(target_os = "windows")]
-const _: () = {
-    assert!(WOF_ALGO_XPRESS4K == crate::core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS4K);
-    assert!(WOF_ALGO_XPRESS8K == crate::core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS8K);
-    assert!(
-        WOF_ALGO_XPRESS16K == crate::core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS16K
-    );
-    assert!(WOF_ALGO_LZX == crate::core::fs::os::windows::FILE_PROVIDER_COMPRESSION_LZX);
-};
 
 /// The pure idempotency verdict: does the `FILE_ATTRIBUTE_COMPRESSED`
 /// attribute alone settle this file? True → already compressed (skip
@@ -122,15 +94,12 @@ fn lznt1_verdict(attr_has_compressed: bool) -> bool {
 /// The `--algo` → WOF algorithm-identifier mapping (spec §4.2): the four
 /// XPRESS/LZX names map to their `FILE_PROVIDER_COMPRESSION_*` ids;
 /// everything else (lznt1 has its own ioctl; zstd/zlib/lzo are not NTFS
-/// names at all) is `None`. Pure function: unit-tested on every platform.
+/// names at all) is `None`. The table lives in [`Algo::
+/// wof_provider_algorithm`] (algo.rs — the single place for per-platform
+/// algorithm parameters); this thin alias keeps the module's call sites
+/// and tests reading naturally.
 fn wof_algo(algo: Algo) -> Option<u32> {
-    match algo {
-        Algo::Xpress4k => Some(WOF_ALGO_XPRESS4K),
-        Algo::Xpress8k => Some(WOF_ALGO_XPRESS8K),
-        Algo::Xpress16k => Some(WOF_ALGO_XPRESS16K),
-        Algo::Lzx => Some(WOF_ALGO_LZX),
-        Algo::Lznt1 | Algo::Zstd | Algo::Zlib | Algo::Lzo | Algo::Lz4 | Algo::Lzfse => None,
-    }
+    algo.wof_provider_algorithm()
 }
 
 /// The backend for NTFS on Windows: one ioctl per file —
@@ -401,10 +370,22 @@ mod tests {
 
     #[test]
     fn wof_algorithm_mapping() {
-        assert_eq!(wof_algo(Algo::Xpress4k), Some(WOF_ALGO_XPRESS4K));
-        assert_eq!(wof_algo(Algo::Xpress8k), Some(WOF_ALGO_XPRESS8K));
-        assert_eq!(wof_algo(Algo::Xpress16k), Some(WOF_ALGO_XPRESS16K));
-        assert_eq!(wof_algo(Algo::Lzx), Some(WOF_ALGO_LZX));
+        assert_eq!(
+            wof_algo(Algo::Xpress4k),
+            Some(crate::compress::algo::WOF_ALGO_XPRESS4K)
+        );
+        assert_eq!(
+            wof_algo(Algo::Xpress8k),
+            Some(crate::compress::algo::WOF_ALGO_XPRESS8K)
+        );
+        assert_eq!(
+            wof_algo(Algo::Xpress16k),
+            Some(crate::compress::algo::WOF_ALGO_XPRESS16K)
+        );
+        assert_eq!(
+            wof_algo(Algo::Lzx),
+            Some(crate::compress::algo::WOF_ALGO_LZX)
+        );
         assert_eq!(wof_algo(Algo::Lznt1), None);
         assert_eq!(wof_algo(Algo::Zstd), None);
         assert_eq!(wof_algo(Algo::Zlib), None);

@@ -9,10 +9,11 @@
 //! orchestrator reports every file as an `unsupported-fs` skip — loudly,
 //! never as a silent success. macOS is wave 2.
 
+pub mod algo;
 pub mod backend;
 #[cfg(target_os = "linux")]
 pub mod btrfs;
-pub mod cli;
+pub mod config;
 pub mod decide;
 #[cfg(target_os = "linux")]
 pub mod f2fs;
@@ -20,7 +21,6 @@ pub mod f2fs;
 pub mod f2fs_backend;
 #[cfg(target_os = "linux")]
 pub mod ffi;
-pub mod fskind;
 #[cfg(any(target_os = "macos", test))]
 pub mod macos_backend;
 #[cfg(any(target_os = "macos", test))]

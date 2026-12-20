@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 pub mod cursor;
 pub mod fake;
+pub mod kind;
 pub mod os;
 pub mod probe;
 

@@ -12,7 +12,7 @@ use std::os::unix::fs::MetadataExt;
 
 use crate::core::fs::Extent;
 
-use crate::compress::cli::Algo;
+use crate::compress::algo::Algo;
 
 /// Why a file was left alone. The report counts skips by reason (spec
 /// section 5); file-level errors travel as `Err`, not as `Skipped`.

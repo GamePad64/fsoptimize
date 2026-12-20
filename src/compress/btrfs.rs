@@ -9,8 +9,8 @@ use std::os::unix::fs::MetadataExt;
 use crate::core::fs::os::linux::ffi as core_ffi;
 use rustix::io::Errno;
 
+use crate::compress::algo::Algo;
 use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind};
-use crate::compress::cli::Algo;
 use crate::compress::decide::{self, Decision};
 use crate::compress::ffi;
 
@@ -29,25 +29,14 @@ fn compress_args(algo: Option<(Algo, Option<i8>)>) -> io::Result<(u64, u32)> {
     let Some((kind, level)) = algo else {
         return Ok((0, 0));
     };
-    let kind_byte: u8 = match kind {
-        Algo::Zstd => ffi::BTRFS_COMPRESS_ZSTD,
-        Algo::Zlib => ffi::BTRFS_COMPRESS_ZLIB,
-        Algo::Lzo => ffi::BTRFS_COMPRESS_LZO,
-        // NTFS-only algorithms never reach this backend: routing rejects
-        // them on btrfs before any per-file work starts.
-        Algo::Lznt1
-        | Algo::Xpress4k
-        | Algo::Xpress8k
-        | Algo::Xpress16k
-        | Algo::Lzx
-        | Algo::Lz4
-        | Algo::Lzfse => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("algorithm {} is not supported on btrfs", kind.name()),
-            ));
-        }
-    };
+    // NTFS-only algorithms never reach this backend: routing rejects
+    // them on btrfs before any per-file work starts.
+    let kind_byte: u8 = kind.btrfs_compress_type().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("algorithm {} is not supported on btrfs", kind.name()),
+        )
+    })?;
     match level {
         None => Ok((ffi::BTRFS_DEFRAG_RANGE_COMPRESS, u32::from(kind_byte))),
         // The CLI parse rejects a level on lzo; a programmatically built
@@ -123,7 +112,7 @@ mod tests {
     use crate::core::fs::os::linux::LinuxBackend;
     use crate::core::fs::{Extent, ExtentFlags, FsBackend};
 
-    use crate::compress::fskind::{self, Kind};
+    use crate::core::fs::kind::{self, Kind};
 
     fn test_dir() -> PathBuf {
         std::env::var_os("FSCOMPRESS_TEST_DIR")
@@ -301,8 +290,8 @@ mod tests {
         }
         let dir = tempfile::tempdir_in(test_dir()).unwrap();
         assert_eq!(
-            fskind::detect(dir.path()).unwrap(),
-            Kind::Btrfs,
+            kind::detect(dir.path()).unwrap(),
+            Some(Kind::Btrfs),
             "the test dir must be on btrfs"
         );
 

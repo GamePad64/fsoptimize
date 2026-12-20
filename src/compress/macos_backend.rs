@@ -24,13 +24,13 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
+use crate::compress::algo::Algo;
 use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
-use crate::compress::cli::Algo;
 use crate::compress::decide::{self, Decision};
 #[cfg(target_os = "macos")]
 use crate::compress::macos_compress::{
-    CMP_LZFSE_RESOURCE_FORK, CMP_ZLIB_XATTR, COMPRESSION_LZFSE, COMPRESSION_ZLIB,
-    build_decmpfs_xattr, build_resource_fork, encode_buffer, parse_resource_fork,
+    COMPRESSION_LZFSE, COMPRESSION_ZLIB, build_decmpfs_xattr, build_resource_fork, encode_buffer,
+    parse_resource_fork,
 };
 use crate::compress::macos_compress::{DECMPFS_HEADER_SIZE, MAX_DECMPFS_XATTR_SIZE};
 
@@ -251,11 +251,11 @@ fn commit_staged(
         // Metadata first, so our own xattrs land after the copy and are
         // never clobbered by it.
         copy_metadata(&ctx.path, &temp_path)?;
-        // The decmpfs head: type 3 (ZLIB inline) or 12 (LZFSE fork).
-        let ty = match (algo, route) {
-            (Algo::Zlib, Route::Inline) => CMP_ZLIB_XATTR,
-            _ => CMP_LZFSE_RESOURCE_FORK,
-        };
+        // The decmpfs head: type 3 (ZLIB inline) or 12 (LZFSE fork). The
+        // (algo → type) table lives in Algo::decmpfs_type (algo.rs).
+        let ty = algo
+            .decmpfs_type()
+            .expect("algo_rejection admitted a non-decmpfs algorithm");
         let head = build_decmpfs_xattr(ty, original.len() as u64);
         // Inline route: the compressed payload lives in the SAME xattr,
         // directly after the 16-byte head (afsctool.c). Fork route: head

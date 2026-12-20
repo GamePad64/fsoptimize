@@ -327,8 +327,8 @@ impl RealDriver {
 /// The compress phase's configuration, mapped one to one from fsoptimize's
 /// flags. Split from the driver so the report renderer can borrow it for
 /// fscompress's own renderer (the compressed-vs-rewritten verb).
-pub fn compress_config(cfg: &Config) -> anyhow::Result<crate::compress::cli::Config> {
-    Ok(crate::compress::cli::Config {
+pub fn compress_config(cfg: &Config) -> anyhow::Result<crate::compress::config::Config> {
+    Ok(crate::compress::config::Config {
         paths: cfg.paths.clone(),
         // Under a dry run this phase is never reached; the flag is
         // delegated anyway (see the driver).

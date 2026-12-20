@@ -5,7 +5,7 @@
 //! pieces together, and maps the outcome to an exit code.
 
 pub mod cache;
-pub mod cli;
+pub mod config;
 pub mod probe;
 pub mod process;
 pub mod punch;

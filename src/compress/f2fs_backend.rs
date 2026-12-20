@@ -30,9 +30,9 @@ use std::sync::{Mutex, OnceLock};
 
 use rustix::io::Errno;
 
-use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
 #[cfg(test)]
-use crate::compress::cli::Algo;
+use crate::compress::algo::Algo;
+use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
 use crate::compress::decide::{self, Decision};
 use crate::compress::f2fs;
 use crate::core::fs::os::linux::ffi as core_ffi;

@@ -1,4 +1,6 @@
-//! Filesystem kind of a path: the backend route (spec section 3).
+//! Filesystem kind of a path: the backend route (spec section 3). No
+//! catch-all: an unknown filesystem answers `None` from [`detect`], which
+//! the orchestrator turns into the per-file `unsupported-fs` skip.
 // Platform arms and Linux-only routes are kept pub as the module API surface;
 // the Windows build does not construct them.
 #![allow(dead_code)]
@@ -27,7 +29,8 @@ const F2FS_SUPER_MAGIC: i64 = 0xF2F5_2010;
 #[cfg(target_os = "linux")]
 const NTFS3_MAGIC: i64 = 0x7366746e;
 
-/// The filesystems fscompress can rewrite, and the catch-all.
+/// The filesystems fscompress can rewrite. Every variant has a route;
+/// there is no `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Btrfs,
@@ -38,22 +41,23 @@ pub enum Kind {
     /// APFS — the macOS decmpfs route (wave 2). Detected on macOS by
     /// `statfs(2)` `f_fstypename` (case-insensitive: the kernel returns
     /// lowercase "apfs" on macOS 27.2 — live-verified via the E2E run,
-    /// where the exact-case "APFS" match classified every volume Other).
+    /// where an exact-case "APFS" match would have classified every
+    /// volume as unknown).
     Apfs,
-    Other,
 }
 
 impl Kind {
-    /// Maps a `statfs(2)` `f_type` magic to a Kind.
+    /// Maps a `statfs(2)` `f_type` magic to a Kind; unknown magics answer
+    /// `None`.
     #[cfg(target_os = "linux")]
-    fn from_magic(magic: i64) -> Self {
+    fn from_magic(magic: i64) -> Option<Self> {
         match magic {
-            BTRFS_SUPER_MAGIC => Self::Btrfs,
-            ZFS_SUPER_MAGIC => Self::Zfs,
-            BCACHEFS_SUPER_MAGIC => Self::Bcachefs,
-            F2FS_SUPER_MAGIC => Self::F2fs,
-            NTFS3_MAGIC => Self::Ntfs,
-            _ => Self::Other,
+            BTRFS_SUPER_MAGIC => Some(Self::Btrfs),
+            ZFS_SUPER_MAGIC => Some(Self::Zfs),
+            BCACHEFS_SUPER_MAGIC => Some(Self::Bcachefs),
+            F2FS_SUPER_MAGIC => Some(Self::F2fs),
+            NTFS3_MAGIC => Some(Self::Ntfs),
+            _ => None,
         }
     }
 
@@ -67,7 +71,7 @@ impl Kind {
             Self::Ntfs => "no size delta available on ntfs3",
             Self::F2fs => "blocks held; space visible after F2FS_IOC_RELEASE_COMPRESS_BLOCKS",
             Self::Apfs => "no size delta available on APFS",
-            _ => "no size delta available",
+            Self::Btrfs | Self::Zfs | Self::Bcachefs => "no size delta available",
         }
     }
 }
@@ -75,23 +79,23 @@ impl Kind {
 /// Detects the filesystem `path` lives on: one `statfs(2)`, whose `f_type`
 /// magic routes the file to its backend. Bind mounts of several filesystems
 /// under one path tree each get their own stat, so a path routes by the
-/// mount it actually lives on. Unknown magics are [`Kind::Other`] — the
+/// mount it actually lives on. Unknown magics answer `Ok(None)` — the
 /// caller skips them like every other unsupported filesystem; a failing
 /// stat (missing path, EACCES) is an `Err` and a per-file skip for the
 /// orchestrator.
 #[cfg(target_os = "linux")]
-pub fn detect(path: &Path) -> io::Result<Kind> {
+pub fn detect(path: &Path) -> io::Result<Option<Kind>> {
     let fs = statfs(path)?;
     Ok(Kind::from_magic(fs.f_type as i64))
 }
 
 /// Off Linux, macOS routes APFS (the `f_fstypename` name check, spec
-/// §4.2): every other name answers [`Kind::Other`], which the orchestrator
+/// §4.2): every other name answers `Ok(None)`, which the orchestrator
 /// turns into the per-file `unsupported-fs` skip. Windows
 /// detects NTFS by name (spec §3); ReFS, exFAT and FAT answer their own
-/// names and stay [`Kind::Other`] -> `unsupported-fs`.
+/// names and stay `None` -> `unsupported-fs`.
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub fn detect(path: &Path) -> io::Result<Kind> {
+pub fn detect(path: &Path) -> io::Result<Option<Kind>> {
     Ok(from_type_name(&crate::core::fs::os::macos::fs_type_name(
         path,
     )?))
@@ -101,29 +105,29 @@ pub fn detect(path: &Path) -> io::Result<Kind> {
 /// APFS and NTFS are matched case-insensitively because both names are
 /// the kernel's own string, not an API contract — Darwin reports
 /// lowercase "apfs" (E2E-live-verified on macOS 27.2, where an
-/// exact-case "APFS" match classified every real APFS volume Other).
-/// Dead on a plain Linux build (both detect arms cfg'd out there), so
-/// the gate keeps `cargo check` warning-clean.
+/// exact-case "APFS" match would have classified every real APFS volume
+/// as unknown). Dead on a plain Linux build (both detect arms cfg'd out
+/// there), so the gate keeps `cargo check` warning-clean.
 #[cfg(any(
     not(any(target_os = "linux", target_os = "windows")),
     target_os = "windows",
     test
 ))]
-fn from_type_name(name: &str) -> Kind {
+fn from_type_name(name: &str) -> Option<Kind> {
     if name.eq_ignore_ascii_case("apfs") {
-        Kind::Apfs
+        Some(Kind::Apfs)
     } else if name.eq_ignore_ascii_case("ntfs") {
-        Kind::Ntfs
+        Some(Kind::Ntfs)
     } else {
-        Kind::Other
+        None
     }
 }
 
 #[cfg(target_os = "windows")]
-pub fn detect(path: &Path) -> io::Result<Kind> {
+pub fn detect(path: &Path) -> io::Result<Option<Kind>> {
     // Empirical name check first; the per-volume capability probe runs
     // later, on the scratch file (Task 4). "NTFS" only: ReFS, exFAT, FAT
-    // answer their own names and stay Other -> unsupported-fs.
+    // answer their own names and stay None -> unsupported-fs.
     Ok(from_type_name(&crate::core::fs::os::windows::fs_type_name(
         path,
     )?))
@@ -167,20 +171,20 @@ mod tests {
     #[test]
     fn apfs_matches_case_insensitively() {
         // The live finding: Darwin's f_fstypename returns lowercase.
-        assert_eq!(from_type_name("apfs"), Kind::Apfs);
-        assert_eq!(from_type_name("APFS"), Kind::Apfs);
-        assert_eq!(from_type_name("Apfs"), Kind::Apfs);
-        assert_eq!(from_type_name("hfs"), Kind::Other);
-        assert_eq!(from_type_name("exfat"), Kind::Other);
-        assert_eq!(from_type_name(""), Kind::Other);
+        assert_eq!(from_type_name("apfs"), Some(Kind::Apfs));
+        assert_eq!(from_type_name("APFS"), Some(Kind::Apfs));
+        assert_eq!(from_type_name("Apfs"), Some(Kind::Apfs));
+        assert_eq!(from_type_name("hfs"), None);
+        assert_eq!(from_type_name("exfat"), None);
+        assert_eq!(from_type_name(""), None);
     }
 
     #[test]
     fn ntfs_matches_case_insensitively() {
-        assert_eq!(from_type_name("NTFS"), Kind::Ntfs);
-        assert_eq!(from_type_name("ntfs"), Kind::Ntfs);
-        assert_eq!(from_type_name("refs"), Kind::Other);
-        assert_eq!(from_type_name("fat32"), Kind::Other);
+        assert_eq!(from_type_name("NTFS"), Some(Kind::Ntfs));
+        assert_eq!(from_type_name("ntfs"), Some(Kind::Ntfs));
+        assert_eq!(from_type_name("refs"), None);
+        assert_eq!(from_type_name("fat32"), None);
     }
 
     #[cfg(target_os = "macos")]
@@ -194,7 +198,7 @@ mod tests {
         // detect: this is the check the exact-case bug slipped past.
         assert_eq!(
             detect(&dir).unwrap(),
-            Kind::Apfs,
+            Some(Kind::Apfs),
             "f_fstypename must route to Apfs"
         );
     }
@@ -202,12 +206,12 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn magics_route_to_kinds() {
-        assert_eq!(Kind::from_magic(0x9123_683E), Kind::Btrfs);
-        assert_eq!(Kind::from_magic(0x2FC1_2FC1), Kind::Zfs);
-        assert_eq!(Kind::from_magic(0xCA45_1A4E), Kind::Bcachefs);
-        // ext4's magic, and no magic at all.
-        assert_eq!(Kind::from_magic(0xEF53), Kind::Other);
-        assert_eq!(Kind::from_magic(0), Kind::Other);
+        assert_eq!(Kind::from_magic(0x9123_683E), Some(Kind::Btrfs));
+        assert_eq!(Kind::from_magic(0x2FC1_2FC1), Some(Kind::Zfs));
+        assert_eq!(Kind::from_magic(0xCA45_1A4E), Some(Kind::Bcachefs));
+        // ext4's magic, and no magic at all: unknown, not Other.
+        assert_eq!(Kind::from_magic(0xEF53), None);
+        assert_eq!(Kind::from_magic(0), None);
     }
 
     #[test]
@@ -215,15 +219,15 @@ mod tests {
     fn ntfs3_magic_maps_to_ntfs() {
         // Live-verified: stat -f on a mounted ntfs3 volume prints 0x7366746e
         // (ASCII "ntfs"). 0x5346544E is the old read-only ntfs driver.
-        assert_eq!(Kind::from_magic(0x7366746e), Kind::Ntfs);
-        assert_eq!(Kind::from_magic(0x5346544e), Kind::Other);
+        assert_eq!(Kind::from_magic(0x7366746e), Some(Kind::Ntfs));
+        assert_eq!(Kind::from_magic(0x5346544e), None);
     }
 
     #[test]
     #[cfg(target_os = "linux")]
     fn f2fs_magic_maps_to_f2fs() {
         // uapi/linux/magic.h: F2FS_SUPER_MAGIC 0xF2F52010.
-        assert_eq!(Kind::from_magic(0xF2F5_2010), Kind::F2fs);
+        assert_eq!(Kind::from_magic(0xF2F5_2010), Some(Kind::F2fs));
     }
 
     #[test]
@@ -233,13 +237,13 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir_in(test_dir()).unwrap();
-        assert_eq!(detect(dir.path()).unwrap(), Kind::Btrfs);
+        assert_eq!(detect(dir.path()).unwrap(), Some(Kind::Btrfs));
     }
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn proc_paths_are_other() {
+    fn proc_paths_are_unknown() {
         // procfs is a filesystem, just not one of ours.
-        assert_eq!(detect(Path::new("/proc")).unwrap(), Kind::Other);
+        assert_eq!(detect(Path::new("/proc")).unwrap(), None);
     }
 }
