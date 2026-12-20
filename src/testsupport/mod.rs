@@ -91,9 +91,15 @@ fn root_cmd() -> Option<&'static str> {
 }
 
 fn sh(root: &str, script: &str) -> bool {
-    Command::new("sh")
+    let mut parts = root.split_whitespace();
+    let Some(program) = parts.next() else {
+        return false;
+    };
+    Command::new(program)
+        .args(parts)
+        .arg("sh")
         .arg("-c")
-        .arg(format!("{root} sh -c {}", shell_quote(script)))
+        .arg(script)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -165,12 +171,15 @@ pub fn volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<T
         mnt = mount_point(fs)?.display(),
         opts = mount_opts.map(|o| format!("-o {o}")).unwrap_or_default(),
     );
-    // root may be "sudo -n" (two words): compose through an outer shell
-    // instead of Command::new(root) which would drop the "-n".
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(format!("{root} sh -c {}", shell_quote(&inner)))
-        .output()?;
+    // root may be "sudo -n" (two words): split into program + args and
+    // run the inner script via `sh -c` directly — no outer shell, so
+    // $(...) and $L expand as root, and no quoting nests.
+    let mut parts = root.split_whitespace();
+    let program = parts.next().ok_or_else(|| io::Error::other("empty root helper"))?;
+    let mut cmd = Command::new(program);
+    cmd.args(parts);
+    cmd.arg("sh").arg("-c").arg(&inner);
+    let out = cmd.output()?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&image);
         return Err(io::Error::other(format!(
