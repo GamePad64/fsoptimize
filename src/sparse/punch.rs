@@ -26,77 +26,66 @@ use std::os::fd::AsRawFd;
 /// file's size and every byte outside the range stay as they were. The
 /// callers own two invariants from the design (spec §2.2): the range is
 /// block-aligned, and only all-zero runs are ever punched.
-#[cfg(target_os = "linux")]
 pub fn punch_range<F: AsFd>(file: &F, offset: u64, len: u64) -> io::Result<()> {
-    use rustix::fs::{fallocate, FallocateFlags};
+    core::cfg_select! {
+        target_os = "linux" => {
+            #[cfg(target_os = "linux")]
+            use rustix::fs::{fallocate, FallocateFlags};
 
-    fallocate(
-        file,
-        FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
-        offset,
-        len,
-    )
-    .map_err(io::Error::from)
-}
+            fallocate(
+                file,
+                FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+                offset,
+                len,
+            )
+            .map_err(io::Error::from)
+        }
+        target_os = "macos" => {
+            // The macOS flags are not in the vendored libc (`fpunchhole_t` is);
+            // values from the macOS SDK's <sys/fcntl.h> as documented by fcntl(2)
+            // ("F_PUNCHHOLE ... fp_flags: FP_PUNCHHOLE — deallocate the range;
+            // FP_KEEP_SIZE — do not truncate when the hole reaches EOF"). Without
+            // FP_PUNCHHOLE the call is a no-op probe of the filesystem; we always
+            // punch for real.
+            const FP_PUNCHHOLE: libc::c_uint = 0x01;
+            const FP_KEEP_SIZE: libc::c_uint = 0x02;
 
-// The macOS flags are not in the vendored libc (`fpunchhole_t` is);
-// values from the macOS SDK's <sys/fcntl.h> as documented by fcntl(2)
-// ("F_PUNCHHOLE ... fp_flags: FP_PUNCHHOLE — deallocate the range;
-// FP_KEEP_SIZE — do not truncate when the hole reaches EOF"). Without
-// FP_PUNCHHOLE the call is a no-op probe of the filesystem; we always
-// punch for real.
-#[cfg(target_os = "macos")]
-const FP_PUNCHHOLE: libc::c_uint = 0x01;
-#[cfg(target_os = "macos")]
-const FP_KEEP_SIZE: libc::c_uint = 0x02;
+            // macOS: one `fcntl(fd, F_PUNCHHOLE, &fpunchhole_t)` — the F_PUNCHHOLE
+            // | FP_KEEP_SIZE pair's answer to Linux's punch-hole fallocate (spec
+            // §3.1). APFS and HFS+ service it; filesystems without punch support
+            // answer `EOPNOTSUPP`, which std decodes to `ErrorKind::Unsupported` —
+            // exactly what the probe classifies as "no punch here".
+            let fp = libc::fpunchhole_t {
+                fp_flags: FP_PUNCHHOLE | FP_KEEP_SIZE,
+                reserved: 0,
+                fp_offset: offset as libc::off_t,
+                fp_length: len as libc::off_t,
+            };
+            let r = unsafe { libc::fcntl(file.as_fd().as_raw_fd(), libc::F_PUNCHHOLE, &fp) };
+            if r < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+        _ => {
+            // Windows (os-port task 3): mark sparse, then deallocate — spec §3.2's
+            // documented order. `FSCTL_SET_SPARSE` rides along with every call: it is
+            // an idempotent metadata flip (no I/O), the punch calls are already
+            // batched per file, and the plan's "once per file" mark is not worth a
+            // once-per-handle cache — Windows recycles HANDLE values, so a cached
+            // "already sparse" could skip the mark for a *different* file, and
+            // `FSCTL_SET_ZERO_DATA` on a non-sparse file writes and allocates real
+            // zeros (see the backend's module notes): the one failure mode that
+            // turns a punch into a lie about released bytes.
+            //
+            // Any other target: a loud refusal, never a fake punch.
+            use crate::core::fs::os::windows;
 
-/// macOS: one `fcntl(fd, F_PUNCHHOLE, &fpunchhole_t)` — the F_PUNCHHOLE
-/// | FP_KEEP_SIZE pair's answer to Linux's punch-hole fallocate (spec
-/// §3.1). APFS and HFS+ service it; filesystems without punch support
-/// answer `EOPNOTSUPP`, which std decodes to `ErrorKind::Unsupported` —
-/// exactly what the probe classifies as "no punch here".
-#[cfg(target_os = "macos")]
-pub fn punch_range<F: AsFd>(file: &F, offset: u64, len: u64) -> io::Result<()> {
-    let fp = libc::fpunchhole_t {
-        fp_flags: FP_PUNCHHOLE | FP_KEEP_SIZE,
-        reserved: 0,
-        fp_offset: offset as libc::off_t,
-        fp_length: len as libc::off_t,
-    };
-    let r = unsafe { libc::fcntl(file.as_fd().as_raw_fd(), libc::F_PUNCHHOLE, &fp) };
-    if r < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+            windows::set_sparse(file)?;
+            windows::zero_data(file, offset, len)
+        }
     }
-}
-
-/// Windows (os-port task 3): mark sparse, then deallocate — spec §3.2's
-/// documented order. `FSCTL_SET_SPARSE` rides along with every call: it is
-/// an idempotent metadata flip (no I/O), the punch calls are already
-/// batched per file, and the plan's "once per file" mark is not worth a
-/// once-per-handle cache — Windows recycles HANDLE values, so a cached
-/// "already sparse" could skip the mark for a *different* file, and
-/// `FSCTL_SET_ZERO_DATA` on a non-sparse file writes and allocates real
-/// zeros (see the backend's module notes): the one failure mode that
-/// turns a punch into a lie about released bytes. A concrete `&File`, not
-/// the Unix arm's generic `AsFd`: the fs-core primitives are handle-based
-/// and `File` is all the pipeline ever holds.
-#[cfg(target_os = "windows")]
-pub fn punch_range(file: &std::fs::File, offset: u64, len: u64) -> io::Result<()> {
-    use crate::core::fs::os::windows;
-
-    windows::set_sparse(file)?;
-    windows::zero_data(file, offset, len)
-}
-
-/// Any other target: a loud refusal, never a fake punch.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub fn punch_range<F>(_file: &F, _offset: u64, _len: u64) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "hole punching is not implemented on this platform",
-    ))
 }
 
 // Live-fallocate tests: they exist to prove a real punch on a real
