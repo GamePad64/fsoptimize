@@ -29,6 +29,22 @@ approximated.
 | fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite), NTFS (ntfs3 ≥ 6.15, `--algo lznt1` via copy-swap), f2fs (`--algo lz4\|zstd\|lzo`; user-mode ioctl or fs-mode copy-swap; `--release-blocks` for real savings — write-locks until RESERVE) | APFS: `--algo lzfse\|zlib` via decmpfs (undocumented Apple format, see KNOWN-ISSUES) | NTFS: `--algo lznt1` (`FSCTL_SET_COMPRESSION`, in-place) or `--algo xpress4k\|xpress8k\|xpress16k\|lzx` (WOF, `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses); ReFS/exFAT/FAT skipped loudly |
 | fsoptimize | all three phases | all three phases; dedup is whole-file clones, compress is decmpfs | sparse phase only; the dedup phase follows the ReFS rule below |
 
+**Sparse and compression compete, not overlap.** On zero runs, compression
+wins or ties (a zero cluster collapses to metadata; a punch frees it 1:1) —
+so on compressible files the sparse phase's share of the savings is small.
+Sparse earns its keep where compression does not apply at all:
+incompressible data (encrypted blobs, media, dumps) still frees 1:1 when its
+zero regions are punched — immediately, with zero transcoding cost, and the
+file keeps fast random writes (compressed files degrade on write: ntfs3 pays
+for compressed writeback, f2fs blocks writes entirely after
+RELEASE_COMPRESS_BLOCKS). And on filesystems with no compression mechanism
+(ext4, XFS), fsparse is the only space phase that exists. The canonical
+order — sparse, then compress, then dedup — reflects this: punch what
+transcoding would have to copy anyway, compress what remains compressible,
+share what is left. Live numbers from this repo's verification runs:
+NTFS LZNT1 took 2 MiB of `A` to 128 KiB (16:1); a zero run of any size frees
+exactly its size to a punch.
+
 **fsdedup on Windows needs ReFS.** Block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`)
 is a ReFS feature — Windows Server 2016 or later, or a Dev Drive on Windows 11.
 The startup capability probe tries one real clone on a scratch file; a volume
