@@ -1,4 +1,5 @@
 pub mod config;
+pub mod macos;
 pub mod index;
 pub mod match_sql;
 pub mod pipeline;

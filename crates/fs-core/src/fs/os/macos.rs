@@ -118,28 +118,39 @@ impl FsBackend for MacosBackend {
     }
 }
 
-/// `fcntl(F_CLONEFILE)` = 120: pin the xnu value locally, like
-/// `F_PUNCHHOLE` above — the vendored libc `unix/bsd/apple` does not carry
-/// it. Cited: XNU `bsd/sys/fcntl.h` (`#define F_CLONEFILE 120`).
-pub const F_CLONEFILE: libc::c_int = 120;
-const _: () = assert!(F_CLONEFILE == 120);
-
-/// Whole-file clone: APFS copies `src`'s content into the already-open
-/// `dst` with copy-on-write sharing — no data is read or written, and the
-/// two files share extents until either diverges. Errors propagate raw
-/// (EXDEV across volumes, EEXIST/EALREADY conflicts, EOPNOTSUPP
-/// elsewhere) — callers classify, the same contract as the Linux
-/// range-dedup ioctls.
+/// Whole-file clone onto a fresh path: APFS copies `src`'s content (and
+/// metadata) to `dst` with copy-on-write sharing — no data is read or
+/// written, and the two files share extents until either diverges.
+/// `dst` must not exist (EEXIST otherwise): the caller races its
+/// temporaries with `create_new` semantics exactly as the clone race
+/// demands. Errors propagate raw (EXDEV across volumes, EEXIST,
+/// EOPNOTSUPP elsewhere) — callers classify, the same contract as the
+/// Linux range-dedup ioctls.
+///
+/// The primitive is the `clonefile(2)` syscall (macOS 10.12+,
+/// `sys/clonefile.h`), not an fcntl command: no `F_CLONEFILE` exists in
+/// xnu's `bsd/sys/fcntl.h`, and an fd-based `fcntl(dst, 120, src)` probe
+/// on real APFS answers ENOTTY — the wave-1 draft pinned a command number
+/// that the kernel never implemented. Paths, not fds: `clonefile(2)`
+/// takes them, and the caller needs the fresh-inode temp-swap protocol
+/// anyway (a clone into an existing fd's file would inherit its inode).
 ///
 /// This is the primitive behind the wave-2 fsdedup macOS whole-file mode
 /// (identical files → clone into a temp sibling + rename swap), replacing
 /// the `Unsupported` stub the v1 backend returns from `dedup`.
-pub fn clone_file(src: &File, dst: &File) -> io::Result<()> {
-    // SAFETY: both fds are valid while the Files live; the fcntl(2)
-    // F_CLONEFILE form takes exactly one argument, the source fd
-    // (`fcntl(dst_fd, F_CLONEFILE, src_fd)` — macOS fcntl(2) man page).
-    let r = unsafe { libc::fcntl(dst.as_raw_fd(), F_CLONEFILE, src.as_raw_fd()) };
-    if r < 0 {
+pub fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: both pointers are valid NUL-terminated C strings for the
+    // call's duration (`CString` owns them); `clonefile(2)` takes the
+    // source path, destination path, and flags (0 — no COPYFILE_* option:
+    // the default clones data and metadata).
+    let csrc = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "src path contains NUL"))?;
+    let cdst = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dst path contains NUL"))?;
+    let r = unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) };
+    if r != 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())

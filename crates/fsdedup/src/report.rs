@@ -57,6 +57,9 @@ pub struct Stats {
     /// matched, the content was not re-read, the committed anchors were
     /// kept. The report line lands in Task 9.
     pub warm_skipped: AtomicU64,
+    /// Files deduplicated as whole-file clones (the macOS backend); a
+    /// subset of `dedups`, reported on its own line when nonzero.
+    pub whole_file_dedups: AtomicU64,
     skips: Mutex<BTreeMap<SkipReason, u64>>,
 }
 
@@ -145,6 +148,14 @@ impl Stats {
             if dry_run { "would dedup:" } else { "deduped:" },
             self.dedups.load(Relaxed)
         );
+        let whole = self.whole_file_dedups.load(Relaxed);
+        if whole > 0 {
+            let _ = writeln!(
+                s,
+                "files deduplicated (whole-file clones): {}",
+                whole
+            );
+        }
         let _ = writeln!(
             s,
             "{:<17} {}",

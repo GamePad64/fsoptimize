@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 
+#[cfg(not(target_os = "macos"))]
 use fs_core::fs::os::PlatformBackend;
 use fs_core::walk::{self, WalkParams, WalkStream};
 
@@ -212,6 +213,16 @@ impl PhaseDriver for RealDriver {
         fscompress_run::run_with_progress(&compress_cfg, ctx.cfg.no_progress, &ctx.stop)
     }
 
+    // macOS has no FIDEDUPERANGE surface: the whole-file clonefile mode
+    // replaces the block conveyor there (fsdedup::macos module docs).
+    // Linux keeps the conveyor untouched — one cfg per backend, both
+    // methods share the signature.
+    #[cfg(target_os = "macos")]
+    fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
+        self.run_dedup_whole_file(ctx)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
         let cfg = ctx.cfg;
         let dedup_cfg = fsdedup::config::Config {
@@ -277,6 +288,37 @@ impl PhaseDriver for RealDriver {
         // The walk's own errors ride along: unreadable directories are
         // the phase's skips-under-strict, not its failure.
         let walk_errors = stream.stats().errors;
+        Ok(DedupReport { stats, walk_errors })
+    }
+}
+
+/// The macOS-only helper lives in its own inherent impl: a trait impl may
+/// carry only trait items, and this method is not part of `PhaseDriver`.
+#[cfg(target_os = "macos")]
+impl RealDriver {
+    /// The macOS dedup phase: fsdedup's whole-file clonefile backend over
+    /// the same walk parameters the conveyor would use. No hashfile:
+    /// whole-file hashing is cheap enough not to need anchor memory, and
+    /// the anchor schema is a block-conveyor concept (fsdedup::macos
+    /// module docs).
+    fn run_dedup_whole_file(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
+        let cfg = ctx.cfg;
+        let mac_cfg = fsdedup::macos::Config {
+            roots: cfg.paths.clone(),
+            dry_run: cfg.dry_run,
+            excludes: cfg.excludes.clone(),
+            one_file_system: cfg.one_file_system,
+            min_size: cfg.min_match,
+            jobs: cfg.jobs,
+        };
+        let stats = DedupStats::new();
+        let walk_errors = fsdedup::macos::run(
+            &mac_cfg,
+            &stats,
+            &ctx.stop,
+            // One-tap adapter, same shape as the conveyor's sink.
+            &DedupSink(ctx.dedup_progress),
+        )?;
         Ok(DedupReport { stats, walk_errors })
     }
 }
