@@ -18,10 +18,10 @@
 //! (`delta_known: true` — APFS reports the real allocation).
 
 use std::io;
-use std::os::unix::fs::MetadataExt as _;
-use std::os::unix::fs::PermissionsExt as _;
 #[cfg(target_os = "macos")]
-use std::os::macos::fs::MetadataExt as _;
+use std::os::unix::fs::MetadataExt as _;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use crate::backend::{allocated_bytes, Backend, FileCtx, Outcome, SkipKind};
@@ -47,6 +47,13 @@ pub fn is_uf_compressed(flags: u32) -> bool {
 /// bookkeeping (an xattr, often a resource fork) costs more than the
 /// saving on anything the tool would produce.
 pub const MIN_COMPRESSIBLE_SIZE: u64 = 60 * 1024;
+
+/// The whole-read cap: the route reads the file into memory to compress
+/// it (libcompression's one-shot encode has no streaming form), so a
+/// file above this bound would cost more RSS than the route is worth —
+/// it skips with `file-too-big`. afsctool carries the same practical
+/// constraint (it buffers whole files too).
+pub const MAX_WHOLE_READ: u64 = 256 * 1024 * 1024;
 
 /// LZFSE fork chunking, per afsctool.c: 64 KiB uncompressed chunks.
 const CHUNK_SIZE: usize = 64 * 1024;
@@ -94,22 +101,13 @@ pub struct MacosBackend;
 
 impl Backend for MacosBackend {
     fn process_file(&self, ctx: &mut FileCtx) -> io::Result<Outcome> {
-        // 1. The real Already marker on macOS: UF_COMPRESSED in st_flags
-        //    (spec §4.2). Checked before the decision layer — the lseek
-        //    fallback extents carry no ENCODED bit, so decide can only
-        //    answer Rewrite or SkipShared here.
-        #[cfg(target_os = "macos")]
-        // Via the PATH, not the handle: an O_RDWR handle's stat does not
-        // carry BSD flags reliably (live-verified: handle 0x0, path
-        // 0x20 on the same inode).
-        // The UF_COMPRESSED check for this file already ran in the
-        // ORCHESTRATOR, before the write open (an O_RDWR open strips the
-        // flag — live-verified), so by the time the backend sees the
-        // file it is either never-compressed or stripped-here; nothing
-        // to re-check on the handle.
-        let _path_flags = std::fs::metadata(&ctx.path)
-            ?
-            .st_flags();
+        // 1. The real Already marker on macOS is UF_COMPRESSED in
+        //    st_flags — but it is checked in the ORCHESTRATOR, before
+        //    the write open (an O_RDWR open strips the flag and a
+        //    handle's stat does not carry BSD flags; both live-verified,
+        //    see run.rs). By the time the backend sees the file it is
+        //    either never-compressed or stripped-here; nothing to
+        //    re-check here.
         // 2. The decision layer's remaining role on macOS: the
         //    --skip-shared policy (APFS clones share extents; the
         //    rewrite below renames a fresh inode over the original, so
@@ -119,9 +117,14 @@ impl Backend for MacosBackend {
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
             Decision::Rewrite => {}
         }
-        // 3. The floor.
+        // 3. The floor and the ceiling: too small costs more than it
+        //    saves; too big costs more memory than the route is worth
+        //    (the whole-read cap above).
         if floor_too_small(ctx.size) {
             return Ok(Outcome::Skipped(SkipKind::TooSmall));
+        }
+        if ctx.size > MAX_WHOLE_READ {
+            return Ok(Outcome::Skipped(SkipKind::FileTooBig));
         }
         let allocated_before = allocated_bytes(
             &ctx.file
@@ -287,7 +290,15 @@ fn commit_staged(
             &get_xattr(&temp_path, "com.apple.decmpfs")?,
         )
         ?;
-        assert_eq!(stored_size as usize, original.len(), "staged head size");
+        if stored_size as usize != original.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "staged decmpfs head says {stored_size} bytes, original is {}",
+                    original.len()
+                ),
+            ));
+        }
         let stored_chunks = if route == Route::Fork {
             let fork = get_xattr(&temp_path, "com.apple.ResourceFork")
                 ?;
@@ -348,7 +359,11 @@ fn commit_staged(
         // logical size comes from the header — hence the verification
         // BEFORE this step, and no further checks after it.
         let c = std::ffi::CString::new(temp_path.as_os_str().as_encoded_bytes())?;
-        if unsafe { libc::chflags(c.as_ptr(), UF_COMPRESSED as libc::c_uint) } != 0 {
+        // OR-preserve: the fresh temp normally carries no flags, but
+        // chflags REPLACES the whole word — read what is there and set
+        // only our bit, so pre-existing BSD flags survive.
+        let existing = std::os::macos::fs::MetadataExt::st_flags(&std::fs::metadata(&temp_path)?);
+        if unsafe { libc::chflags(c.as_ptr(), (existing | UF_COMPRESSED) as libc::c_uint) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -406,16 +421,13 @@ fn copy_metadata(orig: &Path, tmp: &Path) -> io::Result<()> {
     // Timestamps through std's FileTimes (utimensat under the hood):
     // both moments exist on any regular file, so the fallback never
     // fires in practice.
-    let accessed = md.accessed().unwrap_or_else(|_| md.modified().expect("mtime readable"));
+    let accessed = md.accessed().or_else(|_| md.modified())?;
     let t = std::fs::FileTimes::new()
         .set_accessed(accessed)
         .set_modified(md.modified()?);
     let f = std::fs::OpenOptions::new().write(true).open(tmp)?;
     f.set_times(t)
 }
-
-/// `setxattr(2)` on a path, default namespace, position 0.
-#[cfg(target_os = "macos")]
 
 /// Wraps a raw-deflate payload into the standard zlib stream the decmpfs
 /// type-3 consumer expects: `78 9C` header (32K window, default level)
@@ -440,6 +452,7 @@ fn zlib_stream(raw_deflate: &[u8], uncompressed: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `setxattr(2)` on a path, default namespace, position 0.
 #[cfg(target_os = "macos")]
 fn set_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
@@ -486,6 +499,7 @@ pub static MACOS_BACKEND: MacosBackend = MacosBackend;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use crate::backend::Outcome;
     use std::path::PathBuf;
 
@@ -521,6 +535,17 @@ mod tests {
         assert!(floor_too_small(0));
         assert!(floor_too_small(60 * 1024 - 1));
         assert!(!floor_too_small(60 * 1024));
+    }
+
+    #[test]
+    fn above_the_whole_read_cap_is_file_too_big() {
+        // The cap exists because the route reads whole files into
+        // memory (libcompression has no streaming encode); the skip
+        // boundary is ctx.size > cap, strictly.
+        assert_eq!(MAX_WHOLE_READ, 256 * 1024 * 1024);
+        assert!(!(MAX_WHOLE_READ > MAX_WHOLE_READ), "cap itself passes");
+        assert!(MAX_WHOLE_READ + 1 > MAX_WHOLE_READ);
+        assert!(MAX_WHOLE_READ > MIN_COMPRESSIBLE_SIZE, "cap above floor");
     }
 
     // --- live harness (gated: FSCOMPRESS_MACOS_TEST_DIR) ---

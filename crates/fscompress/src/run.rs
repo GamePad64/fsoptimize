@@ -465,11 +465,15 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         }
     }
 
-    // The macOS Already marker must be read BEFORE the write open: an
-    // O_RDWR open on a UF_COMPRESSED inode strips the flag (the kernel
-    // hands back the plain inode — live-verified), so a handle-based
-    // check afterwards would never fire and the file would be
-    // re-compressed every run.
+    // The macOS Already marker (UF_COMPRESSED in st_flags) must be read
+    // BEFORE the write open — and via the PATH, not a handle: an O_RDWR
+    // open on a UF_COMPRESSED inode strips the flag (the kernel hands
+    // back the plain inode — live-verified), and a handle's stat does
+    // not carry BSD flags at all (handle 0x0 while the path read 0x20,
+    // live-verified). A check after the open would never fire and the
+    // file would be re-compressed every run. This is the ONLY
+    // UF_COMPRESSED check: the backend cannot re-check, the flag is
+    // gone by the time it runs.
     #[cfg(target_os = "macos")]
     if kind == Kind::Apfs {
         use std::os::macos::fs::MetadataExt as _;
@@ -555,6 +559,7 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         Ok(Outcome::Skipped(SkipKind::TooSmall)) => skip("too-small"),
         Ok(Outcome::Skipped(SkipKind::CompressionGrew)) => skip("compression-grew"),
         Ok(Outcome::Skipped(SkipKind::TooLargeForInline)) => skip("too-large-for-inline"),
+        Ok(Outcome::Skipped(SkipKind::FileTooBig)) => skip("file-too-big"),
         // These two are produced by the orchestrator's own early skips,
         // never by a backend; the arms exist for exhaustiveness.
         Ok(Outcome::Skipped(SkipKind::OwnTemporary)) => skip("own-temporary"),
