@@ -27,12 +27,12 @@ jobs:
           # Windows
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: windows-latest
+          - os: windows-11-arm
             target: aarch64-pc-windows-msvc
           # macOS
-          - os: macos-13 # last Intel runner
+          - os: macos-26-intel
             target: x86_64-apple-darwin
-          - os: macos-latest # arm64
+          - os: macos-26
             target: aarch64-apple-darwin
 
     runs-on: ${{ matrix.os }}
