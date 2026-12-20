@@ -81,6 +81,8 @@ pub enum Algo {
     Xpress8k,
     Xpress16k,
     Lzx,
+    /// LZFSE via libcompression — the macOS decmpfs fork route (no level).
+    Lzfse,
 }
 
 impl Algo {
@@ -96,13 +98,14 @@ impl Algo {
             Algo::Xpress8k => "xpress8k",
             Algo::Xpress16k => "xpress16k",
             Algo::Lzx => "lzx",
+            Algo::Lzfse => "lzfse",
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AlgoError {
-    #[error("unknown algorithm {0:?}; expected zstd, zlib, lzo, lz4, lznt1, xpress4k, xpress8k, xpress16k or lzx")]
+    #[error("unknown algorithm {0:?}; expected zstd, zlib, lzo, lz4, lznt1, xpress4k, xpress8k, xpress16k, lzx or lzfse")]
     Unknown(String),
     #[error("{algo} takes no level; use --algo {algo}")]
     LevelNotAllowed { algo: String },
@@ -136,6 +139,7 @@ pub fn parse_algo(s: &str) -> Result<(Algo, Option<i8>), AlgoError> {
         "xpress8k" => (Algo::Xpress8k, None),
         "xpress16k" => (Algo::Xpress16k, None),
         "lzx" => (Algo::Lzx, None),
+        "lzfse" => (Algo::Lzfse, None),
         _ => return Err(AlgoError::Unknown(name.to_owned())),
     };
     match (level, range) {
@@ -344,6 +348,7 @@ mod tests {
             ("xpress8k", Algo::Xpress8k),
             ("xpress16k", Algo::Xpress16k),
             ("lzx", Algo::Lzx),
+            ("lzfse", Algo::Lzfse),
         ] {
             let (algo, level) = parse_algo(s).unwrap_or_else(|e| panic!("{s}: {e}"));
             assert_eq!(algo, want);
@@ -353,7 +358,7 @@ mod tests {
 
     #[test]
     fn ntfs_algorithms_reject_levels() {
-        for s in ["lznt1:9", "xpress8k:3", "lzx:1"] {
+        for s in ["lznt1:9", "xpress8k:3", "lzx:1", "lzfse:1"] {
             assert!(
                 matches!(parse_algo(s), Err(AlgoError::LevelNotAllowed { .. })),
                 "{s} must be rejected as level-taking"
@@ -373,6 +378,7 @@ mod tests {
             (Algo::Zlib, "zlib"),
             (Algo::Lzo, "lzo"),
             (Algo::Lz4, "lz4"),
+            (Algo::Lzfse, "lzfse"),
         ] {
             assert_eq!(algo.name(), name);
         }

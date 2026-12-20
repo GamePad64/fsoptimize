@@ -32,6 +32,9 @@ pub enum Kind {
     Bcachefs,
     Ntfs,
     F2fs,
+    /// APFS — the macOS decmpfs route (wave 2). Detected on macOS by
+    /// `statfs(2)` `f_fstypename == "APFS"`.
+    Apfs,
     Other,
 }
 
@@ -58,6 +61,7 @@ impl Kind {
         match self {
             Self::Ntfs => "no size delta available on ntfs3",
             Self::F2fs => "blocks held; space visible after F2FS_IOC_RELEASE_COMPRESS_BLOCKS",
+            Self::Apfs => "no size delta available on APFS",
             _ => "no size delta available",
         }
     }
@@ -76,16 +80,18 @@ pub fn detect(path: &Path) -> io::Result<Kind> {
     Ok(Kind::from_magic(fs.f_type as i64))
 }
 
-/// Off Linux, macOS still has no compression backend in v1 (os-port spec
-/// §1, §8): every filesystem answers [`Kind::Other`], which the
-/// orchestrator turns into the per-file `unsupported-fs` skip. Windows
+/// Off Linux, macOS routes APFS (the `f_fstypename` name check, spec
+/// §4.2): every other name answers [`Kind::Other`], which the orchestrator
+/// turns into the per-file `unsupported-fs` skip. Windows
 /// detects NTFS by name (spec §3); ReFS, exFAT and FAT answer their own
 /// names and stay [`Kind::Other`] -> `unsupported-fs`.
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub fn detect(_path: &Path) -> io::Result<Kind> {
-    Ok(Kind::Other)
+pub fn detect(path: &Path) -> io::Result<Kind> {
+    match fs_core::fs::os::macos::fs_type_name(path)?.as_str() {
+        "APFS" => Ok(Kind::Apfs),
+        _ => Ok(Kind::Other),
+    }
 }
-
 #[cfg(target_os = "windows")]
 pub fn detect(path: &Path) -> io::Result<Kind> {
     // Empirical name check first; the per-volume capability probe runs

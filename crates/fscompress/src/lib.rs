@@ -27,5 +27,7 @@ pub mod rewrite;
 pub mod run;
 #[cfg(any(target_os = "macos", test))]
 pub mod macos_compress;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos_backend;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows;

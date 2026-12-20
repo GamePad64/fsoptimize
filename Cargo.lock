@@ -383,6 +383,7 @@ dependencies = [
  "fs-core",
  "globset",
  "indicatif",
+ "libc",
  "rayon",
  "rustix",
  "tempfile",

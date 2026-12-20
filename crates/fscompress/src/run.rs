@@ -154,7 +154,9 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
         // `detect` never routes Other here; the orchestrator skips it
         // before choosing a backend.
         Kind::Ntfs => &NtfsSwapBackend,
-        Kind::Other => &SwapRewriteBackend,
+        // APFS detection never fires on Linux (the magic table has no
+        // APFS entry) — the arm exists for exhaustiveness.
+        Kind::Apfs | Kind::Other => &SwapRewriteBackend,
     }
 }
 
@@ -172,10 +174,18 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
     }
 }
 
-/// Neither Linux nor Windows: no compression backend exists in v1
-/// (os-port spec §1, §8) — `detect` answers only `Kind::Other`, which the
+/// Neither Linux nor Windows: macOS routes APFS to the decmpfs backend
+/// (wave 2, spec §4.2); every other name stays `Kind::Other`, which the
 /// orchestrator skips before choosing a backend.
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+fn backend_for(kind: Kind) -> &'static dyn Backend {
+    match kind {
+        Kind::Apfs => &crate::macos_backend::MACOS_BACKEND,
+        _ => unreachable!("the orchestrator skips Kind::Other before backend_for"),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn backend_for(_kind: Kind) -> &'static dyn Backend {
     unreachable!("no fscompress backend exists on this platform in v1")
 }
@@ -193,7 +203,7 @@ static REJECTION_REASONS: OnceLock<HashMap<(&'static str, &'static str), &'stati
 pub(crate) fn rejected_reason(template: &'static str, algo: &Algo) -> &'static str {
     let table = REJECTION_REASONS.get_or_init(|| {
         let mut m = HashMap::new();
-        let templates: [(&'static str, fn(&str) -> String); 5] = [
+        let templates: [(&'static str, fn(&str) -> String); 6] = [
             ("zfs", |n| {
                 format!("algo-rejected-zfs-{n} (remedy: zfs set compression=<algo> <dataset>)")
             }),
@@ -213,8 +223,11 @@ pub(crate) fn rejected_reason(template: &'static str, algo: &Algo) -> &'static s
                     "algo-rejected-f2fs-{n} (remedy: remount with compress_algorithm=<algo> and compress_mode=user)"
                 )
             }),
+            ("macos", |n| {
+                format!("algo-rejected-macos-{n} (remedy: --algo lzfse|zlib)")
+            }),
         ];
-        let names: [&'static str; 9] = [
+        let names: [&'static str; 10] = [
             "zstd",
             "zlib",
             "lzo",
@@ -224,6 +237,7 @@ pub(crate) fn rejected_reason(template: &'static str, algo: &Algo) -> &'static s
             "xpress8k",
             "xpress16k",
             "lzx",
+            "lzfse",
         ];
         for (tpl, fmt) in templates {
             for name in names {
@@ -243,7 +257,8 @@ pub(crate) fn rejected_reason(template: &'static str, algo: &Algo) -> &'static s
 /// the remedy) and the skip kind. `None` means the filesystem accepts
 /// this `--algo` (or is skipped as unsupported before this check can
 /// matter).
-fn algo_rejection(kind: Kind, algo: &Algo) -> Option<(&'static str, SkipKind)> {
+fn algo_rejection(kind: Kind, algo: &Algo, level: Option<i8>) -> Option<(&'static str, SkipKind)> {
+    let _ = level;
     match kind {
         Kind::Zfs => Some((
             rejected_reason("zfs", algo),
@@ -304,6 +319,30 @@ fn algo_rejection(kind: Kind, algo: &Algo) -> Option<(&'static str, SkipKind)> {
                 },
             ))
         }
+        // macOS (wave 2, spec §4.2): the decmpfs route speaks exactly
+        // lzfse and zlib — and zlib takes no level here (libcompression
+        // has no level knob; Ruling R1 rejects zlib-with-level at
+        // routing, standard LevelNotAllowed-style key).
+        #[cfg(target_os = "macos")]
+        Kind::Apfs if algo == &Algo::Lzfse && level.is_none() => None,
+        #[cfg(target_os = "macos")]
+        Kind::Apfs if algo == &Algo::Zlib && level.is_none() => None,
+        #[cfg(target_os = "macos")]
+        Kind::Apfs => {
+            let reason = rejected_reason("macos", algo);
+            Some((
+                reason,
+                SkipKind::AlgoRejected {
+                    reason,
+                    remedy: "--algo lzfse|zlib",
+                },
+            ))
+        }
+        // APFS never reaches here off macOS (detect answers Other there),
+        // so the arm above is the only Apfs route.
+        #[cfg(not(target_os = "macos"))]
+        Kind::Apfs | Kind::Btrfs | Kind::Other | Kind::F2fs => None,
+        #[cfg(target_os = "macos")]
         Kind::Btrfs | Kind::Other | Kind::F2fs => None,
     }
 }
@@ -386,6 +425,15 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         );
         return skip("algo-required-f2fs");
     }
+    // The macOS decmpfs route has no default algorithm either (spec
+    // §4.2): --algo lzfse|zlib is the routing decision.
+    if kind == Kind::Apfs && cfg.algo.is_none() {
+        tracing::warn!(
+            path = %entry.path.display(),
+            "APFS transparent compression needs an explicit --algo (lzfse or zlib)"
+        );
+        return skip("algo-required-macos");
+    }
     // --release-blocks is an f2fs-only mechanism (spec §5a): the release
     // ioctl exists nowhere else, so refuse the file naming the scope.
     if cfg.release_blocks && kind != Kind::F2fs {
@@ -399,8 +447,8 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
     // Spec section 2.2: --algo has no per-file knob outside btrfs; refuse
     // the file naming the property command to run instead. The help text
     // promises exactly this.
-    if let Some((algo, _level)) = cfg.algo {
-        if let Some((reason, skip_kind)) = algo_rejection(kind, &algo) {
+    if let Some((algo, level)) = cfg.algo {
+        if let Some((reason, skip_kind)) = algo_rejection(kind, &algo, level) {
             if let SkipKind::AlgoRejected { remedy, .. } = &skip_kind {
                 tracing::warn!(
                     path = %entry.path.display(),
@@ -414,6 +462,22 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
                 reason,
                 shared_bytes,
             };
+        }
+    }
+
+    // The macOS Already marker must be read BEFORE the write open: an
+    // O_RDWR open on a UF_COMPRESSED inode strips the flag (the kernel
+    // hands back the plain inode — live-verified), so a handle-based
+    // check afterwards would never fire and the file would be
+    // re-compressed every run.
+    #[cfg(target_os = "macos")]
+    if kind == Kind::Apfs {
+        use std::os::macos::fs::MetadataExt as _;
+        if std::fs::metadata(&entry.path)
+            .map(|md| md.st_flags() & crate::macos_backend::UF_COMPRESSED != 0)
+            .unwrap_or(false)
+        {
+            return Counted::Already;
         }
     }
 
@@ -488,6 +552,9 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         },
         Ok(Outcome::Skipped(SkipKind::CompressionUnsupported)) => skip("compression-unsupported"),
         Ok(Outcome::Skipped(SkipKind::NoReflink)) => skip("no-reflink"),
+        Ok(Outcome::Skipped(SkipKind::TooSmall)) => skip("too-small"),
+        Ok(Outcome::Skipped(SkipKind::CompressionGrew)) => skip("compression-grew"),
+        Ok(Outcome::Skipped(SkipKind::TooLargeForInline)) => skip("too-large-for-inline"),
         // These two are produced by the orchestrator's own early skips,
         // never by a backend; the arms exist for exhaustiveness.
         Ok(Outcome::Skipped(SkipKind::OwnTemporary)) => skip("own-temporary"),
@@ -1224,7 +1291,7 @@ mod tests {
 
     #[test]
     fn algo_rejection_names_the_remedy_off_btrfs() {
-        match algo_rejection(Kind::Zfs, &Algo::Zstd) {
+        match algo_rejection(Kind::Zfs, &Algo::Zstd, None) {
             Some((reason, SkipKind::AlgoRejected { remedy, .. })) => {
                 assert!(reason.starts_with("algo-rejected-zfs"), "{reason}");
                 assert!(
@@ -1234,33 +1301,33 @@ mod tests {
             }
             other => panic!("zfs must reject --algo, got {other:?}"),
         }
-        match algo_rejection(Kind::Bcachefs, &Algo::Zstd) {
+        match algo_rejection(Kind::Bcachefs, &Algo::Zstd, None) {
             Some((reason, SkipKind::AlgoRejected { remedy, .. })) => {
                 assert!(reason.starts_with("algo-rejected-bcachefs"), "{reason}");
                 assert!(remedy.contains("bcachefs set-fs-option"), "{remedy}");
             }
             other => panic!("bcachefs must reject --algo, got {other:?}"),
         }
-        assert!(algo_rejection(Kind::Btrfs, &Algo::Zstd).is_none());
-        assert!(algo_rejection(Kind::Other, &Algo::Zstd).is_none());
+        assert!(algo_rejection(Kind::Btrfs, &Algo::Zstd, None).is_none());
+        assert!(algo_rejection(Kind::Other, &Algo::Zstd, None).is_none());
     }
 
     #[test]
     fn f2fs_rejects_non_native_algorithms_with_remedy() {
-        assert!(algo_rejection(Kind::F2fs, &Algo::Lznt1).is_some());
-        assert!(algo_rejection(Kind::F2fs, &Algo::Xpress8k).is_some());
+        assert!(algo_rejection(Kind::F2fs, &Algo::Lznt1, None).is_some());
+        assert!(algo_rejection(Kind::F2fs, &Algo::Xpress8k, None).is_some());
         let (reason, SkipKind::AlgoRejected { remedy, .. }) =
-            algo_rejection(Kind::F2fs, &Algo::Xpress4k).unwrap()
+            algo_rejection(Kind::F2fs, &Algo::Xpress4k, None).unwrap()
         else {
             panic!("must be AlgoRejected");
         };
         assert!(reason.contains("algo-rejected-f2fs-xpress4k"), "{reason}");
         assert!(remedy.contains("compress_algorithm"), "{remedy}");
-        assert!(algo_rejection(Kind::F2fs, &Algo::Lz4).is_none());
-        assert!(algo_rejection(Kind::F2fs, &Algo::Zstd).is_none());
-        assert!(algo_rejection(Kind::F2fs, &Algo::Lzo).is_none());
+        assert!(algo_rejection(Kind::F2fs, &Algo::Lz4, None).is_none());
+        assert!(algo_rejection(Kind::F2fs, &Algo::Zstd, None).is_none());
+        assert!(algo_rejection(Kind::F2fs, &Algo::Lzo, None).is_none());
         // NTFS-native algos still rejected on f2fs; f2fs algos still rejected on NTFS.
-        assert!(algo_rejection(Kind::Ntfs, &Algo::Lz4).is_some());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Lz4, None).is_some());
     }
 
     #[test]
@@ -1270,14 +1337,14 @@ mod tests {
         // itself must reject every named algo on the wrong platform —
         // off Windows, the WOF algorithms have no NTFS route.
         assert!(
-            algo_rejection(Kind::Ntfs, &Algo::Xpress8k).is_some(),
+            algo_rejection(Kind::Ntfs, &Algo::Xpress8k, None).is_some(),
             "WOF has no Linux route"
         );
-        assert!(algo_rejection(Kind::Ntfs, &Algo::Lzx).is_some());
-        assert!(algo_rejection(Kind::Ntfs, &Algo::Zstd).is_some());
-        assert!(algo_rejection(Kind::Ntfs, &Algo::Lznt1).is_none());
-        assert!(algo_rejection(Kind::Zfs, &Algo::Lznt1).is_some());
-        assert!(algo_rejection(Kind::Btrfs, &Algo::Lznt1).is_some());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Lzx, None).is_some());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Zstd, None).is_some());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Lznt1, None).is_none());
+        assert!(algo_rejection(Kind::Zfs, &Algo::Lznt1, None).is_some());
+        assert!(algo_rejection(Kind::Btrfs, &Algo::Lznt1, None).is_some());
     }
 
     #[test]
@@ -1286,16 +1353,41 @@ mod tests {
         // Spec §3: xpress4k|xpress8k|xpress16k|lzx compress through WOF
         // on Windows; lznt1 needs no rejection either. Nothing NTFS names
         // is rejected at routing on Windows.
-        assert!(algo_rejection(Kind::Ntfs, &Algo::Xpress4k).is_none());
-        assert!(algo_rejection(Kind::Ntfs, &Algo::Xpress8k).is_none());
-        assert!(algo_rejection(Kind::Ntfs, &Algo::Xpress16k).is_none());
-        assert!(algo_rejection(Kind::Ntfs, &Algo::Lzx).is_none());
-        assert!(algo_rejection(Kind::Ntfs, &Algo::Lznt1).is_none());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Xpress4k, None).is_none());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Xpress8k, None).is_none());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Xpress16k, None).is_none());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Lzx, None).is_none());
+        assert!(algo_rejection(Kind::Ntfs, &Algo::Lznt1, None).is_none());
     }
 
     #[test]
     fn zfs_bcachefs_reject_ntfs_algorithms_with_remedy() {
-        let (reason, _) = algo_rejection(Kind::Zfs, &Algo::Xpress4k).unwrap();
+        let (reason, _) = algo_rejection(Kind::Zfs, &Algo::Xpress4k, None).unwrap();
         assert!(reason.contains("xpress4k"), "{reason}");
+    }
+
+    // --- macOS routing (wave 2, spec §4.2) ---
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn apfs_accepts_only_lzfse_and_zlib_without_level() {
+        assert!(algo_rejection(Kind::Apfs, &Algo::Lzfse, None).is_none());
+        assert!(algo_rejection(Kind::Apfs, &Algo::Zlib, None).is_none());
+        // Levels are refused on the macOS route (Ruling R1).
+        assert!(algo_rejection(Kind::Apfs, &Algo::Zlib, Some(9)).is_some());
+        assert!(algo_rejection(Kind::Apfs, &Algo::Lzfse, Some(1)).is_some());
+        // Everything else: rejected, naming the remedy.
+        for algo in [Algo::Zstd, Algo::Lzo, Algo::Lz4, Algo::Lznt1, Algo::Xpress8k, Algo::Lzx] {
+            let (reason, SkipKind::AlgoRejected { remedy, .. }) =
+                algo_rejection(Kind::Apfs, &algo, None).unwrap()
+            else {
+                panic!("must be AlgoRejected for {algo:?}");
+            };
+            assert!(
+                reason.starts_with("algo-rejected-macos-"),
+                "{reason}"
+            );
+            assert!(remedy.contains("--algo lzfse|zlib"), "{remedy}");
+        }
     }
 }

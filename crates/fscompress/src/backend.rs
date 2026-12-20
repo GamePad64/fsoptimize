@@ -40,6 +40,19 @@ pub enum SkipKind {
         reason: &'static str,
         remedy: &'static str,
     },
+    /// The file is smaller than the route's floor: the decmpfs
+    /// bookkeeping (an xattr, often a resource fork) costs more than the
+    /// compression can save there (macOS route, 60 KiB floor).
+    TooSmall,
+    /// Compression produced a payload at least as large as the input
+    /// (libcompression answers 0 on "would have grown"): nothing to
+    /// store. The temporary is deleted and the file untouched.
+    CompressionGrew,
+    /// `--algo zlib` on the macOS route compressed a file whose payload
+    /// cannot fit the inline decmpfs xattr (3786 bytes) — zlib is
+    /// inline-only, so the file skips and the remedy names `--algo
+    /// lzfse` (the fork route).
+    TooLargeForInline,
 }
 
 /// Per-file result — one report counter each (spec section 5).

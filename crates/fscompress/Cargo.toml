@@ -24,5 +24,11 @@ xattr = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 tempfile = "3"
 
+# The macOS decmpfs route: setxattr/getxattr and UF_COMPRESSED via
+# std::os::macos::fs::MetadataExt; libc supplies the raw xattr syscalls
+# (fs-core already carries the same target-gated dependency).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"

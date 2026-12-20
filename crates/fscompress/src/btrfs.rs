@@ -35,7 +35,7 @@ fn compress_args(algo: Option<(Algo, Option<i8>)>) -> io::Result<(u64, u32)> {
         Algo::Lzo => ffi::BTRFS_COMPRESS_LZO,
         // NTFS-only algorithms never reach this backend: routing rejects
         // them on btrfs before any per-file work starts.
-        Algo::Lznt1 | Algo::Xpress4k | Algo::Xpress8k | Algo::Xpress16k | Algo::Lzx | Algo::Lz4 => {
+        Algo::Lznt1 | Algo::Xpress4k | Algo::Xpress8k | Algo::Xpress16k | Algo::Lzx | Algo::Lz4 | Algo::Lzfse => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("algorithm {} is not supported on btrfs", kind.name()),
