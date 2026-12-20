@@ -91,13 +91,17 @@ fn root_cmd() -> Option<&'static str> {
 }
 
 fn sh(root: &str, script: &str) -> bool {
-    Command::new(root.split_whitespace().next().unwrap_or("sudo"))
-        .arg("sh")
+    Command::new("sh")
         .arg("-c")
-        .arg(script)
+        .arg(format!("{root} sh -c {}", shell_quote(script)))
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// POSIX single-quote escaping: close-quote, an escaped quote, reopen.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn linux_umount(mount: &Path) -> bool {
@@ -161,10 +165,11 @@ pub fn volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<T
         mnt = mount_point(fs)?.display(),
         opts = mount_opts.map(|o| format!("-o {o}")).unwrap_or_default(),
     );
-    let out = Command::new(root)
-        .arg("sh")
+    // root may be "sudo -n" (two words): compose through an outer shell
+    // instead of Command::new(root) which would drop the "-n".
+    let out = Command::new("sh")
         .arg("-c")
-        .arg(&inner)
+        .arg(format!("{root} sh -c {}", shell_quote(&inner)))
         .output()?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&image);
