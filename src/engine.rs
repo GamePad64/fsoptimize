@@ -217,78 +217,79 @@ impl PhaseDriver for RealDriver {
     // replaces the block conveyor there (crate::dedup::macos module docs).
     // Linux keeps the conveyor untouched — one cfg per backend, both
     // methods share the signature.
-    #[cfg(target_os = "macos")]
     fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
-        self.run_dedup_whole_file(ctx)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
-        let cfg = ctx.cfg;
-        let dedup_cfg = crate::dedup::config::Config {
-            roots: cfg.paths.clone(),
-            // Never true here: the wet phases are skipped under a dry run.
-            dry_run: cfg.dry_run,
-            jobs: cfg.jobs,
-            // One worker knob: `-j` feeds both of the conveyor's stages.
-            dedup_jobs: cfg.jobs,
-            block_size: cfg.block_size,
-            anchor_rate: cfg.anchor_rate,
-            min_match: cfg.min_match,
-            excludes: cfg.excludes.clone(),
-            one_file_system: cfg.one_file_system,
-            strict: cfg.strict,
-            hashfile: cfg.hashfile.clone(),
-            scan_only: false,
-            dedupe_only: false,
-        };
-        let bundle = setup::from_args(cfg.hashfile.as_deref(), &dedup_cfg)?;
-        // The bundle must live as long as the phase: dropping it deletes
-        // a temporary (one-shot) hashfile under the running conveyor —
-        // and `..` below leaves `_keep` in `bundle`, not dropped.
-        let StoresBundle {
-            db,
-            writer,
-            index,
-            caps_cache,
-            epoch,
-            roots,
-            ..
-        } = bundle;
-        let wp = WalkParams {
-            excludes: walk::build_globset(&cfg.excludes)?,
-            one_file_system: cfg.one_file_system,
-            min_size: cfg.min_match,
-        };
-        let mut stream = WalkStream::new(&roots, &wp);
-        let stats = DedupStats::new();
-        let stores = Stores {
-            db: &db,
-            writer: &writer,
-            epoch,
-        };
-        let modes = Modes {
-            scan_only: false,
-            dedupe_only: false,
-        };
-        pipeline::run(
-            &PlatformBackend,
-            &stores,
-            &dedup_cfg,
-            &modes,
-            caps_cache,
-            &mut stream,
-            &index,
-            &stats,
-            &ctx.stop,
-            // The conveyor's progress parameter wants a sized type; the
-            // context carries the sink as a trait object. One-tap adapter.
-            &DedupSink(ctx.dedup_progress),
-        )?;
-        // The walk's own errors ride along: unreadable directories are
-        // the phase's skips-under-strict, not its failure.
-        let walk_errors = stream.stats().errors;
-        Ok(DedupReport { stats, walk_errors })
+        core::cfg_select! {
+            target_os = "macos" => {
+                self.run_dedup_whole_file(ctx)
+            }
+            _ => {
+            let cfg = ctx.cfg;
+            let dedup_cfg = crate::dedup::config::Config {
+                roots: cfg.paths.clone(),
+                // Never true here: the wet phases are skipped under a dry run.
+                dry_run: cfg.dry_run,
+                jobs: cfg.jobs,
+                // One worker knob: `-j` feeds both of the conveyor's stages.
+                dedup_jobs: cfg.jobs,
+                block_size: cfg.block_size,
+                anchor_rate: cfg.anchor_rate,
+                min_match: cfg.min_match,
+                excludes: cfg.excludes.clone(),
+                one_file_system: cfg.one_file_system,
+                strict: cfg.strict,
+                hashfile: cfg.hashfile.clone(),
+                scan_only: false,
+                dedupe_only: false,
+            };
+            let bundle = setup::from_args(cfg.hashfile.as_deref(), &dedup_cfg)?;
+            // The bundle must live as long as the phase: dropping it deletes
+            // a temporary (one-shot) hashfile under the running conveyor —
+            // and `..` below leaves `_keep` in `bundle`, not dropped.
+            let StoresBundle {
+                db,
+                writer,
+                index,
+                caps_cache,
+                epoch,
+                roots,
+                ..
+            } = bundle;
+            let wp = WalkParams {
+                excludes: walk::build_globset(&cfg.excludes)?,
+                one_file_system: cfg.one_file_system,
+                min_size: cfg.min_match,
+            };
+            let mut stream = WalkStream::new(&roots, &wp);
+            let stats = DedupStats::new();
+            let stores = Stores {
+                db: &db,
+                writer: &writer,
+                epoch,
+            };
+            let modes = Modes {
+                scan_only: false,
+                dedupe_only: false,
+            };
+            pipeline::run(
+                &PlatformBackend,
+                &stores,
+                &dedup_cfg,
+                &modes,
+                caps_cache,
+                &mut stream,
+                &index,
+                &stats,
+                &ctx.stop,
+                // The conveyor's progress parameter wants a sized type; the
+                // context carries the sink as a trait object. One-tap adapter.
+                &DedupSink(ctx.dedup_progress),
+            )?;
+            // The walk's own errors ride along: unreadable directories are
+            // the phase's skips-under-strict, not its failure.
+            let walk_errors = stream.stats().errors;
+            Ok(DedupReport { stats, walk_errors })
+            }
+        }
     }
 }
 

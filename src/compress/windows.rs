@@ -315,64 +315,51 @@ pub static NTFS_BACKEND: NtfsBackend = NtfsBackend;
 // keep the module (and its pure-logic tests) compiling on every platform;
 // they are never called there — the only caller, `NtfsBackend`, is routed
 // on Windows alone.
-#[cfg(target_os = "windows")]
 fn attr_compressed(path: &std::path::Path) -> io::Result<bool> {
-    crate::core::fs::os::windows::is_compressed(path)
+    core::cfg_select! {
+        target_os = "windows" => crate::core::fs::os::windows::is_compressed(path),
+        _ => unreachable!("the NTFS backend is routed on Windows only"),
+    }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn attr_compressed(_path: &std::path::Path) -> io::Result<bool> {
-    unreachable!("the NTFS backend is routed on Windows only")
-}
-
-#[cfg(target_os = "windows")]
 fn compressed_size(path: &std::path::Path) -> io::Result<u64> {
-    crate::core::fs::os::windows::compressed_file_size(path)
+    core::cfg_select! {
+        target_os = "windows" => crate::core::fs::os::windows::compressed_file_size(path),
+        _ => unreachable!("the NTFS backend is routed on Windows only"),
+    }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn compressed_size(_path: &std::path::Path) -> io::Result<u64> {
-    unreachable!("the NTFS backend is routed on Windows only")
-}
-
-#[cfg(target_os = "windows")]
 fn allocated_size(file: &std::fs::File) -> io::Result<u64> {
-    crate::core::fs::os::windows::allocated_size(file)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn allocated_size(_file: &std::fs::File) -> io::Result<u64> {
-    unreachable!("the NTFS backend is routed on Windows only")
+    core::cfg_select! {
+        target_os = "windows" => crate::core::fs::os::windows::allocated_size(file),
+        _ => unreachable!("the NTFS backend is routed on Windows only"),
+    }
 }
 
 /// LZNT1 through `FSCTL_SET_COMPRESSION` on the open handle. The
 /// algorithm is fixed by this route: the compression state
 /// `COMPRESSION_FORMAT_LZNT1` is what NTFS's legacy compression mechanism
 /// implements (spec §4.1).
-#[cfg(target_os = "windows")]
 fn set_compression(file: &std::fs::File) -> io::Result<()> {
-    crate::core::fs::os::windows::set_compression(
-        file,
-        crate::core::fs::os::windows::COMPRESSION_FORMAT_LZNT1,
-    )
-}
-
-#[cfg(not(target_os = "windows"))]
-fn set_compression(_file: &std::fs::File) -> io::Result<()> {
-    unreachable!("the NTFS backend is routed on Windows only")
+    core::cfg_select! {
+        target_os = "windows" => {
+            crate::core::fs::os::windows::set_compression(
+                file,
+                crate::core::fs::os::windows::COMPRESSION_FORMAT_LZNT1,
+            )
+        }
+        _ => unreachable!("the NTFS backend is routed on Windows only"),
+    }
 }
 
 /// The WOF route through `FSCTL_SET_EXTERNAL_BACKING` on the open handle
 /// with `algo_id` (a `FILE_PROVIDER_COMPRESSION_*` constant): the kernel
 /// compresses and converts to a WOF placeholder (spec §4.2).
-#[cfg(target_os = "windows")]
 fn set_external_backing(file: &std::fs::File, algo_id: u32) -> io::Result<()> {
-    crate::core::fs::os::windows::set_external_backing(file, algo_id)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn set_external_backing(_file: &std::fs::File, _algo_id: u32) -> io::Result<()> {
-    unreachable!("the NTFS backend is routed on Windows only")
+    core::cfg_select! {
+        target_os = "windows" => crate::core::fs::os::windows::set_external_backing(file, algo_id),
+        _ => unreachable!("the NTFS backend is routed on Windows only"),
+    }
 }
 
 #[cfg(test)]

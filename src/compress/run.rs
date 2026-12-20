@@ -145,53 +145,50 @@ fn parent_dir_of(path: &std::path::Path) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
-/// The backend for a detected filesystem kind (spec section 3).
-#[cfg(target_os = "linux")]
+/// The backend for a detected filesystem kind (spec section 3): Linux
+/// routes its magic table (ntfs3 the flag-setting copy-swap route,
+/// Task 5; APFS detection never fires there — the arm exists for
+/// exhaustiveness). Windows has only the NTFS route (spec §4.1, the
+/// LZNT1 ioctl; Task 4 adds the WOF algorithms behind the same
+/// backend); macOS routes APFS to the decmpfs backend (wave 2, spec
+/// §4.2) — every other name stays `Kind::Other`, which the orchestrator
+/// skips before choosing a backend.
 fn backend_for(kind: Kind) -> &'static dyn Backend {
-    match kind {
-        Kind::Btrfs => &Btrfs,
-        // f2fs: the ioctl route (flag-carrying files) with the flag-first
-        // copy rewrite fallback, decided inside the backend.
-        Kind::F2fs => &F2FS_BACKEND,
-        Kind::Zfs | Kind::Bcachefs => &SwapRewriteBackend,
-        // Linux ntfs3: the flag-setting copy-swap route (Task 5).
-        // `detect` never routes Other here; the orchestrator skips it
-        // before choosing a backend.
-        Kind::Ntfs => &NtfsSwapBackend,
-        // APFS detection never fires on Linux (the magic table has no
-        // APFS entry) — the arm exists for exhaustiveness.
-        Kind::Apfs | Kind::Other => &SwapRewriteBackend,
+    core::cfg_select! {
+        target_os = "linux" => {
+            match kind {
+                Kind::Btrfs => &Btrfs,
+                // f2fs: the ioctl route (flag-carrying files) with the
+                // flag-first copy rewrite fallback, decided inside the
+                // backend.
+                Kind::F2fs => &F2FS_BACKEND,
+                Kind::Zfs | Kind::Bcachefs => &SwapRewriteBackend,
+                // Linux ntfs3: the flag-setting copy-swap route (Task 5).
+                // `detect` never routes Other here; the orchestrator skips
+                // it before choosing a backend.
+                Kind::Ntfs => &NtfsSwapBackend,
+                // APFS detection never fires on Linux (the magic table has
+                // no APFS entry) — the arm exists for exhaustiveness.
+                Kind::Apfs | Kind::Other => &SwapRewriteBackend,
+            }
+        }
+        target_os = "windows" => {
+            match kind {
+                Kind::Ntfs => &windows::NTFS_BACKEND,
+                Kind::Other => unreachable!("the orchestrator skips Kind::Other before backend_for"),
+                _ => unreachable!("no route for {kind:?} on Windows"),
+            }
+        }
+        target_os = "macos" => {
+            match kind {
+                Kind::Apfs => &crate::compress::macos_backend::MACOS_BACKEND,
+                _ => unreachable!("the orchestrator skips Kind::Other before backend_for"),
+            }
+        }
+        _ => {
+            unreachable!("no fscompress backend exists on this platform in v1")
+        }
     }
-}
-
-/// On Windows only NTFS has a route (spec §4.1, the LZNT1 ioctl; Task 4
-/// adds the WOF algorithms behind the same backend). `detect` answers
-/// only `Kind::Ntfs` or `Kind::Other` here, and Other is skipped by the
-/// orchestrator before a backend is chosen — the unreachable arm exists
-/// for exhaustiveness.
-#[cfg(target_os = "windows")]
-fn backend_for(kind: Kind) -> &'static dyn Backend {
-    match kind {
-        Kind::Ntfs => &windows::NTFS_BACKEND,
-        Kind::Other => unreachable!("the orchestrator skips Kind::Other before backend_for"),
-        _ => unreachable!("no route for {kind:?} on Windows"),
-    }
-}
-
-/// Neither Linux nor Windows: macOS routes APFS to the decmpfs backend
-/// (wave 2, spec §4.2); every other name stays `Kind::Other`, which the
-/// orchestrator skips before choosing a backend.
-#[cfg(target_os = "macos")]
-fn backend_for(kind: Kind) -> &'static dyn Backend {
-    match kind {
-        Kind::Apfs => &crate::compress::macos_backend::MACOS_BACKEND,
-        _ => unreachable!("the orchestrator skips Kind::Other before backend_for"),
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-fn backend_for(_kind: Kind) -> &'static dyn Backend {
-    unreachable!("no fscompress backend exists on this platform in v1")
 }
 
 /// The composed report reasons, memoized: each (template, algo-name) pair

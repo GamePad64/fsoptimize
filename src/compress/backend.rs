@@ -137,18 +137,15 @@ pub trait Backend {
 }
 
 /// On-disk usage in bytes: `st_blocks` counts 512-byte sectors, and on the
-/// target filesystems it reflects the compressed allocation.
-#[cfg(unix)]
+/// target filesystems it reflects the compressed allocation. Windows
+/// placeholder: std's metadata carries no allocation figure, and the real
+/// answer (`GetFileInformationByHandleEx` compression sizes) lands with
+/// the Windows backend in wave 2. Never reached in v1 — off Linux every
+/// file reports the unsupported skip before any backend call — and
+/// `len()` keeps the signature honest rather than pretending.
 pub fn allocated_bytes(md: &Metadata) -> u64 {
-    md.blocks() * 512
-}
-
-/// Windows placeholder: std's metadata carries no allocation figure, and
-/// the real answer (`GetFileInformationByHandleEx` compression/compression
-/// sizes) lands with the Windows backend in wave 2. Never reached in v1 —
-/// off Linux every file reports the unsupported skip before any backend
-/// call — and `len()` keeps the signature honest rather than pretending.
-#[cfg(windows)]
-pub fn allocated_bytes(md: &Metadata) -> u64 {
-    md.len()
+    core::cfg_select! {
+        unix => md.blocks() * 512,
+        _ => md.len(),
+    }
 }

@@ -230,7 +230,7 @@ pub fn volume_serial(path: &Path) -> io::Result<u32> {
 /// spec §3.2's detection). Informational in this family — the empirical
 /// punch probe decides support — but it is the diagnosis behind a
 /// not-supported-here punch refusal.
-pub fn volume_sparse_files(file: &File) -> io::Result<bool> {
+pub fn volume_sparse_files<F: std::os::windows::io::AsRawHandle>(file: &F) -> io::Result<bool> {
     Ok(flags_support_sparse_files(volume_flags(file)?))
 }
 
@@ -245,7 +245,7 @@ pub fn volume_block_refcounting(file: &File) -> io::Result<bool> {
 
 /// The `GetVolumeInformationByHandleW` flag word for the volume behind an
 /// open file handle (the detection call of spec §3.2/§3.3).
-fn volume_flags(file: &File) -> io::Result<u32> {
+fn volume_flags<F: std::os::windows::io::AsRawHandle>(file: &F) -> io::Result<u32> {
     let mut flags = 0u32;
     if unsafe {
         GetVolumeInformationByHandleW(
@@ -346,7 +346,7 @@ fn offset_i64(offset: u64) -> io::Result<i64> {
 /// `FILE_SUPPORTS_SPARSE_FILES` answer attached when it is missing, so an
 /// unsupported skip on FAT/exFAT says why (the flag never *decides*
 /// anything; the empirical probe does).
-pub fn set_sparse(file: &File) -> io::Result<()> {
+pub fn set_sparse<F: std::os::windows::io::AsRawHandle>(file: &F) -> io::Result<()> {
     let on = FILE_SET_SPARSE_BUFFER { SetSparse: true };
     let res = unsafe {
         device_io_control(
@@ -382,7 +382,7 @@ pub fn set_sparse(file: &File) -> io::Result<()> {
 /// every byte in it reads zero — content is preserved by definition, and
 /// `BeyondFinalZero` is the first byte after the range (docs: "the byte
 /// offset of the first byte after the last zero byte").
-pub fn zero_data(file: &File, offset: u64, len: u64) -> io::Result<()> {
+pub fn zero_data<F: std::os::windows::io::AsRawHandle>(file: &F, offset: u64, len: u64) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
@@ -772,8 +772,8 @@ enum IoctlOutcome {
 ///
 /// `input`/`input_len` and `output`/`output_len` must describe real
 /// buffers (or null/0) of the shapes the control code `code` documents.
-unsafe fn device_io_control(
-    file: &File,
+unsafe fn device_io_control<F: std::os::windows::io::AsRawHandle>(
+    file: &F,
     code: u32,
     input: *const core::ffi::c_void,
     input_len: u32,
