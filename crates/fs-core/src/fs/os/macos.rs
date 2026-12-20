@@ -118,6 +118,34 @@ impl FsBackend for MacosBackend {
     }
 }
 
+/// `fcntl(F_CLONEFILE)` = 120: pin the xnu value locally, like
+/// `F_PUNCHHOLE` above — the vendored libc `unix/bsd/apple` does not carry
+/// it. Cited: XNU `bsd/sys/fcntl.h` (`#define F_CLONEFILE 120`).
+pub const F_CLONEFILE: libc::c_int = 120;
+const _: () = assert!(F_CLONEFILE == 120);
+
+/// Whole-file clone: APFS copies `src`'s content into the already-open
+/// `dst` with copy-on-write sharing — no data is read or written, and the
+/// two files share extents until either diverges. Errors propagate raw
+/// (EXDEV across volumes, EEXIST/EALREADY conflicts, EOPNOTSUPP
+/// elsewhere) — callers classify, the same contract as the Linux
+/// range-dedup ioctls.
+///
+/// This is the primitive behind the wave-2 fsdedup macOS whole-file mode
+/// (identical files → clone into a temp sibling + rename swap), replacing
+/// the `Unsupported` stub the v1 backend returns from `dedup`.
+pub fn clone_file(src: &File, dst: &File) -> io::Result<()> {
+    // SAFETY: both fds are valid while the Files live; the fcntl(2)
+    // F_CLONEFILE form takes exactly one argument, the source fd
+    // (`fcntl(dst_fd, F_CLONEFILE, src_fd)` — macOS fcntl(2) man page).
+    let r = unsafe { libc::fcntl(dst.as_raw_fd(), F_CLONEFILE, src.as_raw_fd()) };
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// The filesystem block size of the volume holding `path`:
 /// `statfs(2)` `f_bsize` — the same per-volume alignment Linux reads from
 /// statx.
