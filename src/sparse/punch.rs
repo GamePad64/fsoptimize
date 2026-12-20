@@ -14,11 +14,6 @@
 
 use std::io;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::os::fd::AsFd;
-#[cfg(target_os = "macos")]
-use std::os::fd::AsRawFd;
-
 /// Punches a hole in `[offset, offset + len)` of `file`.
 ///
 /// One atomic metadata call, no temp-file dance (spec §2.4): the range
@@ -26,10 +21,9 @@ use std::os::fd::AsRawFd;
 /// file's size and every byte outside the range stay as they were. The
 /// callers own two invariants from the design (spec §2.2): the range is
 /// block-aligned, and only all-zero runs are ever punched.
-pub fn punch_range<F: AsFd>(file: &F, offset: u64, len: u64) -> io::Result<()> {
+pub fn punch_range(file: &std::fs::File, offset: u64, len: u64) -> io::Result<()> {
     core::cfg_select! {
         target_os = "linux" => {
-            #[cfg(target_os = "linux")]
             use rustix::fs::{fallocate, FallocateFlags};
 
             fallocate(
@@ -41,6 +35,8 @@ pub fn punch_range<F: AsFd>(file: &F, offset: u64, len: u64) -> io::Result<()> {
             .map_err(io::Error::from)
         }
         target_os = "macos" => {
+            use std::os::fd::AsFd;
+            use std::os::fd::AsRawFd;
             // The macOS flags are not in the vendored libc (`fpunchhole_t` is);
             // values from the macOS SDK's <sys/fcntl.h> as documented by fcntl(2)
             // ("F_PUNCHHOLE ... fp_flags: FP_PUNCHHOLE — deallocate the range;

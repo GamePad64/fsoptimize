@@ -3,8 +3,8 @@
 #![allow(dead_code)]
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Причина, по которой файл или совпадение не были обработаны.
 /// Порядок вариантов задаёт порядок строк в отчёте.
@@ -153,11 +153,7 @@ impl Stats {
         );
         let whole = self.whole_file_dedups.load(Relaxed);
         if whole > 0 {
-            let _ = writeln!(
-                s,
-                "files deduplicated (whole-file clones): {}",
-                whole
-            );
+            let _ = writeln!(s, "files deduplicated (whole-file clones): {}", whole);
         }
         let _ = writeln!(
             s,

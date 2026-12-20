@@ -14,8 +14,8 @@ use rusqlite::params_from_iter;
 
 use crate::core::db::Db;
 
-use crate::dedup::types::{FileRef, Location, Pair};
 use crate::core::id::FileId;
+use crate::dedup::types::{FileRef, Location, Pair};
 
 /// Hashes per keyset page.
 const PAGE: i64 = 1000;

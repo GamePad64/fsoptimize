@@ -25,8 +25,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use crate::core::fs::os::{seek_data_extents, SeekExtents, SeekWhich};
-use crate::core::fs::{DedupOutcome, Extent, ExtentFlags, FsBackend, FIEMAP_EXTENT_LAST};
+use crate::core::fs::os::{SeekExtents, SeekWhich, seek_data_extents};
+use crate::core::fs::{DedupOutcome, Extent, ExtentFlags, FIEMAP_EXTENT_LAST, FsBackend};
 use crate::core::id::FileId;
 
 /// The macOS backend: extent discovery via the seek pair, plain std reads.

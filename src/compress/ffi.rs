@@ -18,8 +18,8 @@ use std::os::raw::c_int;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{open, renameat_with, Mode, OFlags, RenameFlags};
-use rustix::ioctl::{self, opcode, Direction, IntegerSetter, Setter};
+use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
+use rustix::ioctl::{self, Direction, IntegerSetter, Setter, opcode};
 
 // _IOW(0x94, 16, struct btrfs_ioctl_defrag_range_args), sizeof == 48.
 pub const BTRFS_IOC_DEFRAG_RANGE: ioctl::Opcode = opcode::from_components(

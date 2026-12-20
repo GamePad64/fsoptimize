@@ -92,7 +92,9 @@ pub fn detect(path: &Path) -> io::Result<Kind> {
 /// names and stay [`Kind::Other`] -> `unsupported-fs`.
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn detect(path: &Path) -> io::Result<Kind> {
-    Ok(from_type_name(&crate::core::fs::os::macos::fs_type_name(path)?))
+    Ok(from_type_name(&crate::core::fs::os::macos::fs_type_name(
+        path,
+    )?))
 }
 
 /// The name→Kind map for the name-reporting platforms, pure for tests:
@@ -122,7 +124,9 @@ pub fn detect(path: &Path) -> io::Result<Kind> {
     // Empirical name check first; the per-volume capability probe runs
     // later, on the scratch file (Task 4). "NTFS" only: ReFS, exFAT, FAT
     // answer their own names and stay Other -> unsupported-fs.
-    Ok(from_type_name(&crate::core::fs::os::windows::fs_type_name(path)?))
+    Ok(from_type_name(&crate::core::fs::os::windows::fs_type_name(
+        path,
+    )?))
 }
 
 // Live statfs tests: the magic table they pin is Linux's `f_type`; the
@@ -188,7 +192,11 @@ mod tests {
         };
         // The real statfs on the live APFS volume, through the real
         // detect: this is the check the exact-case bug slipped past.
-        assert_eq!(detect(&dir).unwrap(), Kind::Apfs, "f_fstypename must route to Apfs");
+        assert_eq!(
+            detect(&dir).unwrap(),
+            Kind::Apfs,
+            "f_fstypename must route to Apfs"
+        );
     }
 
     #[test]

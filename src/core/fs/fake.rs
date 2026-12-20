@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::core::fs::{DedupOutcome, Extent, ExtentFlags, FsBackend, FIEMAP_EXTENT_LAST};
+use crate::core::fs::{DedupOutcome, Extent, ExtentFlags, FIEMAP_EXTENT_LAST, FsBackend};
 use crate::core::id::FileId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

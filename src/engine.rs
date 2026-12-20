@@ -18,8 +18,8 @@
 //! report, and per-phase estimates for them arrive with a no-write mode
 //! in their libraries.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use anyhow::Context;
 
@@ -429,14 +429,8 @@ mod tests {
     }
 
     fn cfg() -> Config {
-        Config::from_args(&Args::parse_from([
-            "fsoptimize",
-            "-s",
-            "-c",
-            "-d",
-            "/data",
-        ]))
-        .expect("defaults must validate")
+        Config::from_args(&Args::parse_from(["fsoptimize", "-s", "-c", "-d", "/data"]))
+            .expect("defaults must validate")
     }
 
     use crate::cli::Args;

@@ -104,7 +104,9 @@ const WOF_ALGO_LZX: u32 = 1;
 const _: () = {
     assert!(WOF_ALGO_XPRESS4K == crate::core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS4K);
     assert!(WOF_ALGO_XPRESS8K == crate::core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS8K);
-    assert!(WOF_ALGO_XPRESS16K == crate::core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS16K);
+    assert!(
+        WOF_ALGO_XPRESS16K == crate::core::fs::os::windows::FILE_PROVIDER_COMPRESSION_XPRESS16K
+    );
     assert!(WOF_ALGO_LZX == crate::core::fs::os::windows::FILE_PROVIDER_COMPRESSION_LZX);
 };
 

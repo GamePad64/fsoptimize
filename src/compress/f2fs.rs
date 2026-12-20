@@ -18,7 +18,7 @@
 use std::fs::File;
 use std::io;
 
-use rustix::ioctl::{self, opcode, Getter, NoArg};
+use rustix::ioctl::{self, Getter, NoArg, opcode};
 
 pub const F2FS_IOCTL_MAGIC: u8 = 0xf5;
 

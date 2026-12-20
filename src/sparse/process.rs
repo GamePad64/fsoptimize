@@ -13,14 +13,14 @@ use std::path::Path;
 
 use crate::core::fs::os::PlatformBackend;
 use crate::core::fs::{
-    read_exact_at, Extent, FsBackend, FIEMAP_EXTENT_DATA_ENCRYPTED, FIEMAP_EXTENT_DATA_INLINE,
-    FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_UNKNOWN,
+    Extent, FIEMAP_EXTENT_DATA_ENCRYPTED, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DELALLOC,
+    FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_UNKNOWN, FsBackend, read_exact_at,
 };
-use crate::core::id::{mtime_ns, FileId};
+use crate::core::id::{FileId, mtime_ns};
 
 use crate::sparse::cache::{Cache, Verdict};
 use crate::sparse::punch::punch_range;
-use crate::sparse::zeros::{scan_buf, Runs};
+use crate::sparse::zeros::{Runs, scan_buf};
 
 /// Where punches go: the real one calls the kernel; tests substitute a
 /// counter to pin the batching and the dry-run behavior.
@@ -121,25 +121,25 @@ pub fn process_file<P: Punch>(
     let mtime = mtime_ns(&md);
     let path_str = path.to_string_lossy().into_owned();
 
-    if let Some(cache) = cache {
-        if cache.check(id, size, mtime).map_err(io::Error::other)? == Verdict::Warm {
-            // Unchanged since it was last processed. Freshen the row's
-            // epoch so this run's purge does not forget a file the walk
-            // still sees — but only in a run that both writes and carries
-            // an epoch: a dry run records nothing (Task 4 re-review
-            // routing).
-            if !ctx.dry_run {
-                if let Some(epoch) = epoch {
-                    cache
-                        .record(id, &path_str, size, mtime, epoch)
-                        .map_err(io::Error::other)?;
-                }
-            }
-            return Ok(FileOutcome {
-                warm: true,
-                ..FileOutcome::default()
-            });
+    if let Some(cache) = cache
+        && cache.check(id, size, mtime).map_err(io::Error::other)? == Verdict::Warm
+    {
+        // Unchanged since it was last processed. Freshen the row's
+        // epoch so this run's purge does not forget a file the walk
+        // still sees — but only in a run that both writes and carries
+        // an epoch: a dry run records nothing (Task 4 re-review
+        // routing).
+        if !ctx.dry_run
+            && let Some(epoch) = epoch
+        {
+            cache
+                .record(id, &path_str, size, mtime, epoch)
+                .map_err(io::Error::other)?;
         }
+        return Ok(FileOutcome {
+            warm: true,
+            ..FileOutcome::default()
+        });
     }
 
     let backend = PlatformBackend;
@@ -174,7 +174,7 @@ pub fn process_file<P: Punch>(
             frags.extend(scan_buf(&buf, extent.logical + done));
             done += n as u64;
         }
-        planned.extend(planner.from_parts(&frags));
+        planned.extend(planner.planned_parts(&frags));
     }
 
     // Only now, with every extent planned independently, may adjacency
@@ -607,8 +607,8 @@ mod tests {
         // are planned independently — neither run knows the other — and
         // batching is what joins them into one call.
         let planner = Runs::new(4096, 4096);
-        let extent1 = planner.from_parts(&scan_buf(&[0u8; 8192], 0));
-        let extent2 = planner.from_parts(&scan_buf(&[0u8; 8192], 8192));
+        let extent1 = planner.planned_parts(&scan_buf(&[0u8; 8192], 0));
+        let extent2 = planner.planned_parts(&scan_buf(&[0u8; 8192], 8192));
         assert_eq!(extent1, vec![(0, 8192)]);
         assert_eq!(extent2, vec![(8192, 8192)]);
         assert_eq!(

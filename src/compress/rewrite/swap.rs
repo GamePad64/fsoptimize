@@ -204,19 +204,17 @@ pub(crate) fn swap_rewrite_steps_with(
         // logged and never mask the original error. After a successful
         // exchange the temporary path names the swapped-out ORIGINAL,
         // which only the next run's sweep may remove.
-        if !exchanged {
-            if let Some((path, _)) = &temp {
-                match std::fs::remove_file(path) {
-                    Ok(()) => tracing::warn!(
-                        temporary = %path.display(),
-                        "removed the partial temporary after a failed rewrite"
-                    ),
-                    Err(cleanup) => tracing::warn!(
-                        temporary = %path.display(),
-                        error = %cleanup,
-                        "cannot remove the partial temporary; the next run's sweep will"
-                    ),
-                }
+        if !exchanged && let Some((path, _)) = &temp {
+            match std::fs::remove_file(path) {
+                Ok(()) => tracing::warn!(
+                    temporary = %path.display(),
+                    "removed the partial temporary after a failed rewrite"
+                ),
+                Err(cleanup) => tracing::warn!(
+                    temporary = %path.display(),
+                    error = %cleanup,
+                    "cannot remove the partial temporary; the next run's sweep will"
+                ),
             }
         }
         return Err(e);

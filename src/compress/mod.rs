@@ -21,13 +21,13 @@ pub mod f2fs_backend;
 #[cfg(target_os = "linux")]
 pub mod ffi;
 pub mod fskind;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos_backend;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos_compress;
 #[cfg(target_os = "linux")]
 pub mod ntfs_probe;
 pub mod rewrite;
 pub mod run;
-#[cfg(any(target_os = "macos", test))]
-pub mod macos_compress;
-#[cfg(any(target_os = "macos", test))]
-pub mod macos_backend;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows;

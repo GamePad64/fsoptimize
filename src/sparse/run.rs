@@ -16,7 +16,7 @@ use crate::core::walk::{self, WalkEntry, WalkParams, WalkStream};
 use rayon::prelude::*;
 
 use crate::sparse::cache::Cache;
-use crate::sparse::probe::{filesystem_name, PunchSupport};
+use crate::sparse::probe::{PunchSupport, filesystem_name};
 use crate::sparse::process::{self, Ctx, FileOutcome, RealPunch};
 
 /// Why a file was not processed.
@@ -176,7 +176,7 @@ pub fn run(engine: &Engine) -> io::Result<Summary> {
         // Walk errors (unreadable directories, vanished entries) are
         // io-error skips: the report owes the user every file it did not
         // process.
-        summary.skipped_io_error += stream.stats().errors as u64;
+        summary.skipped_io_error += stream.stats().errors;
         summary
     });
     summary.interrupted = engine.stop.load(Relaxed);
@@ -186,10 +186,11 @@ pub fn run(engine: &Engine) -> io::Result<Summary> {
     // must keep their rows, or the next run would re-read them. A dry run
     // never purges either — it stamps nothing, so a purge would forget
     // every row the cache ever had.
-    if !summary.interrupted && !engine.dry_run {
-        if let (Some(cache), Some(epoch)) = (engine.cache, engine.epoch) {
-            cache.purge_stale(epoch).map_err(io::Error::other)?;
-        }
+    if !summary.interrupted
+        && !engine.dry_run
+        && let (Some(cache), Some(epoch)) = (engine.cache, engine.epoch)
+    {
+        cache.purge_stale(epoch).map_err(io::Error::other)?;
     }
     Ok(summary)
 }
@@ -347,8 +348,8 @@ mod skip_reason_tests {
 mod tests {
     use super::*;
 
-    use crate::sparse::cache::Verdict;
     use crate::core::id::FileId;
+    use crate::sparse::cache::Verdict;
     use std::fs::File;
     use std::io::Write;
     use std::os::linux::fs::MetadataExt;

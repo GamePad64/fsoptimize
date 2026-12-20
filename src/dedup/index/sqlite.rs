@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::core::db::{Db, DbWriter, Write};
@@ -290,9 +290,9 @@ impl Index for SqliteIndex {
 mod tests {
     use std::sync::Arc;
 
-    use dashmap::DashMap;
     use crate::core::db::{Db, DbWriter, Write};
     use crate::core::id::FileId;
+    use dashmap::DashMap;
 
     use super::*;
     use crate::dedup::types::FileRef;
@@ -404,10 +404,10 @@ mod tests {
         let (_d, db, v) = idx_v2();
         assert!(v.ix.insert_or_get(5, loc(1, 1, 0)).is_none());
         v.w.flush(); // file 1's anchor is committed
-                     // The owner file leaves the tree: this run no longer sees it, and
-                     // the end-of-walk purge takes its row — and, via the FK cascade,
-                     // its committed anchors with it. Seeded files are stamped as seen
-                     // in epoch 2; file 1 was last seen in epoch 1.
+        // The owner file leaves the tree: this run no longer sees it, and
+        // the end-of-walk purge takes its row — and, via the FK cascade,
+        // its committed anchors with it. Seeded files are stamped as seen
+        // in epoch 2; file 1 was last seen in epoch 1.
         for ino in 2..=8u64 {
             v.w.send(Write::TagSeen {
                 id: FileId { dev: 1, ino },

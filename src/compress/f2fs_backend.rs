@@ -30,7 +30,7 @@ use std::sync::{Mutex, OnceLock};
 
 use rustix::io::Errno;
 
-use crate::compress::backend::{allocated_bytes, Backend, FileCtx, Outcome, SkipKind};
+use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
 #[cfg(test)]
 use crate::compress::cli::Algo;
 use crate::compress::decide::{self, Decision};
@@ -433,12 +433,18 @@ mod tests {
 
     #[test]
     fn classify_equal_pair_is_already() {
-        assert!(matches!(classify_outcome(2048, 2048), Outcome::AlreadyCompressed));
+        assert!(matches!(
+            classify_outcome(2048, 2048),
+            Outcome::AlreadyCompressed
+        ));
     }
 
     #[test]
     fn classify_shrink_is_compressed() {
-        assert!(matches!(classify_outcome(2048, 512), Outcome::Compressed { .. }));
+        assert!(matches!(
+            classify_outcome(2048, 512),
+            Outcome::Compressed { .. }
+        ));
     }
 
     // --- belt_decision: flagged-but-uncompressed must not count as done ---
@@ -489,14 +495,12 @@ mod tests {
     fn extents_of(path: &Path) -> Vec<crate::core::fs::Extent> {
         use crate::core::fs::FsBackend as _;
         let f = std::fs::File::open(path).unwrap();
-        crate::core::fs::os::linux::LinuxBackend.extents(&f).unwrap()
+        crate::core::fs::os::linux::LinuxBackend
+            .extents(&f)
+            .unwrap()
     }
 
-    fn make_ctx(
-        path: &Path,
-        data_len: u64,
-        release_blocks: bool,
-    ) -> FileCtx {
+    fn make_ctx(path: &Path, data_len: u64, release_blocks: bool) -> FileCtx {
         FileCtx {
             path: path.to_path_buf(),
             file: std::fs::OpenOptions::new()
@@ -523,7 +527,10 @@ mod tests {
         };
         let probe = f2fs_probe(&dir).unwrap();
         eprintln!("f2fs probe on {}: {probe:?}", dir.display());
-        assert!(probe.supported, "the live f2fs volume must compress 1MiB of 'A'");
+        assert!(
+            probe.supported,
+            "the live f2fs volume must compress 1MiB of 'A'"
+        );
         let _ = std::fs::remove_dir_all(tempfile::tempdir_in(&dir).unwrap().path());
     }
 
@@ -559,7 +566,10 @@ mod tests {
             panic!("first run must compress, got {outcome:?}");
         };
         assert!(!delta_known, "the non-release route holds: no delta");
-        assert_eq!(allocated_before, allocated_after, "st_blocks stays full on a held file");
+        assert_eq!(
+            allocated_before, allocated_after,
+            "st_blocks stays full on a held file"
+        );
 
         // The held saving is visible through the ioctl.
         let f = File::open(&path).unwrap();
@@ -570,7 +580,10 @@ mod tests {
 
         // Content identity.
         let mut read_back = Vec::new();
-        File::open(&path).unwrap().read_to_end(&mut read_back).unwrap();
+        File::open(&path)
+            .unwrap()
+            .read_to_end(&mut read_back)
+            .unwrap();
         assert_eq!(read_back, data);
 
         // Second run: the held extents carry ENCODED, decide answers
@@ -625,7 +638,10 @@ mod tests {
             .append(true)
             .open(&path)
             .and_then(|f| (&f).write_all(b"x"));
-        assert!(write_result.is_err(), "the released file must be write-locked");
+        assert!(
+            write_result.is_err(),
+            "the released file must be write-locked"
+        );
 
         // RESERVE reverts the release and the lock (the remedy path).
         let f = std::fs::OpenOptions::new()
@@ -647,6 +663,9 @@ mod tests {
     fn probe_answers_unsupported_without_f2fs() {
         let dir = tempfile::tempdir().unwrap();
         let probe = f2fs_probe(dir.path()).unwrap();
-        assert!(!probe.supported, "a non-f2fs filesystem must not pass the probe");
+        assert!(
+            !probe.supported,
+            "a non-f2fs filesystem must not pass the probe"
+        );
     }
 }

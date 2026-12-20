@@ -1,8 +1,8 @@
 // Items kept pub as the module API surface: platform arms and alternate
 // routes the single fsoptimize binary does not exercise in this build.
 #![allow(dead_code)]
-use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 
 use crate::dedup::index::Index;
 use crate::dedup::types::Location;

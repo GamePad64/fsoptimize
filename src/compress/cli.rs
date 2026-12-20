@@ -110,7 +110,9 @@ impl Algo {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AlgoError {
-    #[error("unknown algorithm {0:?}; expected zstd, zlib, lzo, lz4, lznt1, xpress4k, xpress8k, xpress16k, lzx or lzfse")]
+    #[error(
+        "unknown algorithm {0:?}; expected zstd, zlib, lzo, lz4, lznt1, xpress4k, xpress8k, xpress16k, lzx or lzfse"
+    )]
     Unknown(String),
     #[error("{algo} takes no level; use --algo {algo}")]
     LevelNotAllowed { algo: String },
@@ -335,9 +337,18 @@ mod tests {
     fn lz4_parses_with_levels_3_to_16() {
         assert_eq!(parse_algo("lz4"), Ok((Algo::Lz4, None)));
         assert_eq!(parse_algo("lz4:7"), Ok((Algo::Lz4, Some(7))));
-        assert!(matches!(parse_algo("lz4:2"), Err(AlgoError::LevelOutOfRange { lo: 3, hi: 16, .. })));
-        assert!(matches!(parse_algo("lz4:17"), Err(AlgoError::LevelOutOfRange { .. })));
-        assert!(matches!(parse_algo("lz4:x"), Err(AlgoError::BadLevel { .. })));
+        assert!(matches!(
+            parse_algo("lz4:2"),
+            Err(AlgoError::LevelOutOfRange { lo: 3, hi: 16, .. })
+        ));
+        assert!(matches!(
+            parse_algo("lz4:17"),
+            Err(AlgoError::LevelOutOfRange { .. })
+        ));
+        assert!(matches!(
+            parse_algo("lz4:x"),
+            Err(AlgoError::BadLevel { .. })
+        ));
     }
 
     #[test]

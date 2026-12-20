@@ -43,15 +43,16 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
+use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
-    FileStandardInfo, GetCompressedFileSizeW, GetDiskFreeSpaceW, GetFileAttributesW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetVolumeInformationByHandleW, GetVolumeInformationW, GetVolumePathNameW, WofIsExternalFile,
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_COMPRESSED, FILE_NAME_NORMALIZED,
-    FILE_STANDARD_INFO, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, VOLUME_NAME_DOS,
-    WOF_PROVIDER_FILE,
+    FILE_STANDARD_INFO, FileStandardInfo, GetCompressedFileSizeW, GetDiskFreeSpaceW,
+    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumeInformationW,
+    GetVolumePathNameW, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, VOLUME_NAME_DOS,
+    WOF_PROVIDER_FILE, WofIsExternalFile,
 };
+use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{
     DUPLICATE_EXTENTS_DATA, FILE_PROVIDER_EXTERNAL_INFO_V1, FILE_SET_SPARSE_BUFFER,
     FILE_ZERO_DATA_INFORMATION, FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_RETRIEVAL_POINTERS,
@@ -62,11 +63,10 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::SystemServices::{
     FILE_SUPPORTS_BLOCK_REFCOUNTING, FILE_SUPPORTS_SPARSE_FILES,
 };
-use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
 
 use crate::core::fs::os::{
-    clone_region_legal, flags_support_sparse_files, parse_retrieval_pointers, retrieval_extents,
-    win32_dedup_verdict, RetrievalMap,
+    RetrievalMap, clone_region_legal, flags_support_sparse_files, parse_retrieval_pointers,
+    retrieval_extents, win32_dedup_verdict,
 };
 use crate::core::fs::{DedupOutcome, Extent, FsBackend};
 use crate::core::id::FileId;
@@ -423,8 +423,8 @@ pub fn zero_data(file: &File, offset: u64, len: u64) -> io::Result<()> {
 /// Consumers name the algorithms through these windows-sys constants
 /// directly; no local aliases, no drift.
 pub use windows_sys::Win32::Storage::FileSystem::{
-    FILE_PROVIDER_COMPRESSION_LZX, FILE_PROVIDER_COMPRESSION_XPRESS16K,
-    FILE_PROVIDER_COMPRESSION_XPRESS4K, FILE_PROVIDER_COMPRESSION_XPRESS8K,
+    FILE_PROVIDER_COMPRESSION_LZX, FILE_PROVIDER_COMPRESSION_XPRESS4K,
+    FILE_PROVIDER_COMPRESSION_XPRESS8K, FILE_PROVIDER_COMPRESSION_XPRESS16K,
 };
 use windows_sys::Win32::System::Ioctl::{FILE_PROVIDER_CURRENT_VERSION, WOF_CURRENT_VERSION};
 
@@ -854,7 +854,9 @@ const _: () = {
             == crate::core::fs::os::RETRIEVAL_HEADER_LEN
     );
     assert!(FILE_SUPPORTS_SPARSE_FILES == crate::core::fs::os::FILE_SUPPORTS_SPARSE_FILES);
-    assert!(FILE_SUPPORTS_BLOCK_REFCOUNTING == crate::core::fs::os::FILE_SUPPORTS_BLOCK_REFCOUNTING);
+    assert!(
+        FILE_SUPPORTS_BLOCK_REFCOUNTING == crate::core::fs::os::FILE_SUPPORTS_BLOCK_REFCOUNTING
+    );
     // Block cloning input: x64 HANDLE + three LARGE_INTEGERs.
     assert!(size_of::<DUPLICATE_EXTENTS_DATA>() == 32);
     assert!(std::mem::offset_of!(DUPLICATE_EXTENTS_DATA, SourceFileOffset) == 8);

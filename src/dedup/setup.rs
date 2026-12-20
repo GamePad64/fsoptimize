@@ -9,12 +9,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 use dashmap::DashMap;
 
 use crate::core::db::{Db, DbWriter, Write};
-use crate::core::fs::probe::probe;
 use crate::core::fs::Capabilities;
+use crate::core::fs::probe::probe;
 use crate::core::id::FileId;
 
 use crate::dedup::config::{Config, ConfigError};

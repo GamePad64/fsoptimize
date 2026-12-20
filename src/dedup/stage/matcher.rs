@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use wide::CmpEq;
 
-use crate::dedup::types::{Location, Match};
 use crate::core::fs::cursor::{BackwardCursor, ForwardCursor};
-use crate::core::fs::{read_exact_at, FsBackend};
+use crate::core::fs::{FsBackend, read_exact_at};
+use crate::dedup::types::{Location, Match};
 
 /// Размер порции при побайтовом сравнении. Читать по одному байту было бы
 /// катастрофически медленно, читать всё целиком — расточительно по памяти.
@@ -208,9 +208,9 @@ pub fn extend_match<B: FsBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dedup::types::{FileId, FileRef, Location};
-    use crate::core::fs::fake::FakeBackend;
     use crate::core::fs::FsBackend;
+    use crate::core::fs::fake::FakeBackend;
+    use crate::dedup::types::{FileId, FileRef, Location};
 
     const BS: u32 = 4096;
 
@@ -445,9 +445,9 @@ mod tests {
 #[cfg(test)]
 mod props {
     use super::*;
-    use crate::dedup::types::{FileId, FileRef, Location};
-    use crate::core::fs::fake::FakeBackend;
     use crate::core::fs::FsBackend;
+    use crate::core::fs::fake::FakeBackend;
+    use crate::dedup::types::{FileId, FileRef, Location};
     use proptest::prelude::*;
 
     const BS: u32 = 64;

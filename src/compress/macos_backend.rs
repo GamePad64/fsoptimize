@@ -24,13 +24,13 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
-use crate::compress::backend::{allocated_bytes, Backend, FileCtx, Outcome, SkipKind};
+use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
 use crate::compress::cli::Algo;
 use crate::compress::decide::{self, Decision};
 #[cfg(target_os = "macos")]
 use crate::compress::macos_compress::{
-    build_decmpfs_xattr, build_resource_fork, encode_buffer, parse_resource_fork,
     CMP_LZFSE_RESOURCE_FORK, CMP_ZLIB_XATTR, COMPRESSION_LZFSE, COMPRESSION_ZLIB,
+    build_decmpfs_xattr, build_resource_fork, encode_buffer, parse_resource_fork,
 };
 use crate::compress::macos_compress::{DECMPFS_HEADER_SIZE, MAX_DECMPFS_XATTR_SIZE};
 
@@ -88,7 +88,6 @@ pub fn route_for(algo: Algo, compressed_len: usize) -> Route {
         // total for tests.
         _ => Route::TooLargeForInline,
     }
-
 }
 
 /// Files smaller than the floor are a named skip.
@@ -126,11 +125,7 @@ impl Backend for MacosBackend {
         if ctx.size > MAX_WHOLE_READ {
             return Ok(Outcome::Skipped(SkipKind::FileTooBig));
         }
-        let allocated_before = allocated_bytes(
-            &ctx.file
-                .metadata()
-                ?,
-        );
+        let allocated_before = allocated_bytes(&ctx.file.metadata()?);
         // 4. Dry run: nothing changes; APFS reports the allocation
         //    honestly, but nothing has moved yet — the pair is equal and
         //    the delta would only be a guess, so it is not claimed.
@@ -251,8 +246,7 @@ fn commit_staged(
             .read(true)
             .write(true)
             .create_new(true)
-            .open(&temp_path)
-            ?;
+            .open(&temp_path)?;
         drop(temp);
         // Metadata first, so our own xattrs land after the copy and are
         // never clobbered by it.
@@ -273,29 +267,25 @@ fn commit_staged(
         } else {
             head.to_vec()
         };
-        set_xattr(&temp_path, "com.apple.decmpfs", &decmpfs_value)
-            ?;
+        set_xattr(&temp_path, "com.apple.decmpfs", &decmpfs_value)?;
         if route == Route::Fork {
             let fork = build_resource_fork(chunks);
-            set_xattr(&temp_path, "com.apple.ResourceFork", &fork)
-                ?;
+            set_xattr(&temp_path, "com.apple.ResourceFork", &fork)?;
         }
         // The data fork stays empty (already zero-length on the fresh
         // temp; the truncate makes the invariant explicit). The handle
         // must be writable — ftruncate on a read-only fd answers EINVAL.
         std::fs::OpenOptions::new()
             .write(true)
-            .open(&temp_path)
-            ?
-            .set_len(0)
-            ?;
+            .open(&temp_path)?
+            .set_len(0)?;
         // Verify what landed: read the xattr + fork back, decode, and
         // compare against the original bytes — full read-back identity
         // before the rename is allowed to commit.
-        let (_, stored_size) = crate::compress::macos_compress::parse_decmpfs_xattr(
-            &get_xattr(&temp_path, "com.apple.decmpfs")?,
-        )
-        ?;
+        let (_, stored_size) = crate::compress::macos_compress::parse_decmpfs_xattr(&get_xattr(
+            &temp_path,
+            "com.apple.decmpfs",
+        )?)?;
         if stored_size as usize != original.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -306,12 +296,10 @@ fn commit_staged(
             ));
         }
         let stored_chunks = if route == Route::Fork {
-            let fork = get_xattr(&temp_path, "com.apple.ResourceFork")
-                ?;
+            let fork = get_xattr(&temp_path, "com.apple.ResourceFork")?;
             parse_resource_fork(&fork)?
         } else {
-            let body = get_xattr(&temp_path, "com.apple.decmpfs")
-                ?;
+            let body = get_xattr(&temp_path, "com.apple.decmpfs")?;
             // The stored body is the zlib container (2-byte header +
             // deflate + 4-byte Adler-32); strip the container for the
             // raw-deflate decode, checking the markers on the way.
@@ -347,8 +335,7 @@ fn commit_staged(
             &chunk_sizes,
             &stored_chunks,
             stored_size,
-        )
-        ?;
+        )?;
         if decoded != original {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -387,10 +374,7 @@ fn commit_staged(
     // opens on a UF_COMPRESSED inode with EINVAL (live-verified).
     let stale = std::mem::replace(
         &mut ctx.file,
-        std::fs::OpenOptions::new()
-            .read(true)
-            .open(&ctx.path)
-            ?,
+        std::fs::OpenOptions::new().read(true).open(&ctx.path)?,
     );
     drop(stale);
     Ok(allocated_bytes(&ctx.file.metadata()?))
@@ -484,13 +468,29 @@ fn set_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
 fn get_xattr(path: &Path, name: &str) -> io::Result<Vec<u8>> {
     let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
     let cname = std::ffi::CString::new(name)?;
-    let n = unsafe { libc::getxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+    let n = unsafe {
+        libc::getxattr(
+            cpath.as_ptr(),
+            cname.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+        )
+    };
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
     let mut buf = vec![0u8; n as usize];
     let r = unsafe {
-        libc::getxattr(cpath.as_ptr(), cname.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0)
+        libc::getxattr(
+            cpath.as_ptr(),
+            cname.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+            0,
+        )
     };
     if r < 0 {
         return Err(io::Error::last_os_error());
@@ -590,9 +590,7 @@ mod tests {
             .write(true)
             .open(path)
             .unwrap();
-        let extents = crate::core::fs::os::PlatformBackend
-            .extents(&f)
-            .unwrap();
+        let extents = crate::core::fs::os::PlatformBackend.extents(&f).unwrap();
         FileCtx {
             path: path.to_path_buf(),
             file: f,
@@ -615,7 +613,9 @@ mod tests {
     fn live_lzfse_pipeline_flag_and_readback() {
         use std::io::Read as _;
         let Some(dir) = test_dir() else {
-            eprintln!("skip: live_lzfse_pipeline_flag_and_readback (FSCOMPRESS_MACOS_TEST_DIR is not set)");
+            eprintln!(
+                "skip: live_lzfse_pipeline_flag_and_readback (FSCOMPRESS_MACOS_TEST_DIR is not set)"
+            );
             return;
         };
         let path = dir.join("fscompress-live-macos-lzfse");
@@ -644,7 +644,10 @@ mod tests {
 
         // Byte-identical readback — the kernel decompresses on read.
         let mut read_back = Vec::new();
-        std::fs::File::open(&path).unwrap().read_to_end(&mut read_back).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_to_end(&mut read_back)
+            .unwrap();
         assert_eq!(read_back, data);
 
         // The observation, not an assertion: does UF_COMPRESSED appear?
@@ -692,9 +695,7 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
         let mut ctx = make_ctx(&path, data.len() as u64, false);
         ctx.algo = Some((Algo::Zlib, None));
-        let outcome = MACOS_BACKEND
-            .process_file(&mut ctx)
-            .unwrap();
+        let outcome = MACOS_BACKEND.process_file(&mut ctx).unwrap();
         // The class: compressed with a real shrink (64 KiB of 'A' → one
         // small inline block), the flag set, the content intact. The raw
         // xattr is NOT readable afterwards: chflags adopts the decmpfs
@@ -719,7 +720,9 @@ mod tests {
     #[test]
     fn live_zlib_too_large_for_inline() {
         let Some(dir) = test_dir() else {
-            eprintln!("skip: live_zlib_too_large_for_inline (FSCOMPRESS_MACOS_TEST_DIR is not set)");
+            eprintln!(
+                "skip: live_zlib_too_large_for_inline (FSCOMPRESS_MACOS_TEST_DIR is not set)"
+            );
             return;
         };
         let path = dir.join("fscompress-live-macos-zlib-big");
@@ -745,7 +748,11 @@ mod tests {
                 "zlib on a moderately compressible file must skip too-large-for-inline, got {other:?}"
             ),
         }
-        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino_before, "skip must not touch the file");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().ino(),
+            ino_before,
+            "skip must not touch the file"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), data);
         std::fs::remove_file(&path).unwrap();
     }
@@ -764,14 +771,18 @@ mod tests {
         // urandom: real incompressibility, not a PRNG guess.
         let data: Vec<u8> = (0..128 * 1024).map(|_| 0u8).collect();
         let mut f = std::fs::File::create(&path).unwrap();
-        std::io::copy(&mut std::process::Command::new("head")
-            .args(["-c", "131072", "/dev/urandom"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
-            .stdout
-            .take()
-            .unwrap(), &mut f).unwrap();
+        std::io::copy(
+            &mut std::process::Command::new("head")
+                .args(["-c", "131072", "/dev/urandom"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+                .stdout
+                .take()
+                .unwrap(),
+            &mut f,
+        )
+        .unwrap();
         drop(f);
         let original = std::fs::read(&path).unwrap();
         let ino_before = std::fs::metadata(&path).unwrap().ino();
@@ -781,9 +792,14 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino_before);
         assert_eq!(std::fs::read(&path).unwrap(), original);
         // No leftover temporaries.
-        let leftovers: Vec<_> = std::fs::read_dir(dir).unwrap()
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".fscompress-tmp-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".fscompress-tmp-")
+            })
             .collect();
         assert!(leftovers.is_empty(), "the grew path must delete its temp");
         std::fs::remove_file(&path).unwrap();

@@ -63,7 +63,7 @@ impl Runs {
     /// effective floor, since a non-empty aligned interior is at least one
     /// block and sub-block edges are trimmed away. Runs are returned
     /// sorted, non-overlapping, block-aligned.
-    pub fn from_parts(&self, parts: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    pub fn planned_parts(&self, parts: &[(u64, u64)]) -> Vec<(u64, u64)> {
         let bs = self.block_size;
         let mut parts = parts.to_vec();
         parts.sort_unstable_by_key(|&(off, len)| (off, len));
@@ -143,7 +143,7 @@ mod tests {
         buf[1212..].fill(0);
         let planner = Runs::new(1, 0);
         assert_eq!(
-            planner.from_parts(&scan_split(&buf, 1024)),
+            planner.planned_parts(&scan_split(&buf, 1024)),
             vec![(0, 700), (1212, 7 * 1024 - 1212)]
         );
     }
@@ -153,7 +153,7 @@ mod tests {
         let buf = vec![0u8; 3 * 4096];
         let planner = Runs::new(4096, 4096);
         assert_eq!(
-            planner.from_parts(&scan_split(&buf, 1024)),
+            planner.planned_parts(&scan_split(&buf, 1024)),
             vec![(0, 3 * 4096)]
         );
     }
@@ -162,7 +162,7 @@ mod tests {
     fn no_zeros_no_runs() {
         let buf = vec![7u8; 4096];
         let planner = Runs::new(4096, 4096);
-        assert!(planner.from_parts(&scan_split(&buf, 512)).is_empty());
+        assert!(planner.planned_parts(&scan_split(&buf, 512)).is_empty());
     }
 
     #[test]
@@ -170,9 +170,9 @@ mod tests {
         let mut buf = vec![0u8; 4096];
         buf[1000] = 1; // two runs: 1000 and 3095 bytes, both below 4096
         let planner = Runs::new(1, 4096);
-        assert!(planner.from_parts(&scan_buf(&buf, 0)).is_empty());
+        assert!(planner.planned_parts(&scan_buf(&buf, 0)).is_empty());
         assert_eq!(
-            Runs::new(1, 4096).from_parts(&[(0, 4096)]),
+            Runs::new(1, 4096).planned_parts(&[(0, 4096)]),
             vec![(0, 4096)],
             "a run of exactly the threshold is kept"
         );
@@ -183,12 +183,12 @@ mod tests {
         let planner = Runs::new(4096, 1);
         // 8193 zero bytes from offset 1: the aligned interior is
         // [4096, 8192) — one block.
-        assert_eq!(planner.from_parts(&[(1, 8193)]), vec![(4096, 4096)]);
+        assert_eq!(planner.planned_parts(&[(1, 8193)]), vec![(4096, 4096)]);
         // A run shorter than one block, starting mid-block: nothing is
         // left after trimming.
-        assert!(planner.from_parts(&[(1, 4097)]).is_empty());
+        assert!(planner.planned_parts(&[(1, 4097)]).is_empty());
         // A sub-block run at a block edge: also nothing.
-        assert!(planner.from_parts(&[(0, 100)]).is_empty());
+        assert!(planner.planned_parts(&[(0, 100)]).is_empty());
     }
 
     #[test]
@@ -199,7 +199,7 @@ mod tests {
         buf[8192..12288].fill(255);
         let planner = Runs::new(4096, 4096);
         assert_eq!(
-            planner.from_parts(&scan_split(&buf, 4096)),
+            planner.planned_parts(&scan_split(&buf, 4096)),
             vec![(0, 8192), (12288, 4096)]
         );
     }
@@ -209,7 +209,7 @@ mod tests {
         // EOF at 16385: the end run's aligned end is 16384.
         let planner = Runs::new(4096, 1);
         assert_eq!(
-            planner.from_parts(&[(12288, 16385 - 12288)]),
+            planner.planned_parts(&[(12288, 16385 - 12288)]),
             vec![(12288, 4096)]
         );
     }
@@ -220,8 +220,8 @@ mod tests {
         // alignment itself: only whole-block interiors survive, so zero
         // cannot degrade into "punch unaligned bytes".
         let planner = Runs::new(4096, 0);
-        assert_eq!(planner.from_parts(&[(4096, 4096)]), vec![(4096, 4096)]);
-        assert!(planner.from_parts(&[(1, 4097)]).is_empty());
+        assert_eq!(planner.planned_parts(&[(4096, 4096)]), vec![(4096, 4096)]);
+        assert!(planner.planned_parts(&[(1, 4097)]).is_empty());
     }
 
     #[test]
@@ -230,7 +230,7 @@ mod tests {
         // (0,40) and (40,40) abut into one run; the gap at 80..100 and the
         // unsorted input must not confuse the merge.
         assert_eq!(
-            planner.from_parts(&[(100, 40), (40, 40), (0, 40)]),
+            planner.planned_parts(&[(100, 40), (40, 40), (0, 40)]),
             vec![(0, 80), (100, 40)]
         );
     }
@@ -238,9 +238,12 @@ mod tests {
     #[test]
     fn abutting_fragments_merge_gapped_ones_do_not() {
         let planner = Runs::new(1, 1);
-        assert_eq!(planner.from_parts(&[(0, 100), (100, 100)]), vec![(0, 200)]);
         assert_eq!(
-            planner.from_parts(&[(0, 100), (101, 100)]),
+            planner.planned_parts(&[(0, 100), (100, 100)]),
+            vec![(0, 200)]
+        );
+        assert_eq!(
+            planner.planned_parts(&[(0, 100), (101, 100)]),
             vec![(0, 100), (101, 100)]
         );
     }
@@ -272,7 +275,7 @@ mod tests {
             min_hole_size in proptest::sample::select(vec![0u64, 1, 4096, 1 << 20]),
         ) {
             let planner = Runs::new(block_size, min_hole_size);
-            let whole = planner.from_parts(&scan_buf(&buf, 0));
+            let whole = planner.planned_parts(&scan_buf(&buf, 0));
 
             let mut bounds = bounds;
             bounds.sort_unstable();
@@ -286,7 +289,7 @@ mod tests {
                 }
                 start = b;
             }
-            prop_assert_eq!(planner.from_parts(&parts), whole.clone());
+            prop_assert_eq!(planner.planned_parts(&parts), whole.clone());
 
             for (off, len) in &whole {
                 prop_assert_eq!(off % block_size, 0);

@@ -206,16 +206,17 @@ pub fn parse_retrieval_pointers(buf: &[u8]) -> io::Result<RetrievalMap> {
     let rd_i64 = |off: usize| i64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
     let extent_count = rd_u32(0) as u64;
     let starting_vcn = rd_i64(8);
-    let needed =
-        RETRIEVAL_HEADER_LEN as u64
-            + extent_count
-                .checked_mul(RETRIEVAL_PAIR_LEN as u64)
-                .ok_or_else(|| {
-                    io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("retrieval-pointers extent count {extent_count} overflows the byte math"),
-        )
-                })?;
+    let needed = RETRIEVAL_HEADER_LEN as u64
+        + extent_count
+            .checked_mul(RETRIEVAL_PAIR_LEN as u64)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "retrieval-pointers extent count {extent_count} overflows the byte math"
+                    ),
+                )
+            })?;
     if (buf.len() as u64) < needed {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -585,8 +586,8 @@ mod tests {
     // --- retrieval pointers (Windows decision logic) ----------------------
 
     use super::{
-        parse_retrieval_pointers, retrieval_extents, win32_unsupported_volume_error, RetrievalMap,
-        LCN_HOLE, RETRIEVAL_HEADER_LEN, RETRIEVAL_PAIR_LEN,
+        LCN_HOLE, RETRIEVAL_HEADER_LEN, RETRIEVAL_PAIR_LEN, RetrievalMap, parse_retrieval_pointers,
+        retrieval_extents, win32_unsupported_volume_error,
     };
     use crate::core::fs::{FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_LAST};
 
@@ -896,7 +897,7 @@ mod tests {
 
     // --- block cloning (task 4 decision logic) ----------------------------
 
-    use super::{clone_region_legal, win32_dedup_verdict, MAX_CLONE_REGION};
+    use super::{MAX_CLONE_REGION, clone_region_legal, win32_dedup_verdict};
     use crate::core::fs::DedupOutcome;
 
     #[test]

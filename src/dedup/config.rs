@@ -38,7 +38,9 @@ pub enum ConfigError {
     BlockSizeNotPowerOfTwo(u32),
     #[error("--min-match ({min_match}) must be at least --block-size ({block_size})")]
     MinMatchTooSmall { min_match: u64, block_size: u32 },
-    #[error("--block-size ({block_size}) must be a multiple of the filesystem block size ({fs_block_size})")]
+    #[error(
+        "--block-size ({block_size}) must be a multiple of the filesystem block size ({fs_block_size})"
+    )]
     BlockSizeNotMultipleOfFsBlock { block_size: u32, fs_block_size: u32 },
     #[error("--dedupe-only requires --hashfile")]
     HashfileRequired,

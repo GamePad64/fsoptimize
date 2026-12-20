@@ -142,7 +142,10 @@ pub fn parse_resource_fork(bytes: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         offsets.push(u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize);
     }
     if offsets.windows(2).any(|w| w[1] < w[0]) || *offsets.last().unwrap() > bytes.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk offsets"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad chunk offsets",
+        ));
     }
     let mut chunks = Vec::with_capacity(offsets.len());
     let mut start = table_bytes;
@@ -164,7 +167,7 @@ mod sys {
     // workspace, algo) -> compressed size, 0 on failure/overflow; workspace
     // is unused (NULL) for LZFSE and ZLIB per the SDK header comments.
     #[link(name = "compression")]
-    extern "C" {
+    unsafe extern "C" {
         pub fn compression_encode_buffer(
             dst: *mut u8,
             dst_size: usize,
@@ -365,7 +368,10 @@ mod tests {
         assert_eq!(out, input);
         // The xattr head the route would write alongside this fork.
         let xattr = build_decmpfs_xattr(decmpfs_type, input.len() as u64);
-        assert_eq!(parse_decmpfs_xattr(&xattr).unwrap(), (decmpfs_type, input.len() as u64));
+        assert_eq!(
+            parse_decmpfs_xattr(&xattr).unwrap(),
+            (decmpfs_type, input.len() as u64)
+        );
     }
 
     /// Step 4 of the brief, live on franklin: LZFSE round-trip is
@@ -392,12 +398,17 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_compress_encode_grown_returns_none() {
-        let random: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let random: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
         // Not guaranteed None for any PRNG, but assert the wrapper returns
         // *either* a valid round-trip or None, never a wrong-size buffer.
         match encode_buffer(&random, COMPRESSION_ZLIB) {
             None => {}
-            Some(c) => assert_eq!(decode_buffer(&c, random.len(), COMPRESSION_ZLIB).unwrap(), random),
+            Some(c) => assert_eq!(
+                decode_buffer(&c, random.len(), COMPRESSION_ZLIB).unwrap(),
+                random
+            ),
         }
     }
 }

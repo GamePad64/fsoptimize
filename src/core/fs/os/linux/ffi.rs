@@ -8,7 +8,7 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-use rustix::ioctl::{self, opcode, Direction, Updater};
+use rustix::ioctl::{self, Direction, Updater, opcode};
 
 // _IOWR('f', 11, struct fiemap), sizeof(struct fiemap) == 32
 pub const FS_IOC_FIEMAP: ioctl::Opcode = opcode::from_components(

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use crate::compress::cli::{parse_algo, Algo, AlgoError};
+use crate::compress::cli::{Algo, AlgoError, parse_algo};
 
 use crate::plan::Phase;
 
@@ -181,7 +181,8 @@ impl Config {
             Some(s) => Some(parse_algo(s)?),
             None => None,
         };
-        let min_match = crate::sparse::cli::parse_size(&args.min_match).map_err(ConfigError::MinMatch)?;
+        let min_match =
+            crate::sparse::cli::parse_size(&args.min_match).map_err(ConfigError::MinMatch)?;
         let block_size =
             crate::sparse::cli::parse_size(&args.block_size).map_err(ConfigError::BlockSize)?;
         let block_size = u32::try_from(block_size).map_err(|_| ConfigError::BlockSizeTooLarge)?;

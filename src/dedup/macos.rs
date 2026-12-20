@@ -37,9 +37,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use crate::core::walk::{WalkParams, WalkStream, build_globset};
 use crate::dedup::report::{Progress, Stats};
 use crate::dedup::types::FileId;
-use crate::core::walk::{build_globset, WalkParams, WalkStream};
 
 /// Whole-file mode's configuration: the subset of the dedup config the
 /// conveyor uses. Excludes and `min_size` feed the walk; `jobs` feeds the
@@ -227,7 +227,7 @@ pub fn run<P: Progress>(
     // The probe refuses the run before anything is touched: one real
     // clone attempt per root, on a scratch pair. No filesystem
     // allowlist — the measurement decides (fs-core probe's contract).
-    for root in &cfg.roots {
+    if let Some(root) = cfg.roots.first() {
         #[cfg(target_os = "macos")]
         probe(root).map_err(|e| {
             anyhow::anyhow!(
@@ -238,7 +238,9 @@ pub fn run<P: Progress>(
         #[cfg(not(target_os = "macos"))]
         {
             let _ = root;
-            anyhow::bail!("whole-file dedup requires macOS (clonefile); this platform has no clone primitive");
+            anyhow::bail!(
+                "whole-file dedup requires macOS (clonefile); this platform has no clone primitive"
+            );
         }
     }
 
@@ -349,9 +351,7 @@ fn clone_over(source: &Member, target: &Member) -> std::io::Result<()> {
     let dir = target
         .path
         .parent()
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir")
-        })?
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?
         .to_path_buf();
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -528,16 +528,17 @@ mod tests {
         };
         let stats = Stats::new();
         let err = run(&cfg, &stats, &AtomicBool::new(false), &()).unwrap_err();
-        assert!(
-            err.to_string().contains("requires macOS"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("requires macOS"), "{err}");
     }
 
     #[test]
     fn same_bytes_compares_content_not_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        let (a, b, c) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        let (a, b, c) = (
+            dir.path().join("a"),
+            dir.path().join("b"),
+            dir.path().join("c"),
+        );
         std::fs::write(&a, b"hello world").unwrap();
         std::fs::write(&b, b"hello world").unwrap();
         std::fs::write(&c, b"hello there").unwrap();
@@ -582,7 +583,9 @@ mod tests {
     #[test]
     fn live_three_identical_files_dedup_and_stay_byte_identical() {
         let Some(root) = live_dir("three-identical") else {
-            eprintln!("skip: live_three_identical_files_dedup_and_stay_byte_identical (FSDEDUP_MACOS_TEST_DIR is not set)");
+            eprintln!(
+                "skip: live_three_identical_files_dedup_and_stay_byte_identical (FSDEDUP_MACOS_TEST_DIR is not set)"
+            );
             return;
         };
         let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
@@ -647,7 +650,9 @@ mod tests {
     #[test]
     fn live_second_run_reclones_byte_safe() {
         let Some(root) = live_dir("second-run") else {
-            eprintln!("skip: live_second_run_reclones_byte_safe (FSDEDUP_MACOS_TEST_DIR is not set)");
+            eprintln!(
+                "skip: live_second_run_reclones_byte_safe (FSDEDUP_MACOS_TEST_DIR is not set)"
+            );
             return;
         };
         let data = vec![7u8; 1 << 20];

@@ -18,15 +18,15 @@ mod sparse;
 
 use std::io::Write;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use cli::{Args, Config};
 use engine::PhaseCtx;
-use plan::{render, Plan};
+use plan::{Plan, render};
 
 fn main() -> ExitCode {
     let args = Args::parse();
@@ -228,12 +228,7 @@ mod tests {
             skipped_io_error: 0,
             interrupted: false,
         };
-        let mut cfg = Config::from_args(&Args::parse_from([
-            "fsoptimize",
-            "-s",
-            "/data",
-        ]))
-        .unwrap();
+        let mut cfg = Config::from_args(&Args::parse_from(["fsoptimize", "-s", "/data"])).unwrap();
 
         let reports = engine::PhaseReports {
             sparse: Some(summary),
@@ -293,14 +288,11 @@ mod e2e {
     use std::os::unix::fs::MetadataExt; // mtime_nsec
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     use crate::core::fs::os::linux::LinuxBackend;
-    use crate::core::fs::{
-        FsBackend, FIEMAP_EXTENT_ENCODED,
-        FIEMAP_EXTENT_SHARED,
-    };
+    use crate::core::fs::{FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_SHARED, FsBackend};
 
     use super::*;
     use crate::plan::Plan;
@@ -446,7 +438,6 @@ mod e2e {
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
-
 
     // --- (b) the ordering contract, read back from the data ---
 
@@ -702,12 +693,7 @@ mod e2e {
         // The compress skipped>0 -> 2 arm, reachable on every machine: a
         // procfs file is an unsupported-fs skip for sure, no dependence
         // on this appliance's encoding habits.
-        let cfg = cfg_for(&[
-            "--no-progress",
-            "-c",
-            "--strict",
-            "/proc/version",
-        ]);
+        let cfg = cfg_for(&["--no-progress", "-c", "--strict", "/proc/version"]);
         let reports = run_engine(&cfg, Arc::new(AtomicBool::new(false)));
         let c = reports
             .compress
@@ -735,11 +721,7 @@ mod e2e {
 
         // The initial run produces the sharing: dedup alone, so the pair
         // is shared but NOT compressed.
-        let cfg1 = cfg_for(&[
-            "--no-progress",
-            "-d",
-            dir.path().to_str().unwrap(),
-        ]);
+        let cfg1 = cfg_for(&["--no-progress", "-d", dir.path().to_str().unwrap()]);
         let r1 = run_engine(&cfg1, Arc::new(AtomicBool::new(false)));
         r1.dedup.expect("the dedup phase must run");
 

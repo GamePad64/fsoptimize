@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use crate::dedup::types::{FileId, Match};
 use crate::core::fs::{DedupOutcome, Extent, FsBackend};
+use crate::dedup::types::{FileId, Match};
 
 /// Потолок длины одного вызова FIDEDUPERANGE. Ядро само режет длинные
 /// запросы, но явное разбиение делает прогресс наблюдаемым и позволяет
@@ -238,9 +238,9 @@ impl PlannedRanges {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dedup::types::{FileId, FileRef, Location, Match};
     use crate::core::fs::fake::FakeBackend;
-    use crate::core::fs::{ExtentFlags, FsBackend, FIEMAP_EXTENT_LAST};
+    use crate::core::fs::{ExtentFlags, FIEMAP_EXTENT_LAST, FsBackend};
+    use crate::dedup::types::{FileId, FileRef, Location, Match};
 
     const BS: u32 = 4096;
 

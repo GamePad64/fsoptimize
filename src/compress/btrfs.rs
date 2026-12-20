@@ -35,7 +35,13 @@ fn compress_args(algo: Option<(Algo, Option<i8>)>) -> io::Result<(u64, u32)> {
         Algo::Lzo => ffi::BTRFS_COMPRESS_LZO,
         // NTFS-only algorithms never reach this backend: routing rejects
         // them on btrfs before any per-file work starts.
-        Algo::Lznt1 | Algo::Xpress4k | Algo::Xpress8k | Algo::Xpress16k | Algo::Lzx | Algo::Lz4 | Algo::Lzfse => {
+        Algo::Lznt1
+        | Algo::Xpress4k
+        | Algo::Xpress8k
+        | Algo::Xpress16k
+        | Algo::Lzx
+        | Algo::Lz4
+        | Algo::Lzfse => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("algorithm {} is not supported on btrfs", kind.name()),
@@ -321,7 +327,10 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let exts = vec![extent(data.len() as u64, crate::core::fs::FIEMAP_EXTENT_LAST)];
+        let exts = vec![extent(
+            data.len() as u64,
+            crate::core::fs::FIEMAP_EXTENT_LAST,
+        )];
         let mut c = ctx(exts, &f, &path);
         c.algo = Some((Algo::Zstd, Some(15)));
         let outcome = Btrfs.process_file(&mut c).unwrap();
@@ -373,7 +382,10 @@ mod tests {
             skip_shared: false,
             release_blocks: false,
         };
-        assert_eq!(Btrfs.process_file(&mut c).unwrap(), Outcome::AlreadyCompressed);
+        assert_eq!(
+            Btrfs.process_file(&mut c).unwrap(),
+            Outcome::AlreadyCompressed
+        );
         assert_eq!(std::fs::read(&path).unwrap(), data, "content changed");
     }
 }

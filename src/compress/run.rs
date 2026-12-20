@@ -20,10 +20,10 @@ use anyhow::Context;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 
+use crate::core::fs::FsBackend;
+use crate::core::fs::os::PlatformBackend;
 #[cfg(target_os = "linux")]
 use crate::core::fs::os::linux::ffi as core_ffi;
-use crate::core::fs::os::PlatformBackend;
-use crate::core::fs::FsBackend;
 use crate::core::id::FileId;
 use crate::core::walk::{WalkEntry, WalkParams, WalkStream};
 
@@ -32,12 +32,12 @@ use crate::compress::backend::allocated_bytes;
 use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind};
 #[cfg(target_os = "linux")]
 use crate::compress::btrfs::Btrfs;
-#[cfg(target_os = "linux")]
-use crate::compress::f2fs_backend::F2FS_BACKEND;
 use crate::compress::cli::{Algo, Config};
 use crate::compress::decide;
 #[cfg(target_os = "linux")]
 use crate::compress::decide::Decision;
+#[cfg(target_os = "linux")]
+use crate::compress::f2fs_backend::F2FS_BACKEND;
 use crate::compress::fskind::{self, Kind};
 use crate::compress::rewrite;
 #[cfg(target_os = "windows")]
@@ -115,7 +115,8 @@ impl Backend for NtfsSwapBackend {
         // recorded only to keep the counters aligned; the report must not
         // present the delta as a saving (delta_known: false below).
         let allocated_before = allocated_bytes(&ctx.file.metadata()?);
-        if !crate::compress::ntfs_probe::ntfs3_supports_compress_cached(&parent_dir_of(&ctx.path))? {
+        if !crate::compress::ntfs_probe::ntfs3_supports_compress_cached(&parent_dir_of(&ctx.path))?
+        {
             return Ok(Outcome::Skipped(SkipKind::CompressionUnsupported));
         }
         let ranges = decide::data_ranges(&ctx.extents);
@@ -206,7 +207,8 @@ static REJECTION_REASONS: OnceLock<HashMap<(&'static str, &'static str), &'stati
 pub(crate) fn rejected_reason(template: &'static str, algo: &Algo) -> &'static str {
     let table = REJECTION_REASONS.get_or_init(|| {
         let mut m = HashMap::new();
-        let templates: [(&'static str, fn(&str) -> String); 6] = [
+        type ReasonTemplate = (&'static str, fn(&str) -> String);
+        let templates: [ReasonTemplate; 6] = [
             ("zfs", |n| {
                 format!("algo-rejected-zfs-{n} (remedy: zfs set compression=<algo> <dataset>)")
             }),
@@ -450,22 +452,22 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
     // Spec section 2.2: --algo has no per-file knob outside btrfs; refuse
     // the file naming the property command to run instead. The help text
     // promises exactly this.
-    if let Some((algo, level)) = cfg.algo {
-        if let Some((reason, skip_kind)) = algo_rejection(kind, &algo, level) {
-            if let SkipKind::AlgoRejected { remedy, .. } = &skip_kind {
-                tracing::warn!(
-                    path = %entry.path.display(),
-                    remedy,
-                    "--algo has no per-file knob on this filesystem"
-                );
-            }
-            let shared_bytes = 0;
-            let _ = skip_kind;
-            return Counted::Skipped {
-                reason,
-                shared_bytes,
-            };
+    if let Some((algo, level)) = cfg.algo
+        && let Some((reason, skip_kind)) = algo_rejection(kind, &algo, level)
+    {
+        if let SkipKind::AlgoRejected { remedy, .. } = &skip_kind {
+            tracing::warn!(
+                path = %entry.path.display(),
+                remedy,
+                "--algo has no per-file knob on this filesystem"
+            );
         }
+        let shared_bytes = 0;
+        let _ = skip_kind;
+        return Counted::Skipped {
+            reason,
+            shared_bytes,
+        };
     }
 
     // The macOS Already marker (UF_COMPRESSED in st_flags) must be read
@@ -627,7 +629,10 @@ impl Stats {
                 } else {
                     // delta_known=false without a reason: count honestly,
                     // render under the generic phrasing.
-                    *self.no_delta_known.entry("no size delta available").or_default() += 1;
+                    *self
+                        .no_delta_known
+                        .entry("no size delta available")
+                        .or_default() += 1;
                 }
             }
             Counted::Already => self.already += 1,
@@ -1160,7 +1165,9 @@ mod tests {
             allocated_before: 1 << 20,
             allocated_after: 1 << 20,
             delta_known: false,
-            no_delta_reason: Some("blocks held; space visible after F2FS_IOC_RELEASE_COMPRESS_BLOCKS"),
+            no_delta_reason: Some(
+                "blocks held; space visible after F2FS_IOC_RELEASE_COMPRESS_BLOCKS",
+            ),
             unshared: 0,
         });
         stats.record(&Counted::Already);
@@ -1385,16 +1392,20 @@ mod tests {
         assert!(algo_rejection(Kind::Apfs, &Algo::Zlib, Some(9)).is_some());
         assert!(algo_rejection(Kind::Apfs, &Algo::Lzfse, Some(1)).is_some());
         // Everything else: rejected, naming the remedy.
-        for algo in [Algo::Zstd, Algo::Lzo, Algo::Lz4, Algo::Lznt1, Algo::Xpress8k, Algo::Lzx] {
+        for algo in [
+            Algo::Zstd,
+            Algo::Lzo,
+            Algo::Lz4,
+            Algo::Lznt1,
+            Algo::Xpress8k,
+            Algo::Lzx,
+        ] {
             let (reason, SkipKind::AlgoRejected { remedy, .. }) =
                 algo_rejection(Kind::Apfs, &algo, None).unwrap()
             else {
                 panic!("must be AlgoRejected for {algo:?}");
             };
-            assert!(
-                reason.starts_with("algo-rejected-macos-"),
-                "{reason}"
-            );
+            assert!(reason.starts_with("algo-rejected-macos-"), "{reason}");
             assert!(remedy.contains("--algo lzfse|zlib"), "{remedy}");
         }
     }

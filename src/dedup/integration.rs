@@ -9,20 +9,20 @@ use std::io::Write;
 use std::os::linux::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use dashmap::DashMap;
 use crate::core::db::{Db, DbWriter, Write as DbWrite};
-use crate::dedup::config::Config;
 use crate::core::fs::os::linux::LinuxBackend;
 use crate::core::fs::probe::probe;
 use crate::core::fs::{Capabilities, Extent, FsBackend};
+use crate::core::walk::{self, WalkParams};
+use crate::dedup::config::Config;
 use crate::dedup::index::memory::MemoryIndex;
 use crate::dedup::pipeline::{self, CapsCache, Modes, Stores};
 use crate::dedup::report::Stats;
-use crate::core::walk::{self, WalkParams};
 use crate::dedup::types::Location;
+use dashmap::DashMap;
 
 fn test_root() -> PathBuf {
     std::env::var("FSDEDUP_TEST_DIR")

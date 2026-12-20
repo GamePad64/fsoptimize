@@ -2,9 +2,9 @@ use std::io;
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::dedup::types::{Anchor, FileRef, Location};
 use crate::core::fs::cursor::ForwardCursor;
 use crate::core::fs::{Extent, FsBackend};
+use crate::dedup::types::{Anchor, FileRef, Location};
 
 #[derive(Debug, Clone, Copy)]
 pub struct HashParams {
@@ -67,12 +67,12 @@ pub fn anchors<B: FsBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dedup::types::{FileId, FileRef};
     use crate::core::fs::fake::FakeBackend;
     use crate::core::fs::{
-        Extent, ExtentFlags, FsBackend, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_LAST,
-        FIEMAP_EXTENT_UNWRITTEN,
+        Extent, ExtentFlags, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_LAST,
+        FIEMAP_EXTENT_UNWRITTEN, FsBackend,
     };
+    use crate::dedup::types::{FileId, FileRef};
 
     const BS: u32 = 4096;
 

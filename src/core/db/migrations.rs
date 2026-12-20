@@ -5,7 +5,7 @@
 //! only add new ones. Each step names its owning tool.
 
 use rusqlite::Connection;
-use rusqlite_migration::{Error, Migrations, M};
+use rusqlite_migration::{Error, M, Migrations};
 
 pub fn to_latest(conn: &mut Connection) -> Result<(), Error> {
     Migrations::new(vec![

@@ -15,10 +15,13 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use rayon::prelude::*;
 
+use crate::core::db::{Db, DbWriter, Write};
+use crate::core::fs::{Capabilities, FsBackend};
+use crate::core::walk::WalkEntry;
 use crate::dedup::config::Config;
 use crate::dedup::index::Index;
 use crate::dedup::report::{Progress, SkipReason, Stats};
@@ -27,9 +30,6 @@ use crate::dedup::stage::hash::{self, HashParams};
 use crate::dedup::stage::matcher::{self, MatchParams};
 use crate::dedup::types::{FileRef, Pair};
 use crate::dedup::walk_filter::{self, Decision};
-use crate::core::db::{Db, DbWriter, Write};
-use crate::core::fs::{Capabilities, FsBackend};
-use crate::core::walk::WalkEntry;
 
 /// Run modes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -146,27 +146,29 @@ pub fn run<B: FsBackend, P: Progress>(
             .map(|_| {
                 let rx = Arc::clone(&pair_rx);
                 let ctx = &d_ctx;
-                s.spawn(move || loop {
-                    let p = match rx.lock().expect("pair channel mutex poisoned").recv() {
-                        Ok(p) => p,
-                        Err(_) => break, // senders are gone: nothing left to drain
-                    };
-                    if ctx.stop.load(Relaxed) {
-                        // Invariant: drain-and-discard on stop, never exit.
-                        // The receivers must outlive the senders — a hash
-                        // worker blocked on a full pair channel wakes only
-                        // when a receiver takes an item, so a dedup stage
-                        // that quit on its first post-stop pair would turn
-                        // any stop into a deadlock the moment the dedup
-                        // and hashing worker counts diverge (Task 9's
-                        // `--dedup-jobs`). Discarding is correct: after a
-                        // stop nothing further may execute anyway, and the
-                        // hashing stage sheds its own queued work per file.
-                        continue;
-                    }
-                    if let Err(e) = try_dedup(ctx, &p) {
-                        tracing::warn!(error = %e, "dedup attempt failed");
-                        ctx.stats.skip(Stats::classify(&e));
+                s.spawn(move || {
+                    loop {
+                        let p = match rx.lock().expect("pair channel mutex poisoned").recv() {
+                            Ok(p) => p,
+                            Err(_) => break, // senders are gone: nothing left to drain
+                        };
+                        if ctx.stop.load(Relaxed) {
+                            // Invariant: drain-and-discard on stop, never exit.
+                            // The receivers must outlive the senders — a hash
+                            // worker blocked on a full pair channel wakes only
+                            // when a receiver takes an item, so a dedup stage
+                            // that quit on its first post-stop pair would turn
+                            // any stop into a deadlock the moment the dedup
+                            // and hashing worker counts diverge (Task 9's
+                            // `--dedup-jobs`). Discarding is correct: after a
+                            // stop nothing further may execute anyway, and the
+                            // hashing stage sheds its own queued work per file.
+                            continue;
+                        }
+                        if let Err(e) = try_dedup(ctx, &p) {
+                            tracing::warn!(error = %e, "dedup attempt failed");
+                            ctx.stats.skip(Stats::classify(&e));
+                        }
                     }
                 })
             })
@@ -571,14 +573,14 @@ fn try_dedup<B: FsBackend>(ctx: &DedupCtx<B>, pair: &Pair) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::fs::fake::{FakeBackend, FakeHandle};
+    use crate::core::fs::{Capabilities, DedupOutcome, Extent, ExtentFlags, FIEMAP_EXTENT_LAST};
+    use crate::core::walk::WalkEntry;
     use crate::dedup::config::Config;
     use crate::dedup::index::memory::MemoryIndex;
     use crate::dedup::index::sqlite::{PendingClaim, SqliteIndex};
     use crate::dedup::types::{FileId, Location};
     use dashmap::DashMap;
-    use crate::core::fs::fake::{FakeBackend, FakeHandle};
-    use crate::core::fs::{Capabilities, DedupOutcome, Extent, ExtentFlags, FIEMAP_EXTENT_LAST};
-    use crate::core::walk::WalkEntry;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     use std::time::Duration;
