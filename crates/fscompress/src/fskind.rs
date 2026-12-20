@@ -97,6 +97,13 @@ pub fn detect(path: &Path) -> io::Result<Kind> {
 /// the kernel's own string, not an API contract — Darwin reports
 /// lowercase "apfs" (E2E-live-verified on macOS 27.2, where an
 /// exact-case "APFS" match classified every real APFS volume Other).
+/// Dead on a plain Linux build (both detect arms cfg'd out there), so
+/// the gate keeps `cargo check` warning-clean.
+#[cfg(any(
+    not(any(target_os = "linux", target_os = "windows")),
+    target_os = "windows",
+    test
+))]
 fn from_type_name(name: &str) -> Kind {
     if name.eq_ignore_ascii_case("apfs") {
         Kind::Apfs
