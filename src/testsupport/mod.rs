@@ -175,7 +175,9 @@ pub fn volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<T
     // run the inner script via `sh -c` directly — no outer shell, so
     // $(...) and $L expand as root, and no quoting nests.
     let mut parts = root.split_whitespace();
-    let program = parts.next().ok_or_else(|| io::Error::other("empty root helper"))?;
+    let program = parts
+        .next()
+        .ok_or_else(|| io::Error::other("empty root helper"))?;
     let mut cmd = Command::new(program);
     cmd.args(parts);
     cmd.arg("sh").arg("-c").arg(&inner);
