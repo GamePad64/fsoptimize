@@ -347,7 +347,7 @@ fn offset_i64(offset: u64) -> io::Result<i64> {
 /// unsupported skip on FAT/exFAT says why (the flag never *decides*
 /// anything; the empirical probe does).
 pub fn set_sparse<F: std::os::windows::io::AsRawHandle>(file: &F) -> io::Result<()> {
-    let on = FILE_SET_SPARSE_BUFFER { SetSparse: true };
+    let on = FILE_SET_SPARSE_BUFFER { SetSparse: 1 };
     let res = unsafe {
         device_io_control(
             file,
@@ -382,7 +382,11 @@ pub fn set_sparse<F: std::os::windows::io::AsRawHandle>(file: &F) -> io::Result<
 /// every byte in it reads zero — content is preserved by definition, and
 /// `BeyondFinalZero` is the first byte after the range (docs: "the byte
 /// offset of the first byte after the last zero byte").
-pub fn zero_data<F: std::os::windows::io::AsRawHandle>(file: &F, offset: u64, len: u64) -> io::Result<()> {
+pub fn zero_data<F: std::os::windows::io::AsRawHandle>(
+    file: &F,
+    offset: u64,
+    len: u64,
+) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }

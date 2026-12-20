@@ -1,0 +1,96 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            cross: true
+          - os: ubuntu-latest
+            target: riscv64gc-unknown-linux-gnu
+            cross: true
+          # Windows
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+          # macOS
+          - os: macos-13 # last Intel runner
+            target: x86_64-apple-darwin
+          - os: macos-latest # arm64
+            target: aarch64-apple-darwin
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross-compilation linker (Linux cross targets)
+        if: matrix.cross
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu pkg-config
+
+      - name: Build (native)
+        if: ${{ !matrix.cross }}
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Build (cross)
+        if: matrix.cross
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CC_riscv64gc_unknown_linux_gnu: riscv64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          CXX_riscv64gc_unknown_linux_gnu: riscv64-linux-gnu-g++
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Tests (host target only)
+        if: ${{ !matrix.cross }}
+        run: cargo test --release
+        env:
+          FSCOMPRESS_ALLOW_NO_COMPRESSION: "1"
+          FSDEDUP_ALLOW_NO_DEDUP: "1"
+          FSPARSE_ALLOW_NO_PUNCH: "1"
+          FSOPTIMIZE_ALLOW_NO_BTRFS: "1"
+          # Live-filesystem harnesses are env-gated: the vars must be ABSENT
+          # for the live tests to skip, so they are simply not set here.
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fsoptimize-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/fsoptimize
+            target/${{ matrix.target }}/release/fsoptimize.exe
+          if-no-files-found: error
+
+  clippy-fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo clippy -- -D clippy::all -D warnings -A clippy::pedantic
