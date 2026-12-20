@@ -16,6 +16,9 @@
 // module tree is the public contract).
 #![allow(dead_code)]
 
+use std::ops::RangeInclusive;
+use std::str::FromStr;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Algo {
     Zstd,
@@ -110,11 +113,11 @@ impl Algo {
     /// algorithms: zstd -15..=15 (negatives trade ratio for speed), zlib
     /// 1..=9 (Linux btrfs), lz4 3..=16 (the f2fs mount-option range);
     /// lzo, lznt1, the WOF names and lzfse take no level at all.
-    pub fn level_range(self) -> Option<(i8, i8)> {
+    pub fn level_range(self) -> Option<RangeInclusive<i8>> {
         match self {
-            Algo::Zstd => Some((-15, 15)),
-            Algo::Zlib => Some((1, 9)),
-            Algo::Lz4 => Some((3, 16)),
+            Algo::Zstd => Some(-15..=15),
+            Algo::Zlib => Some(1..=9),
+            Algo::Lz4 => Some(3..=16),
             Algo::Lzo
             | Algo::Lznt1
             | Algo::Xpress4k
@@ -242,31 +245,19 @@ pub fn parse_algo(s: &str) -> Result<(Algo, Option<i8>), AlgoError> {
         Some((n, l)) => (n, Some(l)),
         None => (s, None),
     };
-    let algo = match name {
-        "zstd" => Algo::Zstd,
-        "zlib" => Algo::Zlib,
-        "lzo" => Algo::Lzo,
-        "lz4" => Algo::Lz4,
-        "lznt1" => Algo::Lznt1,
-        "xpress4k" => Algo::Xpress4k,
-        "xpress8k" => Algo::Xpress8k,
-        "xpress16k" => Algo::Xpress16k,
-        "lzx" => Algo::Lzx,
-        "lzfse" => Algo::Lzfse,
-        _ => return Err(AlgoError::Unknown(name.to_owned())),
-    };
+    let algo = Algo::from_str(name)?;
     match (level, algo.level_range()) {
         (None, _) => Ok((algo, None)),
         (Some(_), None) => Err(AlgoError::LevelNotAllowed {
             algo: name.to_owned(),
         }),
-        (Some(l), Some((lo, hi))) => match l.parse::<i8>() {
-            Ok(v) if (lo..=hi).contains(&v) => Ok((algo, Some(v))),
+        (Some(l), Some(range)) => match l.parse::<i8>() {
+            Ok(v) if range.contains(&v) => Ok((algo, Some(v))),
             Ok(v) => Err(AlgoError::LevelOutOfRange {
                 algo: name.to_owned(),
                 level: v,
-                lo,
-                hi,
+                lo: *range.start(),
+                hi: *range.end(),
             }),
             Err(_) => Err(AlgoError::BadLevel {
                 algo: name.to_owned(),
@@ -442,9 +433,9 @@ mod tests {
 
     #[test]
     fn level_ranges_match_the_mount_options() {
-        assert_eq!(Algo::Zstd.level_range(), Some((-15, 15)));
-        assert_eq!(Algo::Zlib.level_range(), Some((1, 9)));
-        assert_eq!(Algo::Lz4.level_range(), Some((3, 16)));
+        assert_eq!(Algo::Zstd.level_range(), Some(-15..=15));
+        assert_eq!(Algo::Zlib.level_range(), Some(1..=9));
+        assert_eq!(Algo::Lz4.level_range(), Some(3..=16));
         for algo in [
             Algo::Lzo,
             Algo::Lznt1,
