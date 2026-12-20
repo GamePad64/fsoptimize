@@ -360,90 +360,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
-name = "fs-core"
-version = "0.1.0"
-dependencies = [
- "globset",
- "libc",
- "rusqlite",
- "rusqlite_migration",
- "rustix",
- "tempfile",
- "tracing",
- "walkdir",
- "windows-sys",
-]
-
-[[package]]
-name = "fscompress"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "fs-core",
- "globset",
- "indicatif",
- "libc",
- "rayon",
- "rustix",
- "tempfile",
- "thiserror",
- "tracing",
- "xattr",
-]
-
-[[package]]
-name = "fsdedup"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dashmap",
- "fs-core",
- "multiversion",
- "proptest",
- "rayon",
- "rusqlite",
- "rustix",
- "tempfile",
- "thiserror",
- "tracing",
- "walkdir",
- "wide",
- "xxhash-rust",
-]
-
-[[package]]
 name = "fsoptimize"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "fs-core",
- "fscompress",
- "fsdedup",
- "fsparse",
+ "dashmap",
+ "globset",
  "indicatif",
+ "libc",
+ "multiversion",
+ "proptest",
+ "rayon",
+ "rusqlite",
+ "rusqlite_migration",
+ "rustix",
  "signal-hook",
  "tempfile",
  "thiserror",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "fsparse"
-version = "0.1.0"
-dependencies = [
- "clap",
- "fs-core",
- "libc",
- "proptest",
- "rayon",
- "rusqlite",
- "rustix",
- "tempfile",
- "thiserror",
- "tracing",
+ "walkdir",
+ "wide",
+ "windows-sys",
+ "xattr",
+ "xxhash-rust",
 ]
 
 [[package]]

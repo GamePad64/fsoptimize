@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use fscompress::cli::{parse_algo, Algo, AlgoError};
+use crate::compress::cli::{parse_algo, Algo, AlgoError};
 
 use crate::plan::Phase;
 
@@ -171,7 +171,7 @@ impl Config {
         // One size parser for every passthrough (they are the same shape
         // in fsparse and fsdedup; fsparse's is quoted here).
         let min_hole_size = match &args.min_hole_size {
-            Some(s) => Some(fsparse::cli::parse_size(s).map_err(ConfigError::MinHoleSize)?),
+            Some(s) => Some(crate::sparse::cli::parse_size(s).map_err(ConfigError::MinHoleSize)?),
             None => None,
         };
         let algo = match &args.algo {
@@ -181,9 +181,9 @@ impl Config {
             Some(s) => Some(parse_algo(s)?),
             None => None,
         };
-        let min_match = fsparse::cli::parse_size(&args.min_match).map_err(ConfigError::MinMatch)?;
+        let min_match = crate::sparse::cli::parse_size(&args.min_match).map_err(ConfigError::MinMatch)?;
         let block_size =
-            fsparse::cli::parse_size(&args.block_size).map_err(ConfigError::BlockSize)?;
+            crate::sparse::cli::parse_size(&args.block_size).map_err(ConfigError::BlockSize)?;
         let block_size = u32::try_from(block_size).map_err(|_| ConfigError::BlockSizeTooLarge)?;
         let cfg = Config {
             paths: args.paths.clone(),

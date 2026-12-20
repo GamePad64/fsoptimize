@@ -24,16 +24,16 @@ use std::sync::Arc;
 use anyhow::Context;
 
 #[cfg(not(target_os = "macos"))]
-use fs_core::fs::os::PlatformBackend;
-use fs_core::walk::{self, WalkParams, WalkStream};
+use crate::core::fs::os::PlatformBackend;
+use crate::core::walk::{self, WalkParams, WalkStream};
 
-use fscompress::run as fscompress_run;
-use fsdedup::pipeline::{self, Modes, Stores};
-use fsdedup::report::Stats as DedupStats;
-use fsdedup::setup::{self, StoresBundle};
-use fsparse::cache::Cache;
-use fsparse::probe::PunchSupport;
-use fsparse::run as fsparse_run;
+use crate::compress::run as fscompress_run;
+use crate::dedup::pipeline::{self, Modes, Stores};
+use crate::dedup::report::Stats as DedupStats;
+use crate::dedup::setup::{self, StoresBundle};
+use crate::sparse::cache::Cache;
+use crate::sparse::probe::PunchSupport;
+use crate::sparse::run as fsparse_run;
 
 use crate::cli::Config;
 use crate::plan::{Phase, Plan};
@@ -47,7 +47,7 @@ pub struct PhaseCtx<'a> {
     /// Byte-counter sink for the dedup phase's conveyor (fsdedup's
     /// trait). Two traits, one shape: each library declares its own, so
     /// neither depends on the other's.
-    pub dedup_progress: &'a dyn fsdedup::report::Progress,
+    pub dedup_progress: &'a dyn crate::dedup::report::Progress,
 }
 
 /// What the run did, per phase. `None`: the phase was not selected — or
@@ -83,9 +83,9 @@ trait PhaseDriver {
 
 /// One-tap adapter: the conveyor's progress parameter wants a sized type,
 /// the context carries the sink as a trait object.
-struct DedupSink<'a>(&'a dyn fsdedup::report::Progress);
+struct DedupSink<'a>(&'a dyn crate::dedup::report::Progress);
 
-impl fsdedup::report::Progress for DedupSink<'_> {
+impl crate::dedup::report::Progress for DedupSink<'_> {
     fn inc(&self, bytes: u64) {
         self.0.inc(bytes);
     }
@@ -214,7 +214,7 @@ impl PhaseDriver for RealDriver {
     }
 
     // macOS has no FIDEDUPERANGE surface: the whole-file clonefile mode
-    // replaces the block conveyor there (fsdedup::macos module docs).
+    // replaces the block conveyor there (crate::dedup::macos module docs).
     // Linux keeps the conveyor untouched — one cfg per backend, both
     // methods share the signature.
     #[cfg(target_os = "macos")]
@@ -225,7 +225,7 @@ impl PhaseDriver for RealDriver {
     #[cfg(not(target_os = "macos"))]
     fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
         let cfg = ctx.cfg;
-        let dedup_cfg = fsdedup::config::Config {
+        let dedup_cfg = crate::dedup::config::Config {
             roots: cfg.paths.clone(),
             // Never true here: the wet phases are skipped under a dry run.
             dry_run: cfg.dry_run,
@@ -299,11 +299,11 @@ impl RealDriver {
     /// The macOS dedup phase: fsdedup's whole-file clonefile backend over
     /// the same walk parameters the conveyor would use. No hashfile:
     /// whole-file hashing is cheap enough not to need anchor memory, and
-    /// the anchor schema is a block-conveyor concept (fsdedup::macos
+    /// the anchor schema is a block-conveyor concept (crate::dedup::macos
     /// module docs).
     fn run_dedup_whole_file(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
         let cfg = ctx.cfg;
-        let mac_cfg = fsdedup::macos::Config {
+        let mac_cfg = crate::dedup::macos::Config {
             roots: cfg.paths.clone(),
             dry_run: cfg.dry_run,
             excludes: cfg.excludes.clone(),
@@ -312,7 +312,7 @@ impl RealDriver {
             jobs: cfg.jobs,
         };
         let stats = DedupStats::new();
-        let walk_errors = fsdedup::macos::run(
+        let walk_errors = crate::dedup::macos::run(
             &mac_cfg,
             &stats,
             &ctx.stop,
@@ -326,8 +326,8 @@ impl RealDriver {
 /// The compress phase's configuration, mapped one to one from fsoptimize's
 /// flags. Split from the driver so the report renderer can borrow it for
 /// fscompress's own renderer (the compressed-vs-rewritten verb).
-pub fn compress_config(cfg: &Config) -> anyhow::Result<fscompress::cli::Config> {
-    Ok(fscompress::cli::Config {
+pub fn compress_config(cfg: &Config) -> anyhow::Result<crate::compress::cli::Config> {
+    Ok(crate::compress::cli::Config {
         paths: cfg.paths.clone(),
         // Under a dry run this phase is never reached; the flag is
         // delegated anyway (see the driver).

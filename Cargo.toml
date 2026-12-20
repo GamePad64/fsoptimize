@@ -1,31 +1,49 @@
-[workspace]
-resolver = "2"
-members = [
-    "crates/fs-core",
-    "crates/fscompress",
-    "crates/fsdedup",
-    "crates/fsparse",
-]
-
 [package]
 name = "fsoptimize"
 version = "0.1.0"
 edition = "2021"
-description = "Whole-tree optimizer: composes fsparse, fscompress, and fsdedup in one ordered pass"
+description = "Whole-tree optimizer: composes sparse, compress, and dedup phases in one ordered pass"
 license = "MIT"
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-fs-core = { path = "crates/fs-core" }
-fscompress = { path = "crates/fscompress" }
-fsdedup = { path = "crates/fsdedup" }
-fsparse = { path = "crates/fsparse" }
+dashmap = "6"
+globset = "0.4"
 indicatif = "0.18"
+libc = "0.2"
+multiversion = "0.9"
+rayon = "1"
+rusqlite_migration = "2"
 signal-hook = "0.4"
+tempfile = "3"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+walkdir = "2"
+wide = "0.8"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+] }
 
 [dev-dependencies]
-tempfile = "3"
+proptest = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "std"] }
+xattr = "1"
+
+# macOS links the system sqlite3 via pkg-config (bundled cannot cross-compile
+# to darwin without an osxcross toolchain); Linux/Windows vendor the amalgamation.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rusqlite = { version = "0.40", features = ["bundled"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rusqlite = { version = "0.40" }

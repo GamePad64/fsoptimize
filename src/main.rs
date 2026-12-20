@@ -9,8 +9,12 @@
 //! the outcome to an exit code. The phases run in the engine.
 
 mod cli;
+mod compress;
+mod core;
+mod dedup;
 mod engine;
 mod plan;
+mod sparse;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -73,8 +77,8 @@ fn main() -> ExitCode {
         Bar(bar)
     });
     let (sparse_progress, dedup_progress): (
-        &dyn fsparse::run::Progress,
-        &dyn fsdedup::report::Progress,
+        &dyn crate::sparse::run::Progress,
+        &dyn crate::dedup::report::Progress,
     ) = match &bar {
         Some(b) => (b, b),
         None => (&(), &()),
@@ -120,13 +124,13 @@ fn register_signals(stop: &Arc<AtomicBool>) -> anyhow::Result<()> {
 /// not leave `main` (the family convention).
 struct Bar(ProgressBar);
 
-impl fsparse::run::Progress for Bar {
+impl crate::sparse::run::Progress for Bar {
     fn inc(&self, bytes: u64) {
         self.0.inc(bytes);
     }
 }
 
-impl fsdedup::report::Progress for Bar {
+impl crate::dedup::report::Progress for Bar {
     fn inc(&self, bytes: u64) {
         self.0.inc(bytes);
     }
@@ -145,7 +149,7 @@ fn render_reports(cfg: &Config, reports: &engine::PhaseReports) -> String {
         out.push_str(&format!(
             "{punch}: {}\n{release}: {}\n",
             s.holes,
-            fsdedup::report::format_bytes(s.bytes_released)
+            crate::dedup::report::format_bytes(s.bytes_released)
         ));
         out.push_str(&format!(
             "sparse files: processed {}, skipped {}",
@@ -162,7 +166,7 @@ fn render_reports(cfg: &Config, reports: &engine::PhaseReports) -> String {
     }
     if let Some(c) = &reports.compress {
         let compress_cfg = engine::compress_config(cfg).expect("the mapping that ran the phase");
-        out.push_str(&fscompress::run::render(
+        out.push_str(&crate::compress::run::render(
             &c.stats,
             &compress_cfg,
             c.walk_errors,
@@ -179,7 +183,7 @@ fn render_reports(cfg: &Config, reports: &engine::PhaseReports) -> String {
         out.push_str(&format!(
             "index: {} anchors over {}\n",
             d.stats.anchors.load(std::sync::atomic::Ordering::Relaxed),
-            fsdedup::report::format_bytes(
+            crate::dedup::report::format_bytes(
                 d.stats
                     .bytes_scanned
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -215,7 +219,7 @@ mod tests {
 
     #[test]
     fn the_sparse_section_speaks_woulds_only_when_dry() {
-        let summary = fsparse::run::Summary {
+        let summary = crate::sparse::run::Summary {
             processed: 2,
             holes: 3,
             bytes_released: 384 * 1024,
@@ -264,7 +268,7 @@ mod tests {
         let cfg = Config::from_args(&Args::parse_from(["fsoptimize", "-s", "/data"])).unwrap();
         let reports = engine::PhaseReports {
             dedup: Some(engine::DedupReport {
-                stats: fsdedup::report::Stats::new(),
+                stats: crate::dedup::report::Stats::new(),
                 walk_errors: 3,
             }),
             ..Default::default()
@@ -292,8 +296,8 @@ mod e2e {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
-    use fs_core::fs::os::linux::LinuxBackend;
-    use fs_core::fs::{
+    use crate::core::fs::os::linux::LinuxBackend;
+    use crate::core::fs::{
         FsBackend, FIEMAP_EXTENT_ENCODED,
         FIEMAP_EXTENT_SHARED,
     };
@@ -578,7 +582,7 @@ mod e2e {
         fired: std::sync::atomic::AtomicBool,
     }
 
-    impl fsparse::run::Progress for StopOnFirstInc {
+    impl crate::sparse::run::Progress for StopOnFirstInc {
         fn inc(&self, _bytes: u64) {
             if !self.fired.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
