@@ -126,6 +126,33 @@ Ordered roughly by severity, as triaged in the final whole-branch review.
   corruption. Follow-up direction: detect prior compression at the MFT
   level or via an xattr-based marker in the ntfs3 route.
 
+- **The macOS decmpfs format is undocumented by Apple.** fscompress's
+  macOS route writes the `com.apple.decmpfs` xattr and, above the inline
+  threshold, a compressed resource fork, following the layout
+  reverse-engineered by afsctool — Apple documents neither the on-disk
+  representation nor the type codes (`cmpf` magic, zlib xattr 3, lzfse
+  fork 12), and may change it in any release without notice. Files the
+  route writes read correctly on current macOS — live-verified
+  (2026-12-20, macOS 27.2): the compressed file opens, its content
+  round-trips, and the kernel honors `UF_COMPRESSED` — but this is not
+  a supported Apple interface, and a future macOS that revises the
+  format could leave files fscompress wrote unreadable. Anyone with
+  data they cannot afford to lose on an undocumented format should
+  treat a decmpfs-compressed tree as needing re-verification after each
+  macOS upgrade.
+
+- **macOS clonefile dedup re-runs re-count freed bytes.** APFS exposes
+  no query for "is this extent already shared", so fsdedup's macOS
+  whole-file mode cannot classify a pair as already deduplicated the
+  way the Linux route counts `already shared`: a second run re-hashes,
+  re-groups, and re-clones the identical files (live-verified,
+  2026-12-20 — byte-safe, the clones land on fresh inodes and the
+  content verifies), and its `freed` total counts every target's size
+  again, including bytes that were already shared before the run. The
+  physical delta of a re-run is zero; the report shows it as the full
+  group size. To measure actual second-run savings, compare
+  `st_blocks` totals before and after yourself.
+
 ## Architectural debt worth naming
 
 Three independently-reported minor review items turned out, in the final

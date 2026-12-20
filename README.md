@@ -24,10 +24,10 @@ approximated.
 
 | Tool | Linux | macOS | Windows |
 |---|---|---|---|
-| fsdedup | btrfs, XFS, bcachefs via `FIDEDUPERANGE`; ZFS when its kernel ships it | wave 2 (whole-file `clonefile` mode) | **ReFS only**, via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`; other volumes refuse at startup |
+| fsdedup | btrfs, XFS, bcachefs via `FIDEDUPERANGE`; ZFS when its kernel ships it | APFS: whole-file clones — `clonefile(2)`, identical files only; other volumes refuse | **ReFS only**, via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`; other volumes refuse at startup |
 | fsparse | `fallocate(PUNCH_HOLE)` on filesystems that punch — btrfs, XFS, ext4, f2fs | `fcntl(F_PUNCHHOLE)` — APFS, HFS+ | `FSCTL_SET_ZERO_DATA` on sparse-capable volumes (NTFS, ReFS) |
-| fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite), NTFS (ntfs3 ≥ 6.15, `--algo lznt1` via copy-swap), f2fs (`--algo lz4\|zstd\|lzo`; user-mode ioctl or fs-mode copy-swap; `--release-blocks` for real savings — write-locks until RESERVE) | wave 2 (decmpfs) | NTFS: `--algo lznt1` (`FSCTL_SET_COMPRESSION`, in-place) or `--algo xpress4k\|xpress8k\|xpress16k\|lzx` (WOF, `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses); ReFS/exFAT/FAT skipped loudly |
-| fsoptimize | all three phases | sparse phase only; the dedup phase refuses (no macOS capability probe in v1) and the compress phase skips | sparse phase only; the dedup phase follows the ReFS rule below |
+| fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite), NTFS (ntfs3 ≥ 6.15, `--algo lznt1` via copy-swap), f2fs (`--algo lz4\|zstd\|lzo`; user-mode ioctl or fs-mode copy-swap; `--release-blocks` for real savings — write-locks until RESERVE) | APFS: `--algo lzfse\|zlib` via decmpfs (undocumented Apple format, see KNOWN-ISSUES) | NTFS: `--algo lznt1` (`FSCTL_SET_COMPRESSION`, in-place) or `--algo xpress4k\|xpress8k\|xpress16k\|lzx` (WOF, `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses); ReFS/exFAT/FAT skipped loudly |
+| fsoptimize | all three phases | all three phases; dedup is whole-file clones, compress is decmpfs | sparse phase only; the dedup phase follows the ReFS rule below |
 
 **fsdedup on Windows needs ReFS.** Block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`)
 is a ReFS feature — Windows Server 2016 or later, or a Dev Drive on Windows 11.
@@ -80,10 +80,11 @@ The design doc's testing section
 loop; the step-by-step smoke checklists are the os-port change's task-5
 notes (`task-5-report.md`).
 
-**Wave 2** (designed, not built): fscompress on macOS (decmpfs xattr +
-compressed resource fork) and Windows (`FSCTL_SET_COMPRESSION`), and fsdedup
-on macOS (whole-file identity → `clonefile` + rename swap). The per-OS
-behavior above is v1; see the design doc's wave-2 section for scope.
+**Wave 2** (designed, not built): fscompress on Windows
+(`FSCTL_SET_COMPRESSION`). The macOS wave-2 items — fsdedup whole-file
+`clonefile` and fscompress decmpfs — are built (see the matrix above and
+KNOWN-ISSUES). The per-OS behavior above is v1; see the design doc's
+wave-2 section for scope.
 
 ## How it works
 
@@ -401,6 +402,17 @@ delta available on ntfs3)` without a byte figure. On ntfs3 older than 6.15,
 or on a volume that does not actually compress on write (the startup probe
 compresses a scratch file and checks), files skip loudly as
 `compression-unsupported`. NTFS on macOS is unsupported.
+
+**macOS takes `--algo lzfse|zlib`** via decmpfs — the same undocumented
+per-file format Apple's own tools write: zlib inline in the
+`com.apple.decmpfs` xattr for small files (payload fits 3802 bytes),
+lzfse in 64 KiB chunks in a compressed resource fork above that, and
+`UF_COMPRESSED` set on the inode to commit. Files under 60 KiB skip as
+`too-small`, over 256 MiB as `too-big` (the route reads whole files),
+and a file whose compression grew it skips as `compression-grew`. The
+already-compressed check is `st_flags & UF_COMPRESSED`, made before the
+write open (an `O_RDWR` open strips the flag). The format is
+reverse-engineered, not documented by Apple — see KNOWN-ISSUES.
 
 ### f2fs: the clusters are held until you release them
 
