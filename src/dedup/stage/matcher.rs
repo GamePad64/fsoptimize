@@ -1,8 +1,6 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use wide::CmpEq;
-
 use crate::core::fs::cursor::{BackwardCursor, ForwardCursor};
 use crate::core::fs::{FsBackend, read_exact_at};
 use crate::dedup::types::{Location, Match};
@@ -29,8 +27,8 @@ pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0;
     while i + 32 <= n {
-        let x = wide::u8x32::new(a[i..i + 32].try_into().unwrap());
-        let y = wide::u8x32::new(b[i..i + 32].try_into().unwrap());
+        let x = wide::u8x32::from_array(a[i..i + 32].try_into().unwrap());
+        let y = wide::u8x32::from_array(b[i..i + 32].try_into().unwrap());
         let mask = x.simd_eq(y).to_bitmask();
         if mask != 0xFFFF_FFFF {
             // Бит N маски соответствует байту N окна: длина совпадающего
@@ -54,8 +52,8 @@ pub fn common_suffix(a: &[u8], b: &[u8]) -> usize {
     let mut i = 0;
     while i + 32 <= n {
         let s = n - i - 32;
-        let x = wide::u8x32::new(a[s..s + 32].try_into().unwrap());
-        let y = wide::u8x32::new(b[s..s + 32].try_into().unwrap());
+        let x = wide::u8x32::from_array(a[s..s + 32].try_into().unwrap());
+        let y = wide::u8x32::from_array(b[s..s + 32].try_into().unwrap());
         let mask = x.simd_eq(y).to_bitmask();
         if mask != 0xFFFF_FFFF {
             // Окно читается с конца среза, поэтому байт N окна — это

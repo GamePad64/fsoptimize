@@ -21,8 +21,8 @@ tempfile = "3.27"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
-walkdir = "2"
-wide = "0.8"
+walkdir = "3"
+wide = "1.8"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

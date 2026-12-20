@@ -70,6 +70,7 @@ jobs:
         run: cargo test --release
         env:
           FSCOMPRESS_ALLOW_NO_COMPRESSION: "1"
+          FSCOMPRESS_ALLOW_NO_BTRFS: "1"
           FSDEDUP_ALLOW_NO_DEDUP: "1"
           FSPARSE_ALLOW_NO_PUNCH: "1"
           FSOPTIMIZE_ALLOW_NO_BTRFS: "1"

@@ -120,7 +120,9 @@ impl Iterator for WalkStream {
                 continue;
             }
 
-            let md = match entry.metadata() {
+            // walkdir 3 returns its own opaque Metadata; our identity
+            // helpers need std's (dev/ino/mtime_ns), so stat via the path.
+            let md = match std::fs::metadata(entry.path()) {
                 Ok(m) => m,
                 Err(e) => {
                     tracing::debug!(path = %entry.path().display(), error = %e, "stat failed");
