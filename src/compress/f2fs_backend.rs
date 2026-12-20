@@ -675,12 +675,27 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// On a non-f2fs filesystem (this repo's btrfs/ext4/tmpfs) the probe
-    /// answers unsupported — the flag set fails or no clusters hold.
+    /// On a non-f2fs filesystem the probe answers unsupported — the flag
+    /// set fails (btrfs) or the compress-blocks ioctl is refused (tmpfs:
+    /// it honors FS_COMPR_FL but has no cluster compression). Runs on a
+    /// real loop volume when the matrix is available, on plain tempdir
+    /// otherwise; both must answer unsupported.
     #[test]
     fn probe_answers_unsupported_without_f2fs() {
-        let dir = tempfile::tempdir().unwrap();
-        let probe = f2fs_probe(dir.path()).unwrap();
+        // The loop-matrix proof: a real ext4 volume must answer
+        // unsupported. Without the matrix flag (local machines) the
+        // plain tempdir path still exercises the same classification.
+        let dir;
+        let _vol;
+        if crate::testsupport::loop_matrix_enabled() && crate::testsupport::available("ext4") {
+            _vol = crate::testsupport::volume("ext4", 64, None).unwrap();
+            dir = std::path::PathBuf::from(&_vol.mount);
+        } else {
+            let t = tempfile::tempdir().unwrap();
+            dir = t.path().to_path_buf();
+            std::mem::forget(t); // lives until process exit; harmless scratch
+        }
+        let probe = f2fs_probe(&dir).unwrap();
         assert!(
             !probe.supported,
             "a non-f2fs filesystem must not pass the probe"

@@ -283,6 +283,9 @@ mod tests {
 // the btrfs ioctls); on other targets there is nothing live to compose
 // yet, so the module is built where the machinery is.
 #[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
+mod testsupport;
+
 mod e2e {
     use std::fs::File;
     use std::os::unix::fs::MetadataExt; // mtime_nsec

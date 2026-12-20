@@ -65,6 +65,12 @@ jobs:
           CXX_riscv64gc_unknown_linux_gnu: riscv64-linux-gnu-g++
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Install mkfs tools (Linux host target)
+        if: ${{ !matrix.cross && runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq btrfs-progs f2fs-tools xfsprogs e2fsprogs dosfstools ntfs-3g
+
       - name: Tests (host target only)
         if: ${{ !matrix.cross }}
         run: cargo test --release
@@ -74,6 +80,7 @@ jobs:
           FSDEDUP_ALLOW_NO_DEDUP: "1"
           FSPARSE_ALLOW_NO_PUNCH: "1"
           FSOPTIMIZE_ALLOW_NO_BTRFS: "1"
+          FSOPTIMIZE_LOOP_MATRIX: "1"
           # Live-filesystem harnesses are env-gated: the vars must be ABSENT
           # for the live tests to skip, so they are simply not set here.
 
