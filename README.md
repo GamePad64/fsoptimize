@@ -665,12 +665,13 @@ with the sharing preserved.
 
 ### Building and testing fsoptimize
 
-    cargo test -p fsoptimize
-
-Same conventions, `FSOPTIMIZE_`-prefixed: `FSOPTIMIZE_TEST_DIR` relocates the
-btrfs fixtures, `FSOPTIMIZE_ALLOW_NO_BTRFS` skips the live tests. The suite
-also honors `FSCOMPRESS_ALLOW_NO_COMPRESSION` where an assertion would depend
-on the kernel's compression classification. See
+fsoptimize is the root crate — a plain `cargo build --release` (or
+`cargo test --workspace`) from the repository root covers it together
+with the library crates. The btrfs fixtures use the same conventions,
+`FSOPTIMIZE_`-prefixed: `FSOPTIMIZE_TEST_DIR` relocates the btrfs
+fixtures, `FSOPTIMIZE_ALLOW_NO_BTRFS` skips the live tests. The suite
+also honors `FSCOMPRESS_ALLOW_NO_COMPRESSION` where an assertion would
+depend on the kernel's compression classification. See
 `docs/superpowers/specs/2026-10-05-fsoptimize-design.md` for the design.
 
 ## Building and testing
