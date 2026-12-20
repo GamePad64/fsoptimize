@@ -2,7 +2,7 @@
 //!
 //! The block conveyor (`pipeline`) is a reflink/FIDEDUPERANGE design: it
 //! indexes aligned anchor blocks and asks the kernel to share ranges. APFS
-//! offers none of that surface — but it does offer `F_CLONEFILE`, a
+//! offers none of that surface — but it does offer clonefile(2), a
 //! whole-file copy-on-write clone (fs-core `os::macos::clone_file`). This
 //! backend trades granularity for support: every file is hashed whole,
 //! files equal by (device, size, hash) are grouped, and every member but
@@ -30,7 +30,9 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::report::{Progress, Stats};
 use crate::types::FileId;
@@ -413,7 +415,7 @@ fn clone_over(_source: &Member, _target: &Member) -> std::io::Result<()> {
     ))
 }
 
-/// The startup probe: one real `F_CLONEFILE` between two scratch files in
+/// The startup probe: one real clonefile(2) between two scratch files in
 /// `dir`. Answers, in one stroke, whether the volume clones at all and
 /// whether our privileges suffice — no filesystem name table.
 #[cfg(target_os = "macos")]

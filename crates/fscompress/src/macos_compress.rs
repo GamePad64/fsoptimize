@@ -380,6 +380,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_compress_zlib_round_trip() {
+        // The decmpfs type-4 pairing here is a CODEC test only: it
+        // exercises the round-trip through the fork serialization
+        // helpers. zlib is inline-only in the route (type 3, one-shot);
+        // the type-4 ZLIB-fork layout is documented-not-implemented.
         round_trip(COMPRESSION_ZLIB, CMP_ZLIB_RESOURCE_FORK);
     }
 

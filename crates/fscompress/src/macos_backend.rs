@@ -145,9 +145,15 @@ impl Backend for MacosBackend {
         }
         // 5. The act: compress, stage on a temp, verify, rename.
         let Some((algo, level)) = ctx.algo else {
-            // Unreachable: the orchestrator skips no-algo runs
-            // upstream (algo-required-macos).
-            return Ok(Outcome::Skipped(SkipKind::TooSmall));
+            // Unreachable: the orchestrator skips no-algo runs upstream
+            // (algo-required-macos). Skipped, not an error, for the
+            // same defensive shape the other backends' no-algo arms
+            // use — and never TooSmall: nothing about this file is too
+            // small, it is un-routable without an algorithm.
+            return Ok(Outcome::Skipped(SkipKind::AlgoRejected {
+                reason: "algo-required-macos",
+                remedy: "--algo lzfse|zlib",
+            }));
         };
         debug_assert!(level.is_none(), "levels are rejected at routing on macOS");
         let original = std::fs::read(&ctx.path)?;
@@ -543,8 +549,6 @@ mod tests {
         // memory (libcompression has no streaming encode); the skip
         // boundary is ctx.size > cap, strictly.
         assert_eq!(MAX_WHOLE_READ, 256 * 1024 * 1024);
-        assert!(!(MAX_WHOLE_READ > MAX_WHOLE_READ), "cap itself passes");
-        assert!(MAX_WHOLE_READ + 1 > MAX_WHOLE_READ);
         assert!(MAX_WHOLE_READ > MIN_COMPRESSIBLE_SIZE, "cap above floor");
     }
 
