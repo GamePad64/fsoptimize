@@ -163,8 +163,11 @@ pub fn volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<T
     // The inner script must keep its own $()/$L expansion: single-quote
     // it for the outer sh so the unprivileged shell does not expand
     // $(losetup …) before sudo runs it.
+    // Diagnostic step markers: `volume setup failed (status 127)` with
+    // empty stderr told us only WHICH command vanished — the markers
+    // answer it in the next run's output.
     let inner = format!(
-        "truncate -s {size_mib}M '{img}' && mkfs.{mkfs} -f '{img}' >/dev/null 2>&1 && L=$(losetup --find --show '{img}') && mkdir -p '{mnt}' && mount -t {fs} \"$L\" '{mnt}' {opts} && echo \"$L\"",
+        "set -x; truncate -s {size_mib}M '{img}' && mkfs.{mkfs} -f '{img}' && L=$(losetup --find --show '{img}') && mkdir -p '{mnt}' && mount -t {fs} \"$L\" '{mnt}' {opts} && echo \"$L\"",
         size_mib = size_mib,
         img = image.display(),
         mkfs = mkfs(fs)?,
