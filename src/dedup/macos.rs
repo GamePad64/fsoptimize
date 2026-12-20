@@ -332,67 +332,81 @@ pub fn run<P: Progress>(
 /// kill-safety argument fscompress's rewrite makes). Off macOS this is
 /// unreachable (`run` refuses before planning) and answers `Unsupported`
 /// so the module still compiles on the other platforms.
-#[cfg(target_os = "macos")]
 fn clone_over(source: &Member, target: &Member) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    core::cfg_select! {
+        target_os = "macos" => {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    // The candidate was nominated by hash; confirm the bytes before the
-    // first destructive step.
-    if !same_bytes(&source.path, &target.path)? {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "contents differed at clone time",
-        ));
-    }
-    // The target's own identity: the clone inherits the source's data and
-    // metadata (clonefile(2) copies both); the restore below gives back
-    // what the target itself owned.
-    let md = std::fs::metadata(&target.path)?;
-    let dir = target
-        .path
-        .parent()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?
-        .to_path_buf();
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let tmp_path = loop {
-        // Same convention as fscompress's rewrite temporaries: pid-tagged,
-        // prefix-marked. clonefile refuses EEXIST, which is the
-        // create_new-against-clobbering guarantee for free.
-        let n = COUNTER.fetch_add(1, Relaxed);
-        let p = dir.join(format!(".fsdedup-tmp-{}-{n}", std::process::id()));
-        match crate::core::fs::os::macos::clone_file(&source.path, &p) {
-            Ok(()) => break p,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+        // The candidate was nominated by hash; confirm the bytes before the
+        // first destructive step.
+        if !same_bytes(&source.path, &target.path)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "contents differed at clone time",
+            ));
         }
-    };
-    let result = (|| {
-        // clonefile(2) copied the source's owner, mode and times along
-        // with the data. Restore the target's own: dedup must change what
-        // the storage looks like, not what the file looks like.
-        std::os::unix::fs::chown(&tmp_path, Some(md.uid()), Some(md.gid()))?;
-        std::fs::set_permissions(
-            &tmp_path,
-            std::fs::Permissions::from_mode(md.permissions().mode()),
-        )?;
-        let f = std::fs::OpenOptions::new().write(true).open(&tmp_path)?;
-        f.sync_all()?;
-        f.set_times(
-            std::fs::FileTimes::new()
-                .set_accessed(system_time(md.atime(), md.atime_nsec()))
-                .set_modified(system_time(md.mtime(), md.mtime_nsec())),
-        )?;
-        drop(f);
-        std::fs::rename(&tmp_path, &target.path)
-    })();
-    if result.is_err() {
-        // Best effort; the sweep story is fscompress's (it owns the
-        // run-start sweep over the shared prefix shape). A leftover here
-        // is a `.fsdedup-tmp-*` file, never a damaged member.
-        let _ = std::fs::remove_file(&tmp_path);
+        // The target's own identity: the clone inherits the source's data and
+        // metadata (clonefile(2) copies both); the restore below gives back
+        // what the target itself owned.
+        let md = std::fs::metadata(&target.path)?;
+        let dir = target
+            .path
+            .parent()
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir")
+            })?
+            .to_path_buf();
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let tmp_path = loop {
+            // Same convention as fscompress's rewrite temporaries: pid-tagged,
+            // prefix-marked. clonefile refuses EEXIST, which is the
+            // create_new-against-clobbering guarantee for free.
+            let n = COUNTER.fetch_add(1, Relaxed);
+            let p = dir.join(format!(".fsdedup-tmp-{}-{n}", std::process::id()));
+            match crate::core::fs::os::macos::clone_file(&source.path, &p) {
+                Ok(()) => break p,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let result = (|| {
+            // clonefile(2) copied the source's owner, mode and times along
+            // with the data. Restore the target's own: dedup must change what
+            // the storage looks like, not what the file looks like.
+            std::os::unix::fs::chown(&tmp_path, Some(md.uid()), Some(md.gid()))?;
+            std::fs::set_permissions(
+                &tmp_path,
+                std::fs::Permissions::from_mode(md.permissions().mode()),
+            )?;
+            let f = std::fs::OpenOptions::new().write(true).open(&tmp_path)?;
+            f.sync_all()?;
+            f.set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(system_time(md.atime(), md.atime_nsec()))
+                    .set_modified(system_time(md.mtime(), md.mtime_nsec())),
+            )?;
+            drop(f);
+            std::fs::rename(&tmp_path, &target.path)
+        })();
+        if result.is_err() {
+            // Best effort; the sweep story is fscompress's (it owns the
+            // run-start sweep over the shared prefix shape). A leftover here
+            // is a `.fsdedup-tmp-*` file, never a damaged member.
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+            result
+        }
+        _ => {
+            // cfg_select compiles the surviving arm only; keep the
+            // signature's parameters used on non-macOS builds.
+            let _ = (source, target);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no clone primitive on this platform",
+            ))
+        }
     }
-    result
 }
 
 #[cfg(target_os = "macos")]
@@ -408,14 +422,6 @@ fn system_time(secs: i64, nsecs: i64) -> std::time::SystemTime {
     } else {
         base - Duration::new(0, nsecs.unsigned_abs() as u32)
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn clone_over(_source: &Member, _target: &Member) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "no clone primitive on this platform",
-    ))
 }
 
 /// The startup probe: one real clonefile(2) between two scratch files in

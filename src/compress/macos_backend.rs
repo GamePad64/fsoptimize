@@ -235,149 +235,159 @@ fn commit_staged(
     chunks: &[Vec<u8>],
     route: Route,
 ) -> io::Result<u64> {
-    let dir = ctx
-        .path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| Path::new(".").to_path_buf());
-    let temp_path = temp_path_for(&dir);
-    let commit = (|| -> io::Result<()> {
-        let temp = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        drop(temp);
-        // Metadata first, so our own xattrs land after the copy and are
-        // never clobbered by it.
-        copy_metadata(&ctx.path, &temp_path)?;
-        // The decmpfs head: type 3 (ZLIB inline) or 12 (LZFSE fork). The
-        // (algo → type) table lives in Algo::decmpfs_type (algo.rs).
-        let ty = algo
-            .decmpfs_type()
-            .expect("algo_rejection admitted a non-decmpfs algorithm");
-        let head = build_decmpfs_xattr(ty, original.len() as u64);
-        // Inline route: the compressed payload lives in the SAME xattr,
-        // directly after the 16-byte head (afsctool.c). Fork route: head
-        // only — the chunks go to the resource fork below.
-        let decmpfs_value: Vec<u8> = if route == Route::Inline {
-            let mut v = head.to_vec();
-            v.extend_from_slice(&zlib_stream(&chunks[0], original));
-            v
-        } else {
-            head.to_vec()
-        };
-        set_xattr(&temp_path, "com.apple.decmpfs", &decmpfs_value)?;
-        if route == Route::Fork {
-            let fork = build_resource_fork(chunks);
-            set_xattr(&temp_path, "com.apple.ResourceFork", &fork)?;
-        }
-        // The data fork stays empty (already zero-length on the fresh
-        // temp; the truncate makes the invariant explicit). The handle
-        // must be writable — ftruncate on a read-only fd answers EINVAL.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&temp_path)?
-            .set_len(0)?;
-        // Verify what landed: read the xattr + fork back, decode, and
-        // compare against the original bytes — full read-back identity
-        // before the rename is allowed to commit.
-        let (_, stored_size) = crate::compress::macos_compress::parse_decmpfs_xattr(&get_xattr(
-            &temp_path,
-            "com.apple.decmpfs",
-        )?)?;
-        if stored_size as usize != original.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "staged decmpfs head says {stored_size} bytes, original is {}",
-                    original.len()
-                ),
-            ));
-        }
-        let stored_chunks = if route == Route::Fork {
-            let fork = get_xattr(&temp_path, "com.apple.ResourceFork")?;
-            parse_resource_fork(&fork)?
-        } else {
-            let body = get_xattr(&temp_path, "com.apple.decmpfs")?;
-            // The stored body is the zlib container (2-byte header +
-            // deflate + 4-byte Adler-32); strip the container for the
-            // raw-deflate decode, checking the markers on the way.
-            let stream = &body[DECMPFS_HEADER_SIZE..];
-            if stream.len() < 6 || stream[0] != 0x78 {
+    core::cfg_select! {
+        target_os = "macos" => {
+        let dir = ctx
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| Path::new(".").to_path_buf());
+        let temp_path = temp_path_for(&dir);
+        let commit = (|| -> io::Result<()> {
+            let temp = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            drop(temp);
+            // Metadata first, so our own xattrs land after the copy and are
+            // never clobbered by it.
+            copy_metadata(&ctx.path, &temp_path)?;
+            // The decmpfs head: type 3 (ZLIB inline) or 12 (LZFSE fork). The
+            // (algo → type) table lives in Algo::decmpfs_type (algo.rs).
+            let ty = algo
+                .decmpfs_type()
+                .expect("algo_rejection admitted a non-decmpfs algorithm");
+            let head = build_decmpfs_xattr(ty, original.len() as u64);
+            // Inline route: the compressed payload lives in the SAME xattr,
+            // directly after the 16-byte head (afsctool.c). Fork route: head
+            // only — the chunks go to the resource fork below.
+            let decmpfs_value: Vec<u8> = if route == Route::Inline {
+                let mut v = head.to_vec();
+                v.extend_from_slice(&zlib_stream(&chunks[0], original));
+                v
+            } else {
+                head.to_vec()
+            };
+            set_xattr(&temp_path, "com.apple.decmpfs", &decmpfs_value)?;
+            if route == Route::Fork {
+                let fork = build_resource_fork(chunks);
+                set_xattr(&temp_path, "com.apple.ResourceFork", &fork)?;
+            }
+            // The data fork stays empty (already zero-length on the fresh
+            // temp; the truncate makes the invariant explicit). The handle
+            // must be writable — ftruncate on a read-only fd answers EINVAL.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&temp_path)?
+                .set_len(0)?;
+            // Verify what landed: read the xattr + fork back, decode, and
+            // compare against the original bytes — full read-back identity
+            // before the rename is allowed to commit.
+            let (_, stored_size) = crate::compress::macos_compress::parse_decmpfs_xattr(&get_xattr(
+                &temp_path,
+                "com.apple.decmpfs",
+            )?)?;
+            if stored_size as usize != original.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "inline body is not a zlib stream",
+                    format!(
+                        "staged decmpfs head says {stored_size} bytes, original is {}",
+                        original.len()
+                    ),
                 ));
             }
-            vec![stream[2..stream.len() - 4].to_vec()]
-        };
-        let code = match algo {
-            Algo::Zlib => COMPRESSION_ZLIB,
-            _ => COMPRESSION_LZFSE,
-        };
-        // Per-chunk uncompressed sizes: ZLIB inline is one whole-input
-        // chunk; LZFSE chunks are 64 KiB except the last.
-        let chunk_sizes: Vec<usize> = if algo == Algo::Zlib {
-            vec![original.len()]
-        } else {
-            chunks
-                .iter()
-                .enumerate()
-                .map(|(i, _)| {
-                    let start = i * CHUNK_SIZE;
-                    CHUNK_SIZE.min(original.len().saturating_sub(start)).max(1)
-                })
-                .collect()
-        };
-        let decoded = crate::compress::macos_compress::decompress_chunks(
-            code,
-            &chunk_sizes,
-            &stored_chunks,
-            stored_size,
-        )?;
-        if decoded != original {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "read-back verification failed",
-            ));
+            let stored_chunks = if route == Route::Fork {
+                let fork = get_xattr(&temp_path, "com.apple.ResourceFork")?;
+                parse_resource_fork(&fork)?
+            } else {
+                let body = get_xattr(&temp_path, "com.apple.decmpfs")?;
+                // The stored body is the zlib container (2-byte header +
+                // deflate + 4-byte Adler-32); strip the container for the
+                // raw-deflate decode, checking the markers on the way.
+                let stream = &body[DECMPFS_HEADER_SIZE..];
+                if stream.len() < 6 || stream[0] != 0x78 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "inline body is not a zlib stream",
+                    ));
+                }
+                vec![stream[2..stream.len() - 4].to_vec()]
+            };
+            let code = match algo {
+                Algo::Zlib => COMPRESSION_ZLIB,
+                _ => COMPRESSION_LZFSE,
+            };
+            // Per-chunk uncompressed sizes: ZLIB inline is one whole-input
+            // chunk; LZFSE chunks are 64 KiB except the last.
+            let chunk_sizes: Vec<usize> = if algo == Algo::Zlib {
+                vec![original.len()]
+            } else {
+                chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        let start = i * CHUNK_SIZE;
+                        CHUNK_SIZE.min(original.len().saturating_sub(start)).max(1)
+                    })
+                    .collect()
+            };
+            let decoded = crate::compress::macos_compress::decompress_chunks(
+                code,
+                &chunk_sizes,
+                &stored_chunks,
+                stored_size,
+            )?;
+            if decoded != original {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "read-back verification failed",
+                ));
+            }
+            // The commit trigger: UF_COMPRESSED on the inode. The kernel
+            // serves transparent decompression ONLY with the flag set —
+            // xattr presence alone leaves reads on the empty data fork
+            // (live-verified). afsctool does the same via lchflags. Setting
+            // the flag also ADOPTS the decmpfs state into the kernel's
+            // compressed-inode representation: afterwards userspace no
+            // longer sees the raw xattr (getxattr answers ENOATTR) and the
+            // logical size comes from the header — hence the verification
+            // BEFORE this step, and no further checks after it.
+            let c = std::ffi::CString::new(temp_path.as_os_str().as_encoded_bytes())?;
+            // OR-preserve: the fresh temp normally carries no flags, but
+            // chflags REPLACES the whole word — read what is there and set
+            // only our bit, so pre-existing BSD flags survive.
+            let existing = std::os::macos::fs::MetadataExt::st_flags(&std::fs::metadata(&temp_path)?);
+            if unsafe { libc::chflags(c.as_ptr(), (existing | UF_COMPRESSED) as libc::c_uint) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        match commit {
+            Ok(()) => {}
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(e);
+            }
         }
-        // The commit trigger: UF_COMPRESSED on the inode. The kernel
-        // serves transparent decompression ONLY with the flag set —
-        // xattr presence alone leaves reads on the empty data fork
-        // (live-verified). afsctool does the same via lchflags. Setting
-        // the flag also ADOPTS the decmpfs state into the kernel's
-        // compressed-inode representation: afterwards userspace no
-        // longer sees the raw xattr (getxattr answers ENOATTR) and the
-        // logical size comes from the header — hence the verification
-        // BEFORE this step, and no further checks after it.
-        let c = std::ffi::CString::new(temp_path.as_os_str().as_encoded_bytes())?;
-        // OR-preserve: the fresh temp normally carries no flags, but
-        // chflags REPLACES the whole word — read what is there and set
-        // only our bit, so pre-existing BSD flags survive.
-        let existing = std::os::macos::fs::MetadataExt::st_flags(&std::fs::metadata(&temp_path)?);
-        if unsafe { libc::chflags(c.as_ptr(), (existing | UF_COMPRESSED) as libc::c_uint) } != 0 {
-            return Err(io::Error::last_os_error());
+        std::fs::rename(&temp_path, &ctx.path)?;
+        // The ctx.file handle names the replaced inode; reopen READ-ONLY so
+        // the metric sees the committed file — the kernel refuses write
+        // opens on a UF_COMPRESSED inode with EINVAL (live-verified).
+        let stale = std::mem::replace(
+            &mut ctx.file,
+            std::fs::OpenOptions::new().read(true).open(&ctx.path)?,
+        );
+        drop(stale);
+        Ok(allocated_bytes(&ctx.file.metadata()?))
         }
-        Ok(())
-    })();
-    match commit {
-        Ok(()) => {}
-        Err(e) => {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(e);
+        _ => {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the decmpfs commit path requires macOS",
+            ))
         }
     }
-    std::fs::rename(&temp_path, &ctx.path)?;
-    // The ctx.file handle names the replaced inode; reopen READ-ONLY so
-    // the metric sees the committed file — the kernel refuses write
-    // opens on a UF_COMPRESSED inode with EINVAL (live-verified).
-    let stale = std::mem::replace(
-        &mut ctx.file,
-        std::fs::OpenOptions::new().read(true).open(&ctx.path)?,
-    );
-    drop(stale);
-    Ok(allocated_bytes(&ctx.file.metadata()?))
 }
 
 /// A fresh temporary path under the run-start sweep's prefix
