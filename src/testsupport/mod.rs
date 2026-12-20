@@ -167,7 +167,7 @@ pub fn volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<T
     // empty stderr told us only WHICH command vanished — the markers
     // answer it in the next run's output.
     let inner = format!(
-        "set -x; truncate -s {size_mib}M '{img}' && {mkfs} -f '{img}'&& {mkfs} -f '{img}' {mkfs} '{img}' && L=$(losetup --find --show '{img}') && mkdir -p '{mnt}' && mount -t {fs} \"$L\" '{mnt}' {opts} && echo \"$L\"",
+        "set -x; truncate -s {size_mib}M '{img}' && {mkfs} '{img}' && L=$(losetup --find --show '{img}') && mkdir -p '{mnt}' && mount -t {fs} \"$L\" '{mnt}' {opts} && echo \"$L\"",
         size_mib = size_mib,
         img = image.display(),
         mkfs = mkfs(fs)?,
