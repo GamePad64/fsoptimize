@@ -57,6 +57,18 @@ impl Drop for TempVolume {
     }
 }
 
+fn mkfs(fs: &str) -> Result<&'static str, io::Error> {
+    Ok(match fs {
+        "btrfs" => "mkfs.btrfs",
+        "ext4" => "mkfs.ext4",
+        "f2fs" => "mkfs.f2fs",
+        "xfs" => "mkfs.xfs",
+        "vfat" => "mkfs.vfat",
+        "ntfs" => "mkfs.ntfs",
+        _ => return Err(io::Error::other(format!("no fixture for {fs}"))),
+    })
+}
+
 /// Which privilege helper reaches root on this machine, if any.
 fn root_cmd() -> Option<&'static str> {
     // CI runners: passwordless sudo. Developer machines: pkexec (our
@@ -79,9 +91,10 @@ fn root_cmd() -> Option<&'static str> {
 }
 
 fn sh(root: &str, script: &str) -> bool {
-    Command::new("sh")
+    Command::new(root.split_whitespace().next().unwrap_or("sudo"))
+        .arg("sh")
         .arg("-c")
-        .arg(format!("{root} {script}"))
+        .arg(script)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -137,16 +150,21 @@ pub fn volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<T
         return Err(io::Error::other("no root helper (sudo -n/pkexec)"));
     };
     let image = std::env::temp_dir().join(format!("fsopt-test-{}-{}.img", fs, std::process::id()));
-    let script = format!(
-        "truncate -s {size_mib}M {img} && mkfs.{mkfs} -f {img} >/dev/null 2>&1 && L=$(losetup --find --show {img}) && mkdir -p {mnt} && mount -t {fs} $L {mnt} {opts} && echo $L",
+    // The inner script must keep its own $()/$L expansion: single-quote
+    // it for the outer sh so the unprivileged shell does not expand
+    // $(losetup …) before sudo runs it.
+    let inner = format!(
+        "truncate -s {size_mib}M '{img}' && mkfs.{mkfs} -f '{img}' >/dev/null 2>&1 && L=$(losetup --find --show '{img}') && mkdir -p '{mnt}' && mount -t {fs} \"$L\" '{mnt}' {opts} && echo \"$L\"",
+        size_mib = size_mib,
         img = image.display(),
-        mkfs = fs,
+        mkfs = mkfs(fs)?,
         mnt = mount_point(fs)?.display(),
         opts = mount_opts.map(|o| format!("-o {o}")).unwrap_or_default(),
     );
-    let out = Command::new("sh")
+    let out = Command::new(root)
+        .arg("sh")
         .arg("-c")
-        .arg(format!("{root} {script}"))
+        .arg(&inner)
         .output()?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&image);

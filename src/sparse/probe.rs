@@ -138,9 +138,9 @@ fn probe_once(dir: &Path) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::*;
 
@@ -151,7 +151,13 @@ mod tests {
     }
 
     /// Probe invocations made through `counting_probe` in this process.
-    static PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        /// Per-thread probe counter: tests run in parallel threads, and a
+        /// process-wide static is racy across sibling tests (each test
+        /// resets and asserts its own count).
+        static PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     /// Counts probe invocations; answers `Ok(true)` unconditionally —
     /// these tests target CACHE behavior, and a real punch probe makes
@@ -159,7 +165,7 @@ mod tests {
     /// error the F_PUNCHHOLE probe on unmapped files; live-verified
     /// 2026-12-20). The real probe's verdict is irrelevant here.
     fn counting_probe(_dir: &Path) -> io::Result<bool> {
-        PROBE_CALLS.fetch_add(1, Relaxed);
+        PROBE_CALLS.with(|c| c.set(c.get() + 1));
         Ok(true)
     }
 
@@ -175,20 +181,22 @@ mod tests {
     fn second_call_is_served_from_the_cache() {
         // Reset the shared counter: sibling tests in this module also
         // invoke probes (tests run in parallel threads).
-        PROBE_CALLS.store(0, Relaxed);
+        PROBE_CALLS.with(|c| c.set(0));
         let dir = tempfile::tempdir_in(test_dir()).unwrap();
         let ps = prober(counting_probe);
 
         let first = ps.supported(dir.path()).unwrap();
-        assert_eq!(PROBE_CALLS.load(Relaxed), 1, "the first call must probe");
+        PROBE_CALLS.with(|c| assert_eq!(c.get(), 1, "the first call must probe"));
 
         let second = ps.supported(dir.path()).unwrap();
         assert_eq!(second, first);
-        assert_eq!(
-            PROBE_CALLS.load(Relaxed),
-            1,
-            "the second call must not re-probe: the verdict is cached per device"
-        );
+        PROBE_CALLS.with(|c| {
+            assert_eq!(
+                c.get(),
+                1,
+                "the second call must not re-probe: the verdict is cached per device"
+            )
+        });
     }
 
     #[test]
