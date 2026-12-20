@@ -8,9 +8,6 @@
 use std::io;
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
-use rustix::fs::statfs;
-
 /// `statfs(2)` `f_type` magics: btrfs, bcachefs and f2fs from
 /// `include/uapi/linux/magic.h`, ZFS from OpenZFS's `include/sys/fs/zfs.h`
 /// (the module is out of tree, so its magic is not in the UAPI headers).
@@ -76,29 +73,35 @@ impl Kind {
     }
 }
 
-/// Detects the filesystem `path` lives on: one `statfs(2)`, whose `f_type`
-/// magic routes the file to its backend. Bind mounts of several filesystems
-/// under one path tree each get their own stat, so a path routes by the
-/// mount it actually lives on. Unknown magics answer `Ok(None)` — the
-/// caller skips them like every other unsupported filesystem; a failing
-/// stat (missing path, EACCES) is an `Err` and a per-file skip for the
-/// orchestrator.
-#[cfg(target_os = "linux")]
+/// Detects the filesystem `path` lives on. One `cfg_select!`, one arm
+/// per platform: Linux does one `statfs(2)` whose `f_type` magic routes
+/// the file to its backend — bind mounts of several filesystems under one
+/// path tree each get their own stat, so a path routes by the mount it
+/// actually lives on, and unknown magics answer `Ok(None)` (the caller
+/// skips them like every other unsupported filesystem; a failing stat —
+/// missing path, EACCES — is an `Err` and a per-file skip). Windows
+/// detects NTFS by name (spec §3 — ReFS, exFAT and FAT answer their own
+/// names and stay `None` -> `unsupported-fs`; the per-volume capability
+/// probe runs later, on the scratch file, Task 4). macOS routes APFS via
+/// the `f_fstypename` name check (spec §4.2): every other name answers
+/// `Ok(None)`, which the orchestrator turns into the per-file
+/// `unsupported-fs` skip.
 pub fn detect(path: &Path) -> io::Result<Option<Kind>> {
-    let fs = statfs(path)?;
-    Ok(Kind::from_magic(fs.f_type as i64))
-}
+    core::cfg_select! {
+        target_os = "linux" => {
+            #[cfg(target_os = "linux")]
+            use rustix::fs::statfs;
 
-/// Off Linux, macOS routes APFS (the `f_fstypename` name check, spec
-/// §4.2): every other name answers `Ok(None)`, which the orchestrator
-/// turns into the per-file `unsupported-fs` skip. Windows
-/// detects NTFS by name (spec §3); ReFS, exFAT and FAT answer their own
-/// names and stay `None` -> `unsupported-fs`.
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub fn detect(path: &Path) -> io::Result<Option<Kind>> {
-    Ok(from_type_name(&crate::core::fs::os::macos::fs_type_name(
-        path,
-    )?))
+            let fs = statfs(path)?;
+            Ok(Kind::from_magic(fs.f_type as i64))
+        }
+        target_os = "windows" => {
+            Ok(from_type_name(&crate::core::fs::os::windows::fs_type_name(path)?))
+        }
+        _ => {
+            Ok(from_type_name(&crate::core::fs::os::macos::fs_type_name(path)?))
+        }
+    }
 }
 
 /// The name→Kind map for the name-reporting platforms, pure for tests:
@@ -121,16 +124,6 @@ fn from_type_name(name: &str) -> Option<Kind> {
     } else {
         None
     }
-}
-
-#[cfg(target_os = "windows")]
-pub fn detect(path: &Path) -> io::Result<Option<Kind>> {
-    // Empirical name check first; the per-volume capability probe runs
-    // later, on the scratch file (Task 4). "NTFS" only: ReFS, exFAT, FAT
-    // answer their own names and stay None -> unsupported-fs.
-    Ok(from_type_name(&crate::core::fs::os::windows::fs_type_name(
-        path,
-    )?))
 }
 
 // Live statfs tests: the magic table they pin is Linux's `f_type`; the
