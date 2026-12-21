@@ -7,9 +7,9 @@
 //! every step boundary — before the swap it is untouched, the swap itself
 //! is one atomic kernel step between two complete files, and afterwards
 //! the old inode only ever exists under the temporary name. The worst case
-//! of a kill at any point is a leftover temporary with the recognizable
-//! [`crate::compress::rewrite::TEMP_PREFIX`], which a later run's
-//! [`crate::compress::rewrite::sweep_leftovers`] reports and removes.
+//! of a kill at any point is a leftover temporary; the tool layer
+//! (`compress::rewrite`) reports and removes those by its TEMP_PREFIX
+//! convention, which the temp paths here follow.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -19,7 +19,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::core::fs::os::linux::swap_ffi as ffi;
 
-use crate::compress::rewrite::TEMP_PREFIX;
+/// Every temporary the swap protocols create starts with this prefix
+/// (pid-tagged plus a process-local counter). The tool layer's
+/// run-start sweep (`compress::rewrite::sweep_leftovers`) owns this
+/// convention and removes whatever an interrupted run left behind.
+pub const TEMP_PREFIX: &str = ".fscompress-tmp-";
 
 /// The filesystem-specific pre-clone hook: applied to the empty temporary
 /// before any data lands (the ntfs3 compressed-attribute setter).
@@ -473,16 +477,20 @@ mod tests {
                 }
             }
 
-            // A later run sweeps the leftover away; the victim file itself
-            // (no temp prefix) survives the sweep.
-            let before_sweep = leftovers(dir.path());
-            let removed = crate::compress::rewrite::sweep_leftovers(dir.path()).unwrap();
-            assert_eq!(removed, before_sweep, "the sweep reports what it removed");
-            assert_eq!(
-                leftovers(dir.path()),
-                0,
-                "the sweep must clean every temporary"
-            );
+            // The sweep itself is the tool layer's (compress::rewrite);
+            // its prefix behavior is asserted there against this constant.
+            // Here, clean up by the prefix directly so the next iteration
+            // starts from the pre-run state.
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let entry = entry.unwrap();
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(TEMP_PREFIX))
+                {
+                    std::fs::remove_file(entry.path()).unwrap();
+                }
+            }
 
             // Reset for the next prefix: recreate the victim in its
             // pre-run state.
@@ -498,20 +506,6 @@ mod tests {
         swap_rewrite(&path, &[(0, 9)], true).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
         assert_eq!(leftovers(dir.path()), 0);
-    }
-
-    #[test]
-    fn the_sweep_removes_only_its_own_prefix() {
-        let dir = tempfile::tempdir_in(test_dir()).unwrap();
-        std::fs::write(dir.path().join(".fscompress-tmp-999-7"), b"leftover").unwrap();
-        std::fs::write(dir.path().join("real-file"), b"keep").unwrap();
-        // Not our prefix: ".fscompress-tmp2-..." has no dash before the 2.
-        std::fs::write(dir.path().join(".fscompress-tmp2-1"), b"keep too").unwrap();
-        let removed = crate::compress::rewrite::sweep_leftovers(dir.path()).unwrap();
-        assert_eq!(removed, 1);
-        assert!(!dir.path().join(".fscompress-tmp-999-7").exists());
-        assert!(dir.path().join("real-file").exists());
-        assert!(dir.path().join(".fscompress-tmp2-1").exists());
     }
 
     /// The real swap on a real file with embedded holes: content, size,

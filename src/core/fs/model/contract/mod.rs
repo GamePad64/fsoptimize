@@ -6,12 +6,11 @@
 //! because the dependency arrow is single: tools -> core — the models
 //! live here, so the contracts they implement travel with them (spec §3).
 //!
-//! Note on the tmp-swap rewrite protocol: it is tool-side mechanics and
-//! physically lives in `compress::rewrite` (fix round 1 of Task 9). The
-//! f2fs and ntfs3 model backends call its helper functions (temp paths,
-//! metadata copy, the swap itself) — core calling into the tool tree for
-//! a mechanical helper is the one wrinkle of this layout; the contracts
-//! the models IMPLEMENT (the `Backend` vocabulary) all stay here.
+//! The tmp-swap rewrite protocol is an OS primitive:
+//! `core::fs::os::linux::swap` (generic Linux VFS plumbing beside
+//! `swap_ffi`, fix round 2 of Task 9). The f2fs and ntfs3 model backends
+//! call its helpers directly; the tool layer (`compress::rewrite`)
+//! adds the temp-prefix sweep on top.
 
 pub mod algo;
 pub mod backend;

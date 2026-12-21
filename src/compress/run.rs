@@ -155,7 +155,7 @@ impl Backend for SwapRewriteBackend {
         }
         let allocated_before = allocated_bytes(&ctx.file.metadata()?);
         let ranges = decide::data_ranges(&ctx.extents);
-        match crate::compress::rewrite::swap::swap_rewrite(&ctx.path, &ranges, ctx.dry_run) {
+        match crate::core::fs::os::linux::swap::swap_rewrite(&ctx.path, &ranges, ctx.dry_run) {
             Ok(()) => {}
             // No reflink support: the copy-swap route refuses the file
             // with an explicit skip reason — a full data copy would defeat
@@ -211,7 +211,7 @@ impl Backend for NtfsSwapBackend {
             return Ok(Outcome::Skipped(SkipKind::CompressionUnsupported));
         }
         let ranges = decide::data_ranges(&ctx.extents);
-        crate::compress::rewrite::swap::swap_rewrite_with(
+        crate::core::fs::os::linux::swap::swap_rewrite_with(
             &ctx.path,
             &ranges,
             ctx.dry_run,

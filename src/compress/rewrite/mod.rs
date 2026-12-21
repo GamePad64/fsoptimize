@@ -5,16 +5,25 @@
 //! across the arrow for the shared temp-prefix convention.
 //!
 //! The Linux rewrite itself (clone, rewrite, atomic swap — spec section
-//! 2.4) lives in the cfg-gated [`swap`] submodule: it is a FICLONE plus
-//! `renameat2(RENAME_EXCHANGE)` mechanism, and off Linux no compression
-//! backend exists in v1 (os-port spec §1, §8), so every file reports the
+//! 2.4) is an OS primitive: it lives in
+//! `core::fs::os::linux::swap` (fix round 2 of Task 9 — generic Linux
+//! VFS plumbing beside `swap_ffi`). Off Linux no compression backend
+//! exists in v1 (os-port spec §1, §8), so every file reports the
 //! `unsupported-fs` skip before any rewrite could be chosen.
 
 use std::io;
 use std::path::Path;
 
 /// Every temporary this backend creates starts with this prefix; a later
-/// run's [`sweep_leftovers`] reports and removes them.
+/// run's [`sweep_leftovers`] reports and removes them. Owned by the OS
+/// primitive (`core::fs::os::linux::swap::TEMP_PREFIX`); re-exported so
+/// the macOS route (no `swap` there) and the sweep share the convention.
+#[cfg(target_os = "linux")]
+pub use crate::core::fs::os::linux::swap::TEMP_PREFIX;
+
+/// The same prefix, restated for the non-Linux builds (the macOS route
+/// uses it; the value is pinned by the Linux primitive's tests).
+#[cfg(not(target_os = "linux"))]
 pub const TEMP_PREFIX: &str = ".fscompress-tmp-";
 
 /// Reports and removes the temporaries of interrupted runs under `dir`,
@@ -78,5 +87,31 @@ fn sweep_inner(dir: &Path, removed: &mut usize) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-pub mod swap;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Directory for temporary files. Defaults to the current one (the
+    /// repository lives on btrfs); overridden via an environment variable
+    /// for machines whose cwd is not on such a filesystem.
+    fn test_dir() -> PathBuf {
+        std::env::var_os("FSCOMPRESS_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    #[test]
+    fn the_sweep_removes_only_its_own_prefix() {
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        std::fs::write(dir.path().join(".fscompress-tmp-999-7"), b"leftover").unwrap();
+        std::fs::write(dir.path().join("real-file"), b"keep").unwrap();
+        // Not our prefix: ".fscompress-tmp2-..." has no dash before the 2.
+        std::fs::write(dir.path().join(".fscompress-tmp2-1"), b"keep too").unwrap();
+        let removed = sweep_leftovers(dir.path()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!dir.path().join(".fscompress-tmp-999-7").exists());
+        assert!(dir.path().join("real-file").exists());
+        assert!(dir.path().join(".fscompress-tmp2-1").exists());
+    }
+}

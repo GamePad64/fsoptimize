@@ -203,7 +203,7 @@ mod tests {
         eprintln!("ntfs3 probe on {}: {supports}", dir.display());
         if supports {
             let ranges = [(0u64, data.len() as u64)];
-            crate::compress::rewrite::swap::swap_rewrite_with(
+            crate::core::fs::os::linux::swap::swap_rewrite_with(
                 &path,
                 &ranges,
                 false,

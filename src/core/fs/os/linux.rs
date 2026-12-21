@@ -3,6 +3,7 @@
 
 pub mod btrfs_ffi;
 pub mod ffi;
+pub mod swap;
 pub mod swap_ffi;
 
 use std::fs::{File, OpenOptions};

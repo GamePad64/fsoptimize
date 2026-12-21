@@ -540,7 +540,7 @@ impl F2fsBackend {
             });
         }
         let dir = parent_dir_of(&ctx.path);
-        let temp_path = crate::compress::rewrite::swap::temp_path_for(&dir);
+        let temp_path = crate::core::fs::os::linux::swap::temp_path_for(&dir);
         let mut temp = OpenOptions::new()
             .read(true)
             .write(true)
@@ -567,7 +567,7 @@ impl F2fsBackend {
         // would compress at writeback but not before RELEASE.
         compress_file(&temp)?;
         temp.sync_all()?;
-        crate::compress::rewrite::swap::copy_metadata(&ctx.path, &temp_path)?;
+        crate::core::fs::os::linux::swap::copy_metadata(&ctx.path, &temp_path)?;
         crate::core::fs::os::linux::swap_ffi::rename_exchange(&ctx.path, &temp_path)?;
         // The temporary path now names the ORIGINAL; remove it (the
         // exchanged-in compressed file is at ctx.path). The temp's fd

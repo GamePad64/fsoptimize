@@ -3,8 +3,7 @@
 //! the only place cfg selection happens for FS routing.
 //!
 //! [`contract`] holds the shared per-file contracts (algorithm table,
-//! backend vocabulary, pure decision, tmp-swap rewrite) the models'
-//! backends speak. The compress TOOL layer — the orchestrator, the
+//! backend vocabulary, pure decision) the models' backends speak. The compress TOOL layer — the orchestrator, the
 //! macOS route executor, the module docs — lives in `src/compress/`
 //! and consumes these models only through [`traits`] and [`detect`]
 //! (the arrow is tools -> core; fix round 1 of Task 9 restored it).
