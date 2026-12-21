@@ -4,10 +4,12 @@
 //! no stat cache — the filesystem is the index (spec section 2.5).
 //!
 //! The routes are per-platform mechanisms: the btrfs defrag and the
-//! copy-swap rewrite are Linux (`btrfs`, `rewrite`); on Windows the NTFS
-//! route speaks `FSCTL_SET_COMPRESSION` (`windows`). Off both, the
-//! orchestrator reports every file as an `unsupported-fs` skip — loudly,
-//! never as a silent success. macOS is wave 2.
+//! copy-swap rewrite are Linux (`btrfs`, `rewrite`); the NTFS routes
+//! (ntfs3 probe-gated rewrite on Linux, the compression ioctls on
+//! Windows) live behind the model seam in `core::fs::model::ntfs`
+//! (Task 7). Off both, the orchestrator reports every file as an
+//! `unsupported-fs` skip — loudly, never as a silent success. macOS is
+//! wave 2.
 
 pub mod algo;
 pub mod backend;
@@ -25,9 +27,5 @@ pub mod macos_compress;
 // compiles on macOS — even under `test` on Linux the module must stay
 // gated out (the route's Linux tests reach its policy surface via
 // `macos_backend` only).
-#[cfg(target_os = "linux")]
-pub mod ntfs_probe;
 pub mod rewrite;
 pub mod run;
-#[cfg(any(target_os = "windows", test))]
-pub mod windows;

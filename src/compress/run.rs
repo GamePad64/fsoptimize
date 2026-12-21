@@ -38,8 +38,6 @@ use crate::compress::decide;
 #[cfg(target_os = "linux")]
 use crate::compress::decide::Decision;
 use crate::compress::rewrite;
-#[cfg(target_os = "windows")]
-use crate::compress::windows;
 use crate::core::fs::kind::{self, Kind};
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -114,8 +112,9 @@ impl Backend for NtfsSwapBackend {
         // recorded only to keep the counters aligned; the report must not
         // present the delta as a saving (delta_known: false below).
         let allocated_before = allocated_bytes(&ctx.file.metadata()?);
-        if !crate::compress::ntfs_probe::ntfs3_supports_compress_cached(&parent_dir_of(&ctx.path))?
-        {
+        if !crate::core::fs::model::ntfs_probe::ntfs3_supports_compress_cached(&parent_dir_of(
+            &ctx.path,
+        ))? {
             return Ok(Outcome::Skipped(SkipKind::CompressionUnsupported));
         }
         let ranges = decide::data_ranges(&ctx.extents);
@@ -123,7 +122,7 @@ impl Backend for NtfsSwapBackend {
             &ctx.path,
             &ranges,
             ctx.dry_run,
-            Some(&|p: &Path| crate::compress::ntfs_probe::set_ntfs_compressed_flag(p)),
+            Some(&|p: &Path| crate::core::fs::model::ntfs_probe::set_ntfs_compressed_flag(p)),
         )?;
         Ok(Outcome::Compressed {
             logical: ctx.size,
@@ -173,7 +172,7 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
         }
         target_os = "windows" => {
             match kind {
-                Kind::Ntfs => &windows::NTFS_BACKEND,
+                Kind::Ntfs => &crate::core::fs::model::ntfs::NTFS_BACKEND,
                 // No Kind::Other anymore: detect answers None for an
                 // unknown fs, which the orchestrator skips before a
                 // backend is chosen. The remaining kinds have no route
@@ -554,17 +553,29 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         skip_shared: cfg.skip_shared,
         release_blocks: cfg.release_blocks,
     };
-    // The btrfs route consults the model factory (spec §3): the FS model
-    // answers the routing question, the backend stays the mechanism.
+    // The model-routed filesystems consult the model factory (spec §3):
+    // the FS model answers the routing question, the backend stays the
+    // mechanism (btrfs: the compressing defrag; ntfs3: the flag-setting
+    // copy-swap rewrite, probe-gated inside the backend).
     #[cfg(target_os = "linux")]
-    let backend = if let Some(model) = crate::core::fs::model::detect(&entry.path).compress
-        && matches!(
-            model.route(),
-            Some(crate::core::fs::model::CompressRoute::BtrfsDefrag)
-        ) {
-        &Btrfs as &'static dyn Backend
-    } else {
-        backend_for(kind)
+    let backend = match crate::core::fs::model::detect(&entry.path).compress {
+        Some(model)
+            if matches!(
+                model.route(),
+                Some(crate::core::fs::model::CompressRoute::BtrfsDefrag)
+            ) =>
+        {
+            &Btrfs as &'static dyn Backend
+        }
+        Some(model)
+            if matches!(
+                model.route(),
+                Some(crate::core::fs::model::CompressRoute::Ntfs3Write)
+            ) =>
+        {
+            &NtfsSwapBackend as &'static dyn Backend
+        }
+        _ => backend_for(kind),
     };
     #[cfg(not(target_os = "linux"))]
     let backend = backend_for(kind);

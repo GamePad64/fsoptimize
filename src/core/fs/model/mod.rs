@@ -6,7 +6,13 @@
 pub mod btrfs;
 #[cfg(target_os = "linux")]
 pub mod f2fs;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod ntfs;
+// The ntfs3 empirical probe is a Linux mechanic; it travels with the
+// Ntfs model (Task 7) and stays verbatim from `compress::ntfs_probe`.
 pub mod generic;
+#[cfg(target_os = "linux")]
+pub mod ntfs_probe;
 pub mod traits;
 
 // Re-exported as the model API surface; unused until the per-FS structs
@@ -35,6 +41,10 @@ pub struct DetectedFs {
 static BTRFS: btrfs::Btrfs = btrfs::Btrfs;
 #[cfg(target_os = "linux")]
 static F2FS: f2fs::F2fs = f2fs::F2fs;
+/// NTFS: ntfs3 on Linux (probe-gated), the Windows compression ioctls
+/// on Windows — the same model on both platform arms.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+static NTFS: ntfs::Ntfs = ntfs::Ntfs;
 
 pub fn detect(path: &Path) -> DetectedFs {
     // A failing stat (missing path, EACCES) degrades to `kind: None`
@@ -44,15 +54,24 @@ pub fn detect(path: &Path) -> DetectedFs {
     // sees a single `None` per axis, no dead arms.
     #[cfg(target_os = "linux")]
     let (compress, share) = match kind_found {
-        // btrfs routes both axes; f2fs has no share route — compress only.
+        // btrfs routes both axes; f2fs and ntfs3 have no share route —
+        // compress only.
         Some(Kind::Btrfs) => (
             Some(&BTRFS as &'static dyn CompressFs),
             Some(&BTRFS as &'static dyn ShareFs),
         ),
         Some(Kind::F2fs) => (Some(&F2FS as &'static dyn CompressFs), None),
+        Some(Kind::Ntfs) => (Some(&NTFS as &'static dyn CompressFs), None),
         _ => (None, None),
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    let (compress, share) = match kind_found {
+        // Windows detects NTFS by volume name (kind.rs); the model is the
+        // same struct the Linux ntfs3 arm routes.
+        Some(Kind::Ntfs) => (Some(&NTFS as &'static dyn CompressFs), None),
+        _ => (None, None),
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let (compress, share) = (None, None);
     DetectedFs {
         kind: kind_found,

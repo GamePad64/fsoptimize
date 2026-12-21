@@ -41,46 +41,76 @@
 //!   4. `WofIsExternalFile` — S_OK with is_external=FALSE (wofutil.dll is
 //!      stubbed on this build);
 //!   5. `NtQueryInformationFile` classes 60-78 — all masked.
-//!   Only fsutil's raw-MFT layout sees the truth — nothing in-process
-//!   does, including this route's OWN metric queries: on these insider
-//!   builds `GetCompressedFileSizeW` and the pre-ioctl `allocated_size`
-//!   reading are masked too (they answer the decompressed view — live:
-//!   320K and 276K read where the true allocation is 176K).
-//!   So the design is POST-hoc: `FSCTL_SET_EXTERNAL_BACKING` is
-//!   idempotent at the FS level (live-verified: re-running it on an
-//!   already-WOF file succeeds and changes nothing, allocation stable),
-//!   so the route measures the allocation before and after and lets
-//!   [`classify_outcome`] decide — an EQUAL pair means the call was a
-//!   no-op and the honest outcome is AlreadyCompressed; a shrink is real
-//!   work. Metric honesty: on masking builds the pre-ioctl `allocated_size`
-//!   reads the decompressed view, so an already-WOF file can be
-//!   classified `Compressed` with an INFLATED before/after pair there —
-//!   the file itself is untouched (the no-op ioctl is byte-safe), only
-//!   the report overstates; on builds where the queries are honest (all
-//!   stable Windows builds to date) the equal→already rule is exact, and
-//!   re-running is byte-safe either way (see docs/KNOWN-ISSUES.md).
-//!   fs-core keeps `is_external_file`
-//!   (correct per MS docs and the right answer on builds where wofutil
-//!   works — known-stubbed on 26300 insider builds; verified returning
-//!   FALSE on confirmed-WOF files, see above) but the route no longer
-//!   calls it. The LZNT1 route keeps its own marker (the
-//!   `FILE_ATTRIBUTE_COMPRESSED` attribute + `decide::plan`) — the legacy
-//!   attribute query is not masked by the WOF filter. The WOF route's
-//!   before/after metric is `FILE_STANDARD_INFO.AllocationSize` — a WOF
-//!   placeholder's logical length (and `GetCompressedFileSizeW` answer)
-//!   stays the payload-free logical size while the allocation collapses
-//!   to the compressed payload.
+//!      Only fsutil's raw-MFT layout sees the truth — nothing in-process
+//!      does, including this route's OWN metric queries: on these insider
+//!      builds `GetCompressedFileSizeW` and the pre-ioctl `allocated_size`
+//!      reading are masked too (they answer the decompressed view — live:
+//!      320K and 276K read where the true allocation is 176K).
+//!      So the design is POST-hoc: `FSCTL_SET_EXTERNAL_BACKING` is
+//!      idempotent at the FS level (live-verified: re-running it on an
+//!      already-WOF file succeeds and changes nothing, allocation stable),
+//!      so the route measures the allocation before and after and lets
+//!      [`classify_outcome`] decide — an EQUAL pair means the call was a
+//!      no-op and the honest outcome is AlreadyCompressed; a shrink is real
+//!      work. Metric honesty: on masking builds the pre-ioctl `allocated_size`
+//!      reads the decompressed view, so an already-WOF file can be
+//!      classified `Compressed` with an INFLATED before/after pair there —
+//!      the file itself is untouched (the no-op ioctl is byte-safe), only
+//!      the report overstates; on builds where the queries are honest (all
+//!      stable Windows builds to date) the equal→already rule is exact, and
+//!      re-running is byte-safe either way (see docs/KNOWN-ISSUES.md).
+//!      fs-core keeps `is_external_file`
+//!      (correct per MS docs and the right answer on builds where wofutil
+//!      works — known-stubbed on 26300 insider builds; verified returning
+//!      FALSE on confirmed-WOF files, see above) but the route no longer
+//!      calls it. The LZNT1 route keeps its own marker (the
+//!      `FILE_ATTRIBUTE_COMPRESSED` attribute + `decide::plan`) — the legacy
+//!      attribute query is not masked by the WOF filter. The WOF route's
+//!      before/after metric is `FILE_STANDARD_INFO.AllocationSize` — a WOF
+//!      placeholder's logical length (and `GetCompressedFileSizeW` answer)
+//!      stays the payload-free logical size while the allocation collapses
+//!      to the compressed payload.
 //! - The two mechanisms are mutually exclusive per file (spec §2 fact 1),
 //!   and `--algo` names which one runs: lznt1 → the compression ioctl,
 //!   the WOF names → the external-backing ioctl. The orchestrator's
 //!   rejection table already refused non-NTFS algos, so an unmapped algo
 //!   reaching the backend is defensive, not reachable.
 
+//!
+//! Physical home: the per-FS model layer (spec §3) — `Ntfs` is the model
+//! struct, `NtfsBackend` its backend mechanics. Documented temporary debt
+//! (plan note, mirrored after the btrfs/f2fs models): the compress *tool*
+//! contracts (`compress::backend`, `compress::decide`, `compress::run`'s
+//! rejection table) are consumed here until the relocation task moves them
+//! behind the seam.
+
+#![allow(dead_code)]
+
 use std::io;
 
+use super::{CompressFs, CompressRoute};
 use crate::compress::algo::Algo;
 use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind};
 use crate::compress::decide::{self, Decision};
+
+/// The NTFS model. Stateless: everything per-file travels with the call.
+/// One struct, two cfg arms: Linux serves ntfs3 (the flag-setting
+/// copy-swap rewrite, gated by the empirical probe — spec section 5);
+/// Windows serves NTFS compression (`FSCTL_SET_COMPRESSION` /
+/// `FSCTL_SET_EXTERNAL_BACKING`, spec §4.1/§4.2).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ntfs;
+
+impl CompressFs for Ntfs {
+    #[cfg(target_os = "linux")]
+    fn route(&self) -> Option<CompressRoute> {
+        Some(CompressRoute::Ntfs3Write)
+    }
+    #[cfg(target_os = "windows")]
+    fn route(&self) -> Option<CompressRoute> {
+        Some(CompressRoute::WindowsCompression)
+    }
+}
 
 /// The pure idempotency verdict: does the `FILE_ATTRIBUTE_COMPRESSED`
 /// attribute alone settle this file? True → already compressed (skip
@@ -284,6 +314,7 @@ pub static NTFS_BACKEND: NtfsBackend = NtfsBackend;
 // keep the module (and its pure-logic tests) compiling on every platform;
 // they are never called there — the only caller, `NtfsBackend`, is routed
 // on Windows alone.
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn attr_compressed(path: &std::path::Path) -> io::Result<bool> {
     core::cfg_select! {
         target_os = "windows" => crate::core::fs::os::windows::is_compressed(path),
@@ -291,6 +322,7 @@ fn attr_compressed(path: &std::path::Path) -> io::Result<bool> {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn compressed_size(path: &std::path::Path) -> io::Result<u64> {
     core::cfg_select! {
         target_os = "windows" => crate::core::fs::os::windows::compressed_file_size(path),
@@ -298,6 +330,7 @@ fn compressed_size(path: &std::path::Path) -> io::Result<u64> {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn allocated_size(file: &std::fs::File) -> io::Result<u64> {
     core::cfg_select! {
         target_os = "windows" => crate::core::fs::os::windows::allocated_size(file),
@@ -309,6 +342,7 @@ fn allocated_size(file: &std::fs::File) -> io::Result<u64> {
 /// algorithm is fixed by this route: the compression state
 /// `COMPRESSION_FORMAT_LZNT1` is what NTFS's legacy compression mechanism
 /// implements (spec §4.1).
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn set_compression(file: &std::fs::File) -> io::Result<()> {
     core::cfg_select! {
         target_os = "windows" => {
@@ -324,6 +358,7 @@ fn set_compression(file: &std::fs::File) -> io::Result<()> {
 /// The WOF route through `FSCTL_SET_EXTERNAL_BACKING` on the open handle
 /// with `algo_id` (a `FILE_PROVIDER_COMPRESSION_*` constant): the kernel
 /// compresses and converts to a WOF placeholder (spec §4.2).
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn set_external_backing(file: &std::fs::File, algo_id: u32) -> io::Result<()> {
     core::cfg_select! {
         target_os = "windows" => crate::core::fs::os::windows::set_external_backing(file, algo_id),
@@ -334,6 +369,26 @@ fn set_external_backing(file: &std::fs::File, algo_id: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- route selection, retargeted at the trait (Task 7) ---
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ntfs_compress_route_is_ntfs3_write_on_linux() {
+        assert!(matches!(
+            <Ntfs as CompressFs>::route(&Ntfs),
+            Some(CompressRoute::Ntfs3Write)
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ntfs_compress_route_is_windows_compression() {
+        assert!(matches!(
+            <Ntfs as CompressFs>::route(&Ntfs),
+            Some(CompressRoute::WindowsCompression)
+        ));
+    }
 
     #[test]
     fn lznt1_already_compressed_by_attribute() {

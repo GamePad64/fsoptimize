@@ -12,6 +12,12 @@ pub enum CompressRoute {
     BtrfsDefrag,
     /// f2fs: per-file compression via `F2FS_IOC_*` (spec §5a).
     F2fsCompress,
+    /// Linux ntfs3: the flag-setting copy-swap rewrite, gated by the
+    /// empirical probe (spec section 5).
+    Ntfs3Write,
+    /// Windows: `FSCTL_SET_COMPRESSION` (lznt1) / `FSCTL_SET_EXTERNAL_BACKING`
+    /// (WOF) on the open file (spec §4.1/§4.2).
+    WindowsCompression,
 }
 pub trait CompressFs: Sync {
     fn route(&self) -> Option<CompressRoute>;
