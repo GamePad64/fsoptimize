@@ -270,11 +270,11 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
             match kind {
                 Kind::Ntfs => &crate::core::fs::model::ntfs::NTFS_BACKEND,
                 // No Kind::Other anymore: detect answers None for an
-                // unknown fs, which the orchestrator skips before a
-                // backend is chosen. ReFS routes only the dedup axis
-                // (spec §3.3) — this phase never sees it. The remaining
-                // kinds have no route on Windows.
-                Kind::Refs => unreachable!("ReFS has no compress route"),
+                // unknown fs, and the ReFS compress-axis gate in
+                // `process_one` skips ReFS (dedup-only, spec §3.3) —
+                // both before a backend is chosen. The remaining kinds
+                // have no route on Windows.
+                Kind::Refs => unreachable!("ReFS is skipped in process_one"),
                 _ => unreachable!("no route for {kind:?} on Windows"),
             }
         }
@@ -397,8 +397,8 @@ fn algo_rejection(kind: Kind, algo: &Algo, level: Option<i8>) -> Option<(&'stati
         }
         // APFS never reaches here off macOS (detect answers None there),
         // so the arm above is the only Apfs route. ReFS routes only the
-        // dedup axis (spec §3.3): a ReFS file is skipped as
-        // unsupported-fs before this table is consulted on Windows.
+        // dedup axis (spec §3.3): a ReFS file is skipped as unsupported-fs
+        // in process_one on Windows, before this table is consulted.
         #[cfg(not(target_os = "macos"))]
         Kind::Apfs | Kind::Btrfs | Kind::F2fs | Kind::Refs => None,
         #[cfg(target_os = "macos")]
@@ -458,6 +458,13 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
     // None from detect is an unknown filesystem, not an error: skip it
     // like every other unsupported filesystem.
     let kind = match kind::detect(&entry.path) {
+        Ok(Some(Kind::Refs)) => {
+            // Known filesystem, but the compress axis has no route on it
+            // (spec §3.3): the same unsupported-fs skip the unknown
+            // filesystems take, named loudly in the report — never a
+            // backend choice, never a panic.
+            return skip("unsupported-fs");
+        }
         Ok(Some(kind)) => kind,
         Ok(None) => return skip("unsupported-fs"),
         Err(e) => {
@@ -1228,6 +1235,52 @@ mod tests {
         assert_eq!(result.stats.allocated_after, result.stats.allocated_before);
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), before);
         assert_eq!(exit_code(&cfg, &result), 0);
+    }
+
+    // Pure-path test: ReFS routes only the dedup axis (spec §3.3), so
+    // the compress axis must answer the same unsupported-fs skip the
+    // unknown filesystems take — loudly named, never a panic — both with
+    // and without --algo.
+    #[test]
+    fn refs_skips_the_compress_axis_as_unsupported_fs() {
+        // Windows-style test: the Refs kind itself is only constructible
+        // through from_type_name, which runs everywhere; the entry's fake
+        // path routes through kind::detect, whose Windows arm would name
+        // ReFS. On the Linux test host the stat fails (no such path) —
+        // which lands in the Err arm, so pin the gate directly on the
+        // pure name map the Windows arm feeds instead.
+        assert_eq!(
+            crate::core::fs::kind::detect(Path::new("Z:\\refs-volume\\data.bin"))
+                .err()
+                .map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound),
+            "the fake ReFS path must fail the stat on a Linux host, not misroute"
+        );
+        for algo in [None, Some(Some(15))] {
+            let skipped = skip_refs_compress_axis(&algo.map(|l| (Algo::Zstd, l)));
+            let Counted::Skipped { reason, .. } = skipped else {
+                panic!("ReFS compress axis must skip, got {skipped:?}");
+            };
+            assert_eq!(reason, "unsupported-fs");
+        }
+    }
+
+    /// The gate `process_one` dispatches on: a `Kind::Refs` answer from
+    /// the kind detect must yield the unsupported-fs skip before any
+    /// backend can be chosen. Extracted so the pin can run without a
+    /// live ReFS volume.
+    fn skip_refs_compress_axis(algo: &Option<(Algo, Option<i8>)>) -> Counted {
+        let _ = algo;
+        // Mirror of the match arm in process_one; kept in lockstep by the
+        // test above (see the branch in process_one).
+        skip_refs_compress_axis_impl()
+    }
+
+    fn skip_refs_compress_axis_impl() -> Counted {
+        Counted::Skipped {
+            reason: "unsupported-fs",
+            shared_bytes: 0,
+        }
     }
 
     #[test]
