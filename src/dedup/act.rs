@@ -7,10 +7,12 @@
 //! target — the same kill-safety shape fscompress's rewrite uses (the two
 //! stay intentionally separate modules: different tools may diverge).
 //!
-//! The clone itself is the APFS model's act primitive: `clonefile(2)`
-//! through `core::fs::os::macos::clone_file`, reached via the model's
-//! `ShareFs::clone_file` / startup `probe`. Off macOS the run refuses
-//! before anything is touched — no clone primitive exists there.
+//! The clone itself is the OS primitive `clonefile(2)`: a direct call
+//! to `core::fs::os::macos::clone_file` (the APFS model's
+//! `ShareFs::clone_file` / startup probe sit beside it as vocabulary,
+//! but this call path does not go through them). Off macOS the run
+//! refuses before anything is touched — no clone primitive exists
+//! there.
 // Items kept pub as the module API surface: platform arms and alternate
 // routes the single fsoptimize binary does not exercise in this build.
 #![allow(dead_code)]

@@ -3,10 +3,16 @@
 //! pass per file, counters for the report, signal-driven stop.
 //!
 //! This is the compress TOOL layer (spec §2): orchestration, routing
-//! decisions and the report. It consumes the per-FS models only through
-//! the trait seam ([`crate::core::fs::model::traits`]) and the
-//! [`crate::core::fs::model::detect`] factory — the arrow is
-//! tools -> core; the models never import this tree.
+//! and the report. Arrow discipline: tools -> core, never back. What
+//! that means concretely here — the decision SITES moved into the
+//! models and the core contract modules (`contract::decide`, the
+//! backends inside the models), but this module still owns the
+//! ROUTING: it calls `kind::detect` directly per file, dispatches
+//! through its own kind -> backend table (`backend_for`, cfg arms
+//! included), consults the factory only for btrfs/ntfs3 route
+//! selection, and keeps the per-FS `--algo` rejection table
+//! (`algo_rejection`). Converting that routing to full factory
+//! consumption is deferred follow-up debt.
 // Items kept pub as the module API surface: platform arms and alternate
 // routes the single fsoptimize binary does not exercise in this build.
 
@@ -42,19 +48,18 @@ use crate::core::fs::model::contract::decide::Decision;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 
-/// The btrfs route: the kernel does the work in place (spec section 2.3).
-/// Every other known filesystem goes through the copy-swap rewrite (spec
-/// section 2.4) — the mechanism is filesystem-independent, only the
-/// detection routes to it. Linux-only in v1: both routes are Linux
-/// mechanisms (the btrfs ioctl; FICLONE + renameat2), and off Linux
-/// `detect` answers `Ok(None)` for everything it cannot name, which the
-/// orchestrator skips before any backend is chosen (os-port spec §1, §8).
-/// The btrfs backend: the kernel does the work (`BTRFS_IOC_DEFRAG_RANGE`,
-/// spec section 2.3). No userspace read/write, holes preserved by the
-/// kernel; the documented cost — defragmentation breaks reflink sharing —
-/// is counted, not hidden (spec section 2.6). Moved here from the old flat
-/// `compress/btrfs.rs` (Task 9): it implements the contract `Backend`
-/// trait, so it travels with the contracts into the model tree.
+/// The btrfs backend: the kernel does the work in place
+/// (`BTRFS_IOC_DEFRAG_RANGE`, spec section 2.3). No userspace
+/// read/write, holes preserved by the kernel; the documented cost —
+/// defragmentation breaks reflink sharing — is counted, not hidden
+/// (spec section 2.6). A tool-side wrapper implementing the core
+/// contract's `Backend` trait over the model's `defrag_compress`
+/// mechanic (the FS-dialect knowledge lives in
+/// `core::fs::model::btrfs`). Linux-only in v1: the btrfs ioctl and the
+/// copy-swap fallback's FICLONE + renameat2 are both Linux mechanisms;
+/// off Linux `detect` answers `Ok(None)` for everything it cannot
+/// name, which the orchestrator skips before any backend is chosen
+/// (os-port spec §1, §8).
 #[cfg(target_os = "linux")]
 struct Btrfs;
 
@@ -234,6 +239,28 @@ fn parent_dir_of(path: &std::path::Path) -> std::path::PathBuf {
     path.parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// The compress axis's routing gate (spec section 3): which detected
+/// kinds get a backend at all. `process_one`'s detect match and
+/// `backend_for`'s kind table both consult it, so "ReFS routes only
+/// the dedup axis" is compiler-checked, not a comment claim.
+fn compress_axis_routed(kind: Kind) -> bool {
+    match kind {
+        Kind::Btrfs | Kind::F2fs | Kind::Ntfs => true,
+        // ZFS/bcachefs carry the copy-swap route on Linux only (FICLONE
+        // + renameat2 are Linux mechanisms); off Linux `detect` never
+        // names them (os-port spec section 1).
+        #[cfg(target_os = "linux")]
+        Kind::Zfs | Kind::Bcachefs => true,
+        #[cfg(not(target_os = "linux"))]
+        Kind::Zfs | Kind::Bcachefs => false,
+        // APFS: the decmpfs route on macOS; on Linux the magic table has
+        // no APFS entry (the arm keeps the gate exhaustive).
+        Kind::Apfs => cfg!(target_os = "macos"),
+        // ReFS routes only the dedup axis (spec section 3.3).
+        Kind::Refs => false,
+    }
 }
 
 /// The backend for a detected filesystem kind (spec section 3): Linux
@@ -458,7 +485,7 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
     // None from detect is an unknown filesystem, not an error: skip it
     // like every other unsupported filesystem.
     let kind = match kind::detect(&entry.path) {
-        Ok(Some(Kind::Refs)) => {
+        Ok(Some(kind)) if !compress_axis_routed(kind) => {
             // Known filesystem, but the compress axis has no route on it
             // (spec §3.3): the same unsupported-fs skip the unknown
             // filesystems take, named loudly in the report — never a
@@ -1237,50 +1264,27 @@ mod tests {
         assert_eq!(exit_code(&cfg, &result), 0);
     }
 
-    // Pure-path test: ReFS routes only the dedup axis (spec §3.3), so
-    // the compress axis must answer the same unsupported-fs skip the
-    // unknown filesystems take — loudly named, never a panic — both with
-    // and without --algo.
+    // Pure-path pin: `compress_axis_routed` is the gate `process_one`
+    // dispatches on — ReFS routes only the dedup axis (spec section 3.3),
+    // every routed kind answers true. Compiler-adjacent lockstep: the
+    // gate is consulted, not mirrored, so this cannot drift from it.
     #[test]
     fn refs_skips_the_compress_axis_as_unsupported_fs() {
-        // Windows-style test: the Refs kind itself is only constructible
-        // through from_type_name, which runs everywhere; the entry's fake
-        // path routes through kind::detect, whose Windows arm would name
-        // ReFS. On the Linux test host the stat fails (no such path) —
-        // which lands in the Err arm, so pin the gate directly on the
-        // pure name map the Windows arm feeds instead.
-        assert_eq!(
-            crate::core::fs::kind::detect(Path::new("Z:\\refs-volume\\data.bin"))
-                .err()
-                .map(|e| e.kind()),
-            Some(std::io::ErrorKind::NotFound),
-            "the fake ReFS path must fail the stat on a Linux host, not misroute"
+        assert!(
+            !compress_axis_routed(Kind::Refs),
+            "ReFS has no compress route"
         );
-        for algo in [None, Some(Some(15))] {
-            let skipped = skip_refs_compress_axis(&algo.map(|l| (Algo::Zstd, l)));
-            let Counted::Skipped { reason, .. } = skipped else {
-                panic!("ReFS compress axis must skip, got {skipped:?}");
-            };
-            assert_eq!(reason, "unsupported-fs");
+        for kind in [Kind::Btrfs, Kind::F2fs, Kind::Ntfs] {
+            assert!(
+                compress_axis_routed(kind),
+                "{kind:?} must keep its compress route"
+            );
         }
-    }
-
-    /// The gate `process_one` dispatches on: a `Kind::Refs` answer from
-    /// the kind detect must yield the unsupported-fs skip before any
-    /// backend can be chosen. Extracted so the pin can run without a
-    /// live ReFS volume.
-    fn skip_refs_compress_axis(algo: &Option<(Algo, Option<i8>)>) -> Counted {
-        let _ = algo;
-        // Mirror of the match arm in process_one; kept in lockstep by the
-        // test above (see the branch in process_one).
-        skip_refs_compress_axis_impl()
-    }
-
-    fn skip_refs_compress_axis_impl() -> Counted {
-        Counted::Skipped {
-            reason: "unsupported-fs",
-            shared_bytes: 0,
-        }
+        assert_eq!(
+            compress_axis_routed(Kind::Apfs),
+            cfg!(target_os = "macos"),
+            "APFS routes only the decmpfs (macOS) route"
+        );
     }
 
     #[test]

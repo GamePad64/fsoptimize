@@ -272,7 +272,7 @@ pub fn get_xattr(path: &Path, name: &str) -> io::Result<Vec<u8>> {
 // Apple `decmpfs_disk_header` from xnu-2422.115.4, vendored in
 // afsctool's `src/private/decmpfs.h`.
 //
-// Xattr header (16 bytes, all little-endian — see the `DecompfsHeader`
+// Xattr header (16 bytes, all little-endian — see the `DecmpfsHeader`
 // const asserts below):
 // - u32 `compression_magic` = `'cmpf'` (0x636D_7066 — ASCII 'c','m','p','f'
 //   as the bytes `66 70 6D 63`, per xnu `DECMPFS_MAGIC 0x636d7066`)
