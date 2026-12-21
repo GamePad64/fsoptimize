@@ -1,7 +1,6 @@
 //! The per-file compression contract: what a filesystem backend answers.
 // Items kept pub as the module API surface: platform arms and alternate
 // routes the single fsoptimize binary does not exercise in this build.
-#![allow(dead_code)]
 
 use std::fs::{File, Metadata};
 use std::io;
@@ -12,7 +11,7 @@ use std::os::unix::fs::MetadataExt;
 
 use crate::core::fs::Extent;
 
-use crate::compress::algo::Algo;
+use super::algo::Algo;
 
 /// Why a file was left alone. The report counts skips by reason (spec
 /// section 5); file-level errors travel as `Err`, not as `Skipped`.
@@ -57,7 +56,7 @@ pub enum SkipKind {
     /// lzfse` (the fork route).
     TooLargeForInline,
     /// The file exceeds the macOS route's whole-read cap
-    /// ([`crate::compress::macos_backend::MAX_WHOLE_READ`]): the route compresses
+    /// (`MAX_WHOLE_READ` in `super::super::macos_backend`): the route compresses
     /// the file in memory (libcompression has no streaming encode), and
     /// buffering more than the cap in RSS is not worth the saving.
     /// Inherent practicality limit — afsctool buffers whole files too.

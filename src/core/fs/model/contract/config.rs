@@ -2,16 +2,15 @@
 //! glob set, defaulted worker count. Everything checkable without touching
 //! the filesystem is settled here, so a bad invocation dies before the walk
 //! starts. Built by the composed tool's engine (engine.rs); the algorithm
-//! names parse through [`crate::compress::algo::parse_algo`].
+//! names parse through [`crate::core::fs::model::contract::algo::parse_algo`].
 // crate-level API surface: items here serve other platform routes,
 // alternate frontends, or tests that the single fsoptimize binary does not
 // construct in its own build. Kept pub deliberately (family convention: the
 // module tree is the public contract).
-#![allow(dead_code)]
 
 use globset::GlobSet;
 
-use crate::compress::algo::Algo;
+use super::algo::Algo;
 
 /// Resolved run configuration for the compress phase.
 #[derive(Debug, Clone)]

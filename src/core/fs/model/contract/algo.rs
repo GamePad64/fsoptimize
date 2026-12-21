@@ -14,7 +14,6 @@
 // alternate frontends, or tests that the single fsoptimize binary does not
 // construct in its own build. Kept pub deliberately (family convention: the
 // module tree is the public contract).
-#![allow(dead_code)]
 
 use std::ops::RangeInclusive;
 use std::str::FromStr;
@@ -37,7 +36,7 @@ pub enum Algo {
 /// btrfs `enum btrfs_compression_type` (fs/btrfs/fs.h): the
 /// `compress_type` byte the defrag-range ioctl's union carries. Mirrored
 /// here so the parameter table lives in ONE place on every platform; the
-/// const-assert block below pins the mirrors to `compress::ffi`'s
+/// const-assert block below pins the mirrors to `os::linux::btrfs_ffi`'s
 /// originals on Linux, so the two cannot drift apart.
 pub const BTRFS_COMPRESS_ZLIB: u8 = 1;
 pub const BTRFS_COMPRESS_LZO: u8 = 2;
@@ -45,9 +44,9 @@ pub const BTRFS_COMPRESS_ZSTD: u8 = 3;
 
 #[cfg(target_os = "linux")]
 const _: () = {
-    assert!(BTRFS_COMPRESS_ZSTD == crate::compress::ffi::BTRFS_COMPRESS_ZSTD);
-    assert!(BTRFS_COMPRESS_ZLIB == crate::compress::ffi::BTRFS_COMPRESS_ZLIB);
-    assert!(BTRFS_COMPRESS_LZO == crate::compress::ffi::BTRFS_COMPRESS_LZO);
+    assert!(BTRFS_COMPRESS_ZSTD == crate::core::fs::os::linux::btrfs_ffi::BTRFS_COMPRESS_ZSTD);
+    assert!(BTRFS_COMPRESS_ZLIB == crate::core::fs::os::linux::btrfs_ffi::BTRFS_COMPRESS_ZLIB);
+    assert!(BTRFS_COMPRESS_LZO == crate::core::fs::os::linux::btrfs_ffi::BTRFS_COMPRESS_LZO);
 };
 
 /// Windows WOF FILE-provider algorithm ids (`FILE_PROVIDER_COMPRESSION_*`,

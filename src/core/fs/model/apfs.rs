@@ -3,14 +3,14 @@
 //! [`crate::core::fs::os::macos`]), sharing routed through the
 //! whole-file `clonefile(2)` clone. The routing answer and the static
 //! per-file policy live here; the staged-commit mechanic (temp, verify,
-//! rename) stays tool-side in `compress::macos_backend` — it is
+//! rename) stays in the sibling `macos_backend` module — it is
 //! orchestration over run results, not a routing decision.
 
 use std::fs::File;
 use std::io;
 use std::path::Path;
 
-use crate::compress::algo::Algo;
+use super::contract::algo::Algo;
 use crate::core::fs::os::macos;
 
 use super::{CompressFs, CompressRoute, Granularity, Policy, ShareFs, ShareRoute};
@@ -18,14 +18,14 @@ use super::{CompressFs, CompressRoute, Granularity, Policy, ShareFs, ShareRoute}
 /// The named-skip floor: below this the decmpfs bookkeeping (an xattr,
 /// often a resource fork) costs more than the saving on anything the
 /// tool would produce. Mirrored verbatim from
-/// `compress::macos_backend::MIN_COMPRESSIBLE_SIZE` (const-asserted).
+/// `macos_backend::MIN_COMPRESSIBLE_SIZE` (const-asserted).
 pub const MIN_COMPRESSIBLE_SIZE: u64 = 60 * 1024;
 
 /// The inline-limit arithmetic the zlib policy is built on (the zlib
 /// inline threshold and the 16-byte decmpfs head): 3786 bytes of zlib
 /// payload fit inline. Whether a GIVEN payload fits is decided over the
 /// compressed length — a run result — so the check stays tool-side
-/// (`route_for` in `compress::macos_backend`); the model owns the bound.
+/// (`route_for` in `macos_backend`); the model owns the bound.
 /// The format originals live in `os::macos::decmpfs` and are re-exported.
 pub use macos::decmpfs::{DECMPFS_HEADER_SIZE, MAX_DECMPFS_XATTR_SIZE};
 
@@ -39,7 +39,7 @@ impl CompressFs for Apfs {
     }
 
     /// The macOS route's static policy (moved from
-    /// `compress::macos_backend`, task 8): the 60 KiB floor. The
+    /// `macos_backend`, task 8): the 60 KiB floor. The
     /// inline-xattr bound (3786 bytes of zlib payload →
     /// `TooLargeForInline`) is NOT movable here: it is decided over the
     /// COMPRESSED length (`route_for(algo, compressed_len)` in

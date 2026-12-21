@@ -10,7 +10,6 @@
 //! one less alias. The report counts files (inodes visited), not names.
 // Platform arms and Linux-only routes are kept pub as the module API surface;
 // the Windows build does not construct them.
-#![allow(dead_code)]
 
 use crate::core::fs::{
     Extent, FIEMAP_EXTENT_DATA_COMPRESSED, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DELALLOC,

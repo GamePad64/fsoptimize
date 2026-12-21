@@ -80,18 +80,16 @@
 //! Physical home: the per-FS model layer (spec §3) — `Ntfs` is the model
 //! struct, `NtfsBackend` its backend mechanics. Documented temporary debt
 //! (plan note, mirrored after the btrfs/f2fs models): the compress *tool*
-//! contracts (`compress::backend`, `compress::decide`, `compress::run`'s
-//! rejection table) are consumed here until the relocation task moves them
-//! behind the seam.
-
-#![allow(dead_code)]
+//! contracts (`contract::backend`, `contract::decide`, the run module's
+//! rejection table — all in this model tree since Task 9) are spoken
+//! here.
 
 use std::io;
 
+use super::contract::algo::Algo;
+use super::contract::backend::{Backend, FileCtx, Outcome, SkipKind};
+use super::contract::decide::{self, Decision};
 use super::{CompressFs, CompressRoute};
-use crate::compress::algo::Algo;
-use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind};
-use crate::compress::decide::{self, Decision};
 
 /// The NTFS model. Stateless: everything per-file travels with the call.
 /// One struct, two cfg arms: Linux serves ntfs3 (the flag-setting
@@ -159,7 +157,7 @@ impl Backend for NtfsBackend {
             // backend, so it is a named skip, not a silent rewrite.
             None if algo == Algo::Lznt1 => self.process_lznt1(ctx),
             None => Ok(Outcome::Skipped(SkipKind::AlgoRejected {
-                reason: crate::compress::run::rejected_reason("ntfs", &algo),
+                reason: crate::core::fs::model::run::rejected_reason("ntfs", &algo),
                 remedy: "use --algo lznt1 (or xpress4k|xpress8k|xpress16k|lzx on Windows)",
             })),
         }
@@ -427,19 +425,19 @@ mod tests {
     fn wof_algorithm_mapping() {
         assert_eq!(
             wof_algo(Algo::Xpress4k),
-            Some(crate::compress::algo::WOF_ALGO_XPRESS4K)
+            Some(crate::core::fs::model::contract::algo::WOF_ALGO_XPRESS4K)
         );
         assert_eq!(
             wof_algo(Algo::Xpress8k),
-            Some(crate::compress::algo::WOF_ALGO_XPRESS8K)
+            Some(crate::core::fs::model::contract::algo::WOF_ALGO_XPRESS8K)
         );
         assert_eq!(
             wof_algo(Algo::Xpress16k),
-            Some(crate::compress::algo::WOF_ALGO_XPRESS16K)
+            Some(crate::core::fs::model::contract::algo::WOF_ALGO_XPRESS16K)
         );
         assert_eq!(
             wof_algo(Algo::Lzx),
-            Some(crate::compress::algo::WOF_ALGO_LZX)
+            Some(crate::core::fs::model::contract::algo::WOF_ALGO_LZX)
         );
         assert_eq!(wof_algo(Algo::Lznt1), None);
         assert_eq!(wof_algo(Algo::Zstd), None);

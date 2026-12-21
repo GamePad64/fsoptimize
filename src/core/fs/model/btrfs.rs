@@ -3,8 +3,10 @@
 //! through `FIDEDUPERANGE` (spec section 2.6). The routing answer lives
 //! here; the pure extent-decision logic stays tool-side
 //! (`compress::decide`), and the ioctl *numbers* stay in the Linux OS
-//! plumbing (`compress::ffi`, `core::fs::os::linux::ffi` — plan note,
-//! follow-up decision at Task 13).
+//! plumbing (`core::fs::os::linux::btrfs_ffi` for the defrag-range
+//! request number, `core::fs::os::linux::ffi` for the errno
+//! classification — the FS-specific numbers moved to the OS tree at
+//! Task 9).
 
 use std::fs::File;
 use std::io;
@@ -77,14 +79,10 @@ pub enum DefragOutcome {
 /// classifies only the FS-level refusal above — every other error
 /// propagates.
 #[cfg(target_os = "linux")]
-pub(crate) fn defrag_compress(
-    file: &File,
-    flags: u64,
-    compress_word: u32,
-) -> io::Result<DefragOutcome> {
+pub fn defrag_compress(file: &File, flags: u64, compress_word: u32) -> io::Result<DefragOutcome> {
     use rustix::io::Errno;
 
-    use crate::compress::ffi;
+    use crate::core::fs::os::linux::btrfs_ffi as ffi;
     match ffi::defrag_range(file, flags, compress_word) {
         Ok(()) => Ok(DefragOutcome::Done),
         Err(e)

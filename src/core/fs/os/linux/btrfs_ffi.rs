@@ -1,25 +1,21 @@
-//! The only module in fscompress where `unsafe` is allowed.
-//!
-//! The definitions follow `include/uapi/linux/btrfs.h`; the layout, the
-//! request number and the level encoding were verified against the running
-//! kernel's UAPI headers (7.3) and against the kernel source
-//! (`fs/btrfs/fs.h` for the compression type enum, which is de-facto UAPI
-//! but lives outside `include/uapi/`). `FICLONE` follows
-//! `include/uapi/linux/fs.h`; the name swap uses rustix's safe
-//! `renameat_with`. The live tests in `btrfs` and `rewrite` fire the real
-//! calls.
+//! The btrfs defrag-range ioctl: the request number, the argument
+//! struct and the flags/level encoding. Moved here from the old flat
+//! `compress/ffi.rs` — this knows a filesystem's dialect (its magic
+//! `0x94` and its request 16), which is FS knowledge per the spec's
+//! classification rule (§2). The definitions follow
+//! `include/uapi/linux/btrfs.h`; the layout, the request number and the
+//! level encoding were verified against the running kernel's UAPI
+//! headers (7.3) and against the kernel source (`fs/btrfs/fs.h` for the
+//! compression type enum, which is de-facto UAPI but lives outside
+//! `include/uapi/`). The live tests in the btrfs model fire the real
+//! call.
 // Items kept pub as the module API surface: platform arms and alternate
 // routes the single fsoptimize binary does not exercise in this build.
-#![allow(dead_code)]
 
 use std::fs::File;
 use std::io;
-use std::os::raw::c_int;
-use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
 
-use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
-use rustix::ioctl::{self, Direction, IntegerSetter, Setter, opcode};
+use rustix::ioctl::{self, Direction, Setter, opcode};
 
 // _IOW(0x94, 16, struct btrfs_ioctl_defrag_range_args), sizeof == 48.
 pub const BTRFS_IOC_DEFRAG_RANGE: ioctl::Opcode = opcode::from_components(
@@ -92,62 +88,6 @@ pub fn defrag_range(file: &File, flags: u64, compress_type: u32) -> io::Result<(
     // the kernel only reads it, which is what this `_IOW` promises.
     unsafe { ioctl::ioctl(file, Setter::<{ BTRFS_IOC_DEFRAG_RANGE }, _>::new(args))? };
     Ok(())
-}
-
-// _IOW(0x94, 9, int), the FICLONE source-fd argument (include/uapi/linux/fs.h).
-pub const FICLONE: ioctl::Opcode =
-    opcode::from_components(Direction::Write, 0x94, 9, std::mem::size_of::<c_int>());
-// Pinned to the kernel UAPI value.
-const _: () = assert!(FICLONE == 0x4004_9409);
-
-/// `FICLONE`: reflink-clone the whole source file into `dst`. The kernel
-/// shares the extents between both files; on filesystems without reflink
-/// support the call fails with `EOPNOTSUPP` (the caller refuses the file
-/// with an explicit skip reason rather than falling back to a full copy,
-/// spec section 2.4).
-pub fn ficlone(dst: &File, src: &File) -> io::Result<()> {
-    // SAFETY: both fds are valid while `dst` and `src` live; the integer
-    // argument is the source fd, which is exactly what FICLONE's `_IOW`
-    // with an `int` expects.
-    unsafe {
-        ioctl::ioctl(
-            dst,
-            IntegerSetter::<{ FICLONE }>::new_usize(src.as_raw_fd() as usize),
-        )?;
-    }
-    Ok(())
-}
-
-// include/uapi/linux/fs.h.
-/// Splits a path into its parent directory and bare file name, resolving
-/// a missing (or empty) parent to the cwd — the same convention
-/// `create_temp` uses for the sibling temporary.
-pub(crate) fn parent_dir(path: &Path) -> io::Result<(PathBuf, std::ffi::OsString)> {
-    let name = path.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("not a file path: {}", path.display()),
-        )
-    })?;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    Ok((dir, name.to_os_string()))
-}
-
-/// `renameat2(RENAME_EXCHANGE)`, via rustix's safe `renameat_with`:
-/// atomically swap the two directory entries. After the call, `a` names
-/// what `b` named and vice versa — the swap is one kernel step, so every
-/// observer sees either complete state, never a mix (the crash-safety
-/// contract of spec section 2.4 rests on this). Each path is resolved
-/// against its own parent's directory fd, not the cwd.
-pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
-    let (a_dir, a_name) = parent_dir(a)?;
-    let (b_dir, b_name) = parent_dir(b)?;
-    let a_fd = open(&a_dir, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
-    let b_fd = open(&b_dir, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
-    renameat_with(&a_fd, &a_name, &b_fd, &b_name, RenameFlags::EXCHANGE).map_err(io::Error::from)
 }
 
 #[cfg(test)]

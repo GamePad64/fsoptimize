@@ -8,8 +8,8 @@
 //! is one atomic kernel step between two complete files, and afterwards
 //! the old inode only ever exists under the temporary name. The worst case
 //! of a kill at any point is a leftover temporary with the recognizable
-//! [`crate::compress::rewrite::TEMP_PREFIX`], which a later run's
-//! [`crate::compress::rewrite::sweep_leftovers`] reports and removes.
+//! [`crate::core::fs::model::contract::rewrite::TEMP_PREFIX`], which a later run's
+//! [`crate::core::fs::model::contract::rewrite::sweep_leftovers`] reports and removes.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -17,7 +17,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use crate::compress::ffi;
+use crate::core::fs::os::linux::swap_ffi as ffi;
 
 use super::TEMP_PREFIX;
 
@@ -476,7 +476,8 @@ mod tests {
             // A later run sweeps the leftover away; the victim file itself
             // (no temp prefix) survives the sweep.
             let before_sweep = leftovers(dir.path());
-            let removed = crate::compress::rewrite::sweep_leftovers(dir.path()).unwrap();
+            let removed =
+                crate::core::fs::model::contract::rewrite::sweep_leftovers(dir.path()).unwrap();
             assert_eq!(removed, before_sweep, "the sweep reports what it removed");
             assert_eq!(
                 leftovers(dir.path()),
@@ -507,7 +508,8 @@ mod tests {
         std::fs::write(dir.path().join("real-file"), b"keep").unwrap();
         // Not our prefix: ".fscompress-tmp2-..." has no dash before the 2.
         std::fs::write(dir.path().join(".fscompress-tmp2-1"), b"keep too").unwrap();
-        let removed = crate::compress::rewrite::sweep_leftovers(dir.path()).unwrap();
+        let removed =
+            crate::core::fs::model::contract::rewrite::sweep_leftovers(dir.path()).unwrap();
         assert_eq!(removed, 1);
         assert!(!dir.path().join(".fscompress-tmp-999-7").exists());
         assert!(dir.path().join("real-file").exists());

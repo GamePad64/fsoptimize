@@ -253,12 +253,11 @@ pub fn get_xattr(path: &Path, name: &str) -> io::Result<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// decmpfs + libcompression primitives (lifted verbatim from the tool-side
-// `compress::macos_compress`, os-port task 6): the on-disk format
+// decmpfs + libcompression primitives (the on-disk format
 // serialization for APFS transparent compression plus the one-shot
 // libcompression wrappers behind it. The tool's *policy* (the 60 KiB
 // floor, the inline-xattr 3786-byte limit → TooLargeForInline, the chunk
-// sizing) stays in `compress::macos_backend` — only the primitives live
+// sizing) stays in `core::fs::model::macos_backend` — only the primitives live
 // here.
 //
 // Serialization is pure — it takes and returns byte vectors and never

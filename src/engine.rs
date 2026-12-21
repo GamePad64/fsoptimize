@@ -27,7 +27,7 @@ use anyhow::Context;
 use crate::core::fs::os::PlatformBackend;
 use crate::core::walk::{self, WalkParams, WalkStream};
 
-use crate::compress::run as fscompress_run;
+use crate::compress::run as fscompress_run; // re-exports core::fs::model::run
 use crate::dedup::pipeline::{self, Modes, Stores};
 use crate::dedup::report::Stats as DedupStats;
 use crate::dedup::setup::{self, StoresBundle};
@@ -327,8 +327,10 @@ impl RealDriver {
 /// The compress phase's configuration, mapped one to one from fsoptimize's
 /// flags. Split from the driver so the report renderer can borrow it for
 /// fscompress's own renderer (the compressed-vs-rewritten verb).
-pub fn compress_config(cfg: &Config) -> anyhow::Result<crate::compress::config::Config> {
-    Ok(crate::compress::config::Config {
+pub fn compress_config(
+    cfg: &Config,
+) -> anyhow::Result<crate::core::fs::model::contract::config::Config> {
+    Ok(crate::core::fs::model::contract::config::Config {
         paths: cfg.paths.clone(),
         // Under a dry run this phase is never reached; the flag is
         // delegated anyway (see the driver).

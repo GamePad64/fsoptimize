@@ -30,10 +30,9 @@
 //! generic `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` pair, which take a pointer
 //! to a C `long` (64-bit on the Linux ABIs we build for).
 //!
-//! Documented temporary debt (plan note, mirrored after the btrfs
-//! model's `compress::ffi` import): the compress *tool* contracts
-//! (`compress::backend`, `compress::decide`, `compress::rewrite`) are
-//! consumed here until the relocation task moves them behind the seam.
+//! The compress *tool* contracts the backend speaks (`contract::backend`,
+//! `contract::decide`, `contract::rewrite`) live alongside in the model
+//! tree (Task 9 moved them out of the old flat `compress/` modules).
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -45,11 +44,11 @@ use std::sync::{Mutex, OnceLock};
 use rustix::io::Errno;
 use rustix::ioctl::{self, Getter, NoArg, opcode};
 
-use super::{CompressFs, CompressRoute};
 #[cfg(test)]
-use crate::compress::algo::Algo;
-use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
-use crate::compress::decide::{self, Decision};
+use super::contract::algo::Algo;
+use super::contract::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
+use super::contract::decide::{self, Decision};
+use super::{CompressFs, CompressRoute};
 use crate::core::fs::os::linux::ffi as core_ffi;
 
 /// The f2fs model. Stateless: everything per-file travels with the call.
@@ -176,7 +175,6 @@ pub fn compress_file(file: &File) -> io::Result<()> {
 /// `F2FS_IOC_DECOMPRESS_FILE`: the inverse of `compress_file`.
 // Unused by the single fsoptimize binary (no decompress route yet);
 // kept as the model's complete mechanic surface.
-#[allow(dead_code)]
 pub fn decompress_file(file: &File) -> io::Result<()> {
     // SAFETY: as in `compress_file` — valid fd, null-pointer `_IO`.
     unsafe { ioctl::ioctl(file, NoArg::<{ F2FS_IOC_DECOMPRESS_FILE }>::new())? };
@@ -209,7 +207,6 @@ pub fn release_compress_blocks(file: &File) -> io::Result<u64> {
 /// reserved cblock count.
 // Used by the live tests (the user's recovery path); no tool route
 // calls it yet.
-#[allow(dead_code)]
 pub fn reserve_compress_blocks(file: &File) -> io::Result<u64> {
     // SAFETY: valid fd; `Getter` owns the `__u64` buffer the kernel fills
     // (the header's `_IOR` direction, matched verbatim).
@@ -280,7 +277,6 @@ pub fn f2fs_probe_cached(dir: &Path) -> io::Result<ProbeResult> {
 /// The spec §4 interface shim: just the supported bit.
 // No tool route consumes the bare supported bit yet (the backend uses
 /// the full verdict); kept as the model's documented interface shim.
-#[allow(dead_code)]
 pub fn f2fs_supports_compress_cached(dir: &Path) -> io::Result<bool> {
     Ok(f2fs_probe_cached(dir)?.supported)
 }
@@ -383,10 +379,6 @@ fn is_unsupported_errno(e: &io::Error) -> bool {
 // The belt + outcome classification
 // ---------------------------------------------------------------------------
 
-/// The outcome classifier (the WOF rule, spec §5a): an equal allocation
-/// pair on a held f2fs file means the clusters are compressed and held —
-/// nothing the tool could improve on this run — so it classifies as
-/// already-compressed; a shrink is a real compression.
 /// The belt's pure decision: what to do with a flagged file given its
 /// held-cluster count. `held > 0` means the ioctl state says compressed
 /// (even when FIEMAP ENCODED lags) → [`Belt::Already`]; `held == 0` is a
@@ -407,6 +399,10 @@ pub fn belt_decision(held: u64) -> Belt {
     }
 }
 
+/// The outcome classifier (the WOF rule, spec §5a): an equal allocation
+/// pair on a held f2fs file means the clusters are compressed and held —
+/// nothing the tool could improve on this run — so it classifies as
+/// already-compressed; a shrink is a real compression.
 pub fn classify_outcome(before: u64, after: u64) -> Outcome {
     if before == after {
         Outcome::AlreadyCompressed
@@ -544,7 +540,7 @@ impl F2fsBackend {
             });
         }
         let dir = parent_dir_of(&ctx.path);
-        let temp_path = crate::compress::rewrite::swap::temp_path_for(&dir);
+        let temp_path = crate::core::fs::model::contract::rewrite::swap::temp_path_for(&dir);
         let mut temp = OpenOptions::new()
             .read(true)
             .write(true)
@@ -571,8 +567,8 @@ impl F2fsBackend {
         // would compress at writeback but not before RELEASE.
         compress_file(&temp)?;
         temp.sync_all()?;
-        crate::compress::rewrite::swap::copy_metadata(&ctx.path, &temp_path)?;
-        crate::compress::ffi::rename_exchange(&ctx.path, &temp_path)?;
+        crate::core::fs::model::contract::rewrite::swap::copy_metadata(&ctx.path, &temp_path)?;
+        crate::core::fs::os::linux::swap_ffi::rename_exchange(&ctx.path, &temp_path)?;
         // The temporary path now names the ORIGINAL; remove it (the
         // exchanged-in compressed file is at ctx.path). The temp's fd
         // must ALSO go before RELEASE: after the exchange it names the
@@ -639,8 +635,8 @@ fn parent_dir_of(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compress::backend::Outcome;
     use crate::core::fs::kind::Kind;
+    use crate::core::fs::model::contract::backend::Outcome;
     use std::path::PathBuf;
 
     // --- ioctl numbers (verified against /usr/include/linux/f2fs.h) ---

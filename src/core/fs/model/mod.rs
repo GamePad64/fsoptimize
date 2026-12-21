@@ -1,20 +1,34 @@
 //! Per-FS models (spec §3): one struct per filesystem, implementing the
 //! per-tool contracts from [`traits`]. The single factory [`detect`] is
 //! the only place cfg selection happens for FS routing.
+//!
+//! [`contract`] holds the shared per-file contracts (algorithm table,
+//! backend vocabulary, pure decision, tmp-swap rewrite) the models'
+//! backends speak; [`run`] is the compress orchestrator — moved here
+//! from the old flat `compress/` modules because the models implement
+//! its traits (the arrow must stay tools -> core).
 
 #[cfg(target_os = "macos")]
 pub mod apfs;
 #[cfg(target_os = "linux")]
 pub mod btrfs;
+pub mod contract;
 #[cfg(target_os = "linux")]
 pub mod f2fs;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod ntfs;
-// The ntfs3 empirical probe is a Linux mechanic; it travels with the
-// Ntfs model (Task 7) and stays verbatim from `compress::ntfs_probe`.
+// The macOS route executor (the staged decmpfs commit): tool-side
+// orchestration over run results, but it implements the contract's
+// `Backend` trait, so it lives in this tree (Task 9). Its tests run on
+// every platform.
 pub mod generic;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos_backend;
+// The ntfs3 empirical probe is a Linux mechanic; it travels with the
+// Ntfs model (Task 7), verbatim from the old flat `compress/ntfs_probe.rs`.
 #[cfg(target_os = "linux")]
 pub mod ntfs_probe;
+pub mod run;
 pub mod traits;
 
 // Re-exported as the model API surface; unused until the per-FS structs

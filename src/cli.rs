@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use crate::compress::algo::{Algo, AlgoError, parse_algo};
+use crate::core::fs::model::contract::algo::{Algo, AlgoError, parse_algo};
 
 use crate::plan::Phase;
 

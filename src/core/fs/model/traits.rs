@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-use crate::compress::algo::Algo;
+use super::contract::algo::Algo;
 
 /// Route mechanics for the fscompress tool (spec §3). Variants gain
 /// payloads as the compress tasks move their mechanics in.

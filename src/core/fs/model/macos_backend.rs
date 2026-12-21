@@ -1,7 +1,8 @@
 //! The macOS route (spec §4.2): APFS transparent compression through the
 //! `com.apple.decmpfs` xattr plus — for anything above the inline limit —
 //! the resource fork, compressed with libcompression (Task 1's
-//! [`crate::compress::macos_compress`] serialization and encode wrappers).
+//! serialization and encode wrappers — now the OS primitives in
+//! `core::fs::os::macos`).
 //!
 //! Commit protocol: everything (decmpfs xattr, resource fork, zeroed data
 //! fork) is staged on a temporary file in the original's directory, the
@@ -24,9 +25,9 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
-use crate::compress::algo::Algo;
-use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
-use crate::compress::decide::{self, Decision};
+use super::contract::algo::Algo;
+use super::contract::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
+use super::contract::decide::{self, Decision};
 #[cfg(target_os = "macos")]
 use crate::core::fs::os::macos::decmpfs::{
     COMPRESSION_LZFSE, COMPRESSION_ZLIB, build_decmpfs_xattr, build_resource_fork, encode_buffer,
@@ -434,7 +435,7 @@ fn commit_staged(
 }
 
 /// A fresh temporary path under the run-start sweep's prefix
-/// ([`crate::compress::rewrite::TEMP_PREFIX`]) in `dir`: the same convention the
+/// ([`super::contract::rewrite::TEMP_PREFIX`]) in `dir`: the same convention the
 /// Linux routes use, so leftovers of an interrupted macOS run are swept
 /// too. The counter makes same-pid collisions practically impossible.
 fn temp_path_for(dir: &Path) -> std::path::PathBuf {
@@ -443,14 +444,14 @@ fn temp_path_for(dir: &Path) -> std::path::PathBuf {
     let n = COUNTER.fetch_add(1, Relaxed);
     dir.join(format!(
         "{}{}-{}",
-        crate::compress::rewrite::TEMP_PREFIX,
+        crate::core::fs::model::contract::rewrite::TEMP_PREFIX,
         std::process::id(),
         n
     ))
 }
 
 /// Owner, mode, timestamps of the original onto the staged temporary
-/// (the Linux swap's [`crate::compress::rewrite::swap`] is Linux-gated; the macOS
+/// (the Linux swap's [`super::contract::rewrite::swap`] is Linux-gated; the macOS
 /// route keeps its own minimal version — xattrs are written explicitly,
 /// never copied wholesale, because decmpfs IS an xattr).
 #[cfg(target_os = "macos")]
@@ -559,7 +560,7 @@ pub static MACOS_BACKEND: MacosBackend = MacosBackend;
 mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
-    use crate::compress::backend::Outcome;
+    use crate::core::fs::model::contract::backend::Outcome;
     use std::path::PathBuf;
 
     // --- is_uf_compressed ---

@@ -1,7 +1,9 @@
 //! The Linux backend: FIEMAP for the extent map, FIDEDUPERANGE for dedup.
 //! The ioctl layer it sits on lives in the [`ffi`] submodule.
 
+pub mod btrfs_ffi;
 pub mod ffi;
+pub mod swap_ffi;
 
 use std::fs::{File, OpenOptions};
 use std::io;
