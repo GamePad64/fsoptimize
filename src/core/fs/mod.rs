@@ -4,6 +4,7 @@
 pub mod cursor;
 pub mod fake;
 pub mod kind;
+pub mod model;
 pub mod os;
 pub mod probe;
 
