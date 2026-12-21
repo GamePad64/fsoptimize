@@ -1,5 +1,8 @@
 //! The rewrite subsystem: temporaries under [`TEMP_PREFIX`] and the sweep
 //! that reports and removes the ones an interrupted run left behind.
+//! Tool-side mechanics (spec §2): the orchestrator sweeps at run start;
+//! the f2fs and ntfs3 model backends in core call the Linux helpers
+//! across the arrow for the shared temp-prefix convention.
 //!
 //! The Linux rewrite itself (clone, rewrite, atomic swap — spec section
 //! 2.4) lives in the cfg-gated [`swap`] submodule: it is a FICLONE plus

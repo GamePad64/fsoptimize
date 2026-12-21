@@ -25,9 +25,11 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
-use super::contract::algo::Algo;
-use super::contract::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
-use super::contract::decide::{self, Decision};
+use crate::core::fs::model::contract::algo::Algo;
+use crate::core::fs::model::contract::backend::{
+    Backend, FileCtx, Outcome, SkipKind, allocated_bytes,
+};
+use crate::core::fs::model::contract::decide::{self, Decision};
 #[cfg(target_os = "macos")]
 use crate::core::fs::os::macos::decmpfs::{
     COMPRESSION_LZFSE, COMPRESSION_ZLIB, build_decmpfs_xattr, build_resource_fork, encode_buffer,
@@ -58,8 +60,10 @@ const _: () = {
 /// sys/stat.h: `UF_COMPRESSED 0x0020` — the file is stored compressed and
 /// the kernel decompresses reads. The pure predicate: the flags word in,
 /// the verdict out (the backend checks `st_flags`; tests need no macOS).
+#[allow(dead_code)] // the macOS arm consults st_flags directly; the predicate stays for tests
 pub const UF_COMPRESSED: u32 = 0x0020;
 
+#[allow(dead_code)] // the macOS arm consults st_flags directly; the predicate stays for tests
 pub fn is_uf_compressed(flags: u32) -> bool {
     flags & UF_COMPRESSED != 0
 }
@@ -78,6 +82,7 @@ pub const MIN_COMPRESSIBLE_SIZE: u64 = 60 * 1024;
 pub const MAX_WHOLE_READ: u64 = 256 * 1024 * 1024;
 
 /// LZFSE fork chunking, per afsctool.c: 64 KiB uncompressed chunks.
+#[allow(dead_code)] // macOS-only route; unused on the other platforms' builds
 const CHUNK_SIZE: usize = 64 * 1024;
 
 /// The storage route for one compressed payload (Task-1 review binding):
@@ -435,23 +440,24 @@ fn commit_staged(
 }
 
 /// A fresh temporary path under the run-start sweep's prefix
-/// ([`super::contract::rewrite::TEMP_PREFIX`]) in `dir`: the same convention the
+/// ([`crate::compress::rewrite::TEMP_PREFIX`]) in `dir`: the same convention the
 /// Linux routes use, so leftovers of an interrupted macOS run are swept
 /// too. The counter makes same-pid collisions practically impossible.
+#[allow(dead_code)] // the macOS route executor; unused on the other platforms' builds
 fn temp_path_for(dir: &Path) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Relaxed);
     dir.join(format!(
         "{}{}-{}",
-        crate::core::fs::model::contract::rewrite::TEMP_PREFIX,
+        crate::compress::rewrite::TEMP_PREFIX,
         std::process::id(),
         n
     ))
 }
 
 /// Owner, mode, timestamps of the original onto the staged temporary
-/// (the Linux swap's [`super::contract::rewrite::swap`] is Linux-gated; the macOS
+/// (the Linux swap's [`crate::compress::rewrite::swap`] is Linux-gated; the macOS
 /// route keeps its own minimal version — xattrs are written explicitly,
 /// never copied wholesale, because decmpfs IS an xattr).
 #[cfg(target_os = "macos")]
@@ -554,6 +560,7 @@ fn get_xattr(path: &Path, name: &str) -> io::Result<Vec<u8>> {
 }
 
 /// The static backend the orchestrator routes `Kind::Apfs` to.
+#[allow(dead_code)] // routed only from the macOS arm of backend_for
 pub static MACOS_BACKEND: MacosBackend = MacosBackend;
 
 #[cfg(test)]
@@ -608,6 +615,7 @@ mod tests {
 
     // --- live harness (gated: FSCOMPRESS_MACOS_TEST_DIR) ---
 
+    #[allow(dead_code)] // the live harness needs FSCOMPRESS_MACOS_TEST_DIR set
     fn test_dir() -> Option<PathBuf> {
         std::env::var_os("FSCOMPRESS_MACOS_TEST_DIR").map(PathBuf::from)
     }

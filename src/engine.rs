@@ -27,7 +27,7 @@ use anyhow::Context;
 use crate::core::fs::os::PlatformBackend;
 use crate::core::walk::{self, WalkParams, WalkStream};
 
-use crate::compress::run as fscompress_run; // re-exports core::fs::model::run
+use crate::compress::run as fscompress_run;
 use crate::dedup::pipeline::{self, Modes, Stores};
 use crate::dedup::report::Stats as DedupStats;
 use crate::dedup::setup::{self, StoresBundle};

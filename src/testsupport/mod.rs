@@ -106,6 +106,7 @@ fn sh(root: &str, script: &str) -> bool {
 }
 
 /// POSIX single-quote escaping: close-quote, an escaped quote, reopen.
+#[allow(dead_code)] // helper used by platform-gated tests
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }

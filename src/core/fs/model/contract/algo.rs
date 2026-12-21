@@ -15,8 +15,72 @@
 // construct in its own build. Kept pub deliberately (family convention: the
 // module tree is the public contract).
 
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::str::FromStr;
+use std::sync::OnceLock;
+
+/// The composed report reasons, memoized: each (template, algo-name) pair
+/// is formatted and leaked exactly once per process, on first use. The
+/// report keys are `&'static str` (spec section 5), so the composed
+/// strings must live forever; the table bounds the total at
+/// templates x algos (4 x 8) strings for the whole process.
+static REJECTION_REASONS: OnceLock<HashMap<(&'static str, &'static str), &'static str>> =
+    OnceLock::new();
+
+/// Builds a report reason that names the rejected algorithm, from the
+/// memoized table above.
+pub fn rejected_reason(template: &'static str, algo: &Algo) -> &'static str {
+    let table = REJECTION_REASONS.get_or_init(|| {
+        let mut m = HashMap::new();
+        type ReasonTemplate = (&'static str, fn(&str) -> String);
+        let templates: [ReasonTemplate; 6] = [
+            ("zfs", |n| {
+                format!("algo-rejected-zfs-{n} (remedy: zfs set compression=<algo> <dataset>)")
+            }),
+            ("bcachefs", |n| {
+                format!(
+                    "algo-rejected-bcachefs-{n} (remedy: bcachefs set-fs-option compress=<algo>)"
+                )
+            }),
+            ("ntfs", |n| {
+                format!("algo-rejected-ntfs-{n} (remedy: run on Windows, or use --algo lznt1)")
+            }),
+            ("btrfs", |n| {
+                format!("algo-rejected-btrfs-{n} (remedy: use --algo zstd|zlib|lzo)")
+            }),
+            ("f2fs", |n| {
+                format!(
+                    "algo-rejected-f2fs-{n} (remedy: remount with compress_algorithm=<algo> and compress_mode=user)"
+                )
+            }),
+            ("macos", |n| {
+                format!("algo-rejected-macos-{n} (remedy: --algo lzfse|zlib)")
+            }),
+        ];
+        let names: [&'static str; 10] = [
+            "zstd",
+            "zlib",
+            "lzo",
+            "lz4",
+            "lznt1",
+            "xpress4k",
+            "xpress8k",
+            "xpress16k",
+            "lzx",
+            "lzfse",
+        ];
+        for (tpl, fmt) in templates {
+            for name in names {
+                let reason: &'static str = Box::leak(fmt(name).into_boxed_str());
+                m.insert((tpl, name), reason);
+            }
+        }
+        m
+    });
+    let name = algo.name();
+    table[&(template, name)]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Algo {

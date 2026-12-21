@@ -157,7 +157,7 @@ impl Backend for NtfsBackend {
             // backend, so it is a named skip, not a silent rewrite.
             None if algo == Algo::Lznt1 => self.process_lznt1(ctx),
             None => Ok(Outcome::Skipped(SkipKind::AlgoRejected {
-                reason: crate::core::fs::model::run::rejected_reason("ntfs", &algo),
+                reason: crate::core::fs::model::contract::algo::rejected_reason("ntfs", &algo),
                 remedy: "use --algo lznt1 (or xpress4k|xpress8k|xpress16k|lzx on Windows)",
             })),
         }

@@ -56,7 +56,7 @@ pub enum SkipKind {
     /// lzfse` (the fork route).
     TooLargeForInline,
     /// The file exceeds the macOS route's whole-read cap
-    /// (`MAX_WHOLE_READ` in `super::super::macos_backend`): the route compresses
+    /// (`MAX_WHOLE_READ` in `crate::compress::macos_backend`): the route compresses
     /// the file in memory (libcompression has no streaming encode), and
     /// buffering more than the cap in RSS is not worth the saving.
     /// Inherent practicality limit — afsctool buffers whole files too.
