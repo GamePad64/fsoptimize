@@ -2,6 +2,8 @@
 //! per-tool contracts from [`traits`]. The single factory [`detect`] is
 //! the only place cfg selection happens for FS routing.
 
+#[cfg(target_os = "linux")]
+pub mod btrfs;
 pub mod generic;
 pub mod traits;
 
@@ -25,13 +27,34 @@ pub struct DetectedFs {
     pub sparse: Option<&'static dyn SparseFs>,
 }
 
+/// btrfs is the first wired model: on Linux its kind routes both the
+/// compress and the share axis to the same stateless struct.
+#[cfg(target_os = "linux")]
+static BTRFS: btrfs::Btrfs = btrfs::Btrfs;
+
 pub fn detect(path: &Path) -> DetectedFs {
+    // A failing stat (missing path, EACCES) degrades to `kind: None`
+    // — same per-file unsupported-fs skip the kind factory implies.
+    let kind_found = kind::detect(path).unwrap_or(None);
+    // Per-axis selection stays inside one cfg block so a non-Linux build
+    // sees a single `None` per axis, no dead arms.
+    #[cfg(target_os = "linux")]
+    let (compress, share) = if kind_found == Some(Kind::Btrfs) {
+        (
+            Some(&BTRFS as &'static dyn CompressFs),
+            Some(&BTRFS as &'static dyn ShareFs),
+        )
+    } else {
+        (None, None)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (compress, share) = (None, None);
     DetectedFs {
-        // A failing stat (missing path, EACCES) degrades to `kind: None`
-        // — same per-file unsupported-fs skip the kind factory implies.
-        kind: kind::detect(path).unwrap_or(None),
-        compress: None,
-        share: None,
+        kind: kind_found,
+        compress,
+        share,
+        // Sparse stays probe-first (spec §3); the punch model is wired by
+        // the sparse tasks, not here.
         sparse: None,
     }
 }
@@ -40,13 +63,15 @@ pub fn detect(path: &Path) -> DetectedFs {
 mod tests {
     #[test]
     fn detect_unknown_fs_is_unsupported_everywhere() {
-        // tmpdir on the test host's FS. If the host FS maps to a Kind,
-        // this still passes: no FS model implements any trait yet, so all
-        // axes are None regardless of kind.
+        // tmpdir on the test host's FS. If the host FS maps to a Kind
+        // other than btrfs, the compress/share axes are still None: no
+        // other FS model is wired yet.
         let dir = tempfile::tempdir().unwrap();
         let d = super::detect(dir.path());
-        assert!(d.compress.is_none());
-        assert!(d.share.is_none());
+        if d.kind != Some(crate::core::fs::kind::Kind::Btrfs) {
+            assert!(d.compress.is_none());
+            assert!(d.share.is_none());
+        }
         assert!(d.sparse.is_none());
     }
 }

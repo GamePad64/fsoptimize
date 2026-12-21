@@ -6,9 +6,6 @@
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
-use crate::core::fs::os::linux::ffi as core_ffi;
-use rustix::io::Errno;
-
 use crate::compress::algo::Algo;
 use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind};
 use crate::compress::decide::{self, Decision};
@@ -71,20 +68,13 @@ impl Backend for Btrfs {
         let (flags, compress_word) = compress_args(ctx.algo)?;
         let allocated_before = allocated_bytes(&ctx.file)?;
         if !ctx.dry_run {
-            match ffi::defrag_range(&ctx.file, flags, compress_word) {
-                Ok(()) => {}
-                // An inode with the `compression=no` property refuses the
-                // compressing defrag with EOPNOTSUPP (verified live in
-                // Task 2): that file is skipped with its own reason, not
-                // failed. Only the compressing request maps — a plain
-                // defrag reporting EOPNOTSUPP would be something else.
-                Err(e)
-                    if flags & ffi::BTRFS_DEFRAG_RANGE_COMPRESS != 0
-                        && core_ffi::errno_of(&e) == Some(Errno::OPNOTSUPP) =>
-                {
+            // The ioctl mechanic lives in the FS model (Task 3); the
+            // backend only maps its FS-level refusal to the skip kind.
+            match crate::core::fs::model::btrfs::defrag_compress(&ctx.file, flags, compress_word)? {
+                crate::core::fs::model::btrfs::DefragOutcome::Done => {}
+                crate::core::fs::model::btrfs::DefragOutcome::CompressionUnsupported => {
                     return Ok(Outcome::Skipped(SkipKind::CompressionUnsupported));
                 }
-                Err(e) => return Err(e),
             }
         }
         // In dry-run nothing changed, so the allocation cannot have.

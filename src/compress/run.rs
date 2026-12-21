@@ -556,7 +556,21 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
         skip_shared: cfg.skip_shared,
         release_blocks: cfg.release_blocks,
     };
-    match backend_for(kind).process_file(&mut ctx) {
+    // The btrfs route consults the model factory (spec §3): the FS model
+    // answers the routing question, the backend stays the mechanism.
+    #[cfg(target_os = "linux")]
+    let backend = if let Some(model) = crate::core::fs::model::detect(&entry.path).compress
+        && matches!(
+            model.route(),
+            Some(crate::core::fs::model::CompressRoute::BtrfsDefrag)
+        ) {
+        &Btrfs as &'static dyn Backend
+    } else {
+        backend_for(kind)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let backend = backend_for(kind);
+    match backend.process_file(&mut ctx) {
         Ok(Outcome::Compressed {
             allocated_before,
             allocated_after,

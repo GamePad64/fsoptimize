@@ -7,26 +7,18 @@ use std::path::Path;
 
 /// Route mechanics for the fscompress tool (spec §3). Variants gain
 /// payloads as the compress tasks move their mechanics in.
-// `Unrouted` is temporary: Rust rejects a variant-less enum, so the
-// skeleton needs one placeholder to compile. Tasks 6-10 replace it with
-// the real route variants.
-#[allow(dead_code)]
 pub enum CompressRoute {
-    /// Temporary placeholder; replaced by Tasks 6-10.
-    Unrouted,
+    /// btrfs: the kernel rewrites in place via the compressing defrag.
+    BtrfsDefrag,
 }
 pub trait CompressFs: Sync {
     fn route(&self) -> Option<CompressRoute>;
 }
 
 /// Route + granularity for the fsdedup tool (spec §3).
-// `Unrouted` is temporary: Rust rejects a variant-less enum, so the
-// skeleton needs one placeholder to compile. Tasks 11-12 replace it with
-// the real route variants.
-#[allow(dead_code)]
 pub enum ShareRoute {
-    /// Temporary placeholder; replaced by Tasks 11-12.
-    Unrouted,
+    /// Range-wise sharing through `FIDEDUPERANGE`.
+    Fideduperange,
 }
 pub enum Granularity {
     /// Range-granular sharing with the FS's minimum block.
