@@ -48,7 +48,9 @@ selected by `#[cfg(target_os = ...)]`; shared portable code (extent types
 and flag constants, the `FsBackend` contract, zero-run detection, reporting,
 the SQLite cache) stays common. Separate platform crates were rejected:
 three crates re-exporting near-identical types is coordination overhead
-with no isolation benefit for a single-repo family.
+with no isolation benefit for a single-repo family. (The routing-level
+cfg this section describes has since converged into the per-FS model
+factory — see `2026-12-21-fs-cohesion-design.md`.)
 
 Dependency policy follows the platform: `windows-sys` (Microsoft's
 official crate; works with the GNU toolchain) is cfg-gated to Windows;

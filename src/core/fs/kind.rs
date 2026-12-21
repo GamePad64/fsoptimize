@@ -34,6 +34,11 @@ pub enum Kind {
     Zfs,
     Bcachefs,
     Ntfs,
+    /// ReFS — Windows block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`,
+    /// spec §3.3). Detected on Windows by the volume's fs name; the
+    /// dedup axis routes it to `model::refs`, the compress axis has no
+    /// route (a ReFS volume answers no compression mechanism).
+    Refs,
     F2fs,
     /// APFS — the macOS decmpfs route (wave 2). Detected on macOS by
     /// `statfs(2)` `f_fstypename` (case-insensitive: the kernel returns
@@ -68,7 +73,7 @@ impl Kind {
             Self::Ntfs => "no size delta available on ntfs3",
             Self::F2fs => "blocks held; space visible after F2FS_IOC_RELEASE_COMPRESS_BLOCKS",
             Self::Apfs => "no size delta available on APFS",
-            Self::Btrfs | Self::Zfs | Self::Bcachefs => "no size delta available",
+            Self::Btrfs | Self::Zfs | Self::Bcachefs | Self::Refs => "no size delta available",
         }
     }
 }
@@ -80,9 +85,10 @@ impl Kind {
 /// actually lives on, and unknown magics answer `Ok(None)` (the caller
 /// skips them like every other unsupported filesystem; a failing stat —
 /// missing path, EACCES — is an `Err` and a per-file skip). Windows
-/// detects NTFS by name (spec §3 — ReFS, exFAT and FAT answer their own
-/// names and stay `None` -> `unsupported-fs`; the per-volume capability
-/// probe runs later, on the scratch file, Task 4). macOS routes APFS via
+/// detects by name (spec §3): NTFS routes the compression ioctls, ReFS
+/// routes only the dedup axis (`model::refs`); exFAT and FAT stay
+/// `None` -> `unsupported-fs` (the per-volume capability probe runs
+/// later, on the scratch file). macOS routes APFS via
 /// the `f_fstypename` name check (spec §4.2): every other name answers
 /// `Ok(None)`, which the orchestrator turns into the per-file
 /// `unsupported-fs` skip.
@@ -121,6 +127,11 @@ fn from_type_name(name: &str) -> Option<Kind> {
         Some(Kind::Apfs)
     } else if name.eq_ignore_ascii_case("ntfs") {
         Some(Kind::Ntfs)
+    } else if name.eq_ignore_ascii_case("refs") {
+        // The volume fs name on ReFS (the detect doc above says the name
+        // answers its own kind now, not `None` — spec §3.3 wires the dedup
+        // axis to `model::refs`).
+        Some(Kind::Refs)
     } else {
         None
     }
@@ -176,7 +187,10 @@ mod tests {
     fn ntfs_matches_case_insensitively() {
         assert_eq!(from_type_name("NTFS"), Some(Kind::Ntfs));
         assert_eq!(from_type_name("ntfs"), Some(Kind::Ntfs));
-        assert_eq!(from_type_name("refs"), None);
+        // ReFS answers its own kind now (spec §3.3): the dedup axis
+        // routes it, the compress axis has no route for it.
+        assert_eq!(from_type_name("refs"), Some(Kind::Refs));
+        assert_eq!(from_type_name("REFS"), Some(Kind::Refs));
         assert_eq!(from_type_name("fat32"), None);
     }
 

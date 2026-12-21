@@ -24,7 +24,9 @@ impl ShareFs for Refs {
 
     /// Range-granular sharing; the FS's minimum block is the volume
     /// cluster size (4 KiB default, 64 KiB at format time) — the same
-    /// `caps.block_size` the Windows capability probe reports.
+    /// `caps.block_size` the Windows capability probe reports. The
+    /// constant below is the static answer only: the volume's runtime
+    /// cluster size (`caps.block_size`) is the truth the conveyor uses.
     fn granularity(&self) -> Granularity {
         Granularity::Range { min_block: 4096 }
     }

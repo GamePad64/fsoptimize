@@ -3,10 +3,11 @@
 //! the only place cfg selection happens for FS routing.
 //!
 //! [`contract`] holds the shared per-file contracts (algorithm table,
-//! backend vocabulary, pure decision) the models' backends speak. The compress TOOL layer — the orchestrator, the
-//! macOS route executor, the module docs — lives in `src/compress/`
-//! and consumes these models only through [`traits`] and [`detect`]
-//! (the arrow is tools -> core; fix round 1 of Task 9 restored it).
+//! backend vocabulary, pure decision) the models' backends speak. The
+//! compress TOOL layer — the orchestrator, the macOS route executor, the
+//! module docs — lives in `src/compress/` and consumes these models only
+//! through [`traits`] and [`detect`] (the arrow is tools -> core; fix
+//! round 1 of Task 9 restored it).
 
 #[cfg(target_os = "macos")]
 pub mod apfs;
@@ -18,13 +19,14 @@ pub mod f2fs;
 pub mod generic;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod ntfs;
-// ReFS block cloning (spec §3.3): a Windows-only control code.
-#[cfg(target_os = "windows")]
-pub mod refs;
 // The ntfs3 empirical probe is a Linux mechanic; it travels with the
 // Ntfs model (Task 7), verbatim from the old flat `compress/ntfs_probe.rs`.
 #[cfg(target_os = "linux")]
 pub mod ntfs_probe;
+// ReFS block cloning (spec §3.3): a Windows-only control code, routed
+// on the dedup axis only — the compress axis has no ReFS route.
+#[cfg(target_os = "windows")]
+pub mod refs;
 pub mod traits;
 
 // Re-exported as the model API surface; unused until the per-FS structs
@@ -62,11 +64,12 @@ static NTFS: ntfs::Ntfs = ntfs::Ntfs;
 /// clonefile sharing.
 #[cfg(target_os = "macos")]
 static APFS: apfs::Apfs = apfs::Apfs;
-// ReFS (`model/refs`) is not wired into the Windows detect arm yet:
-// `kind::detect` answers `None` for ReFS volumes today (the kind.rs test
-// pins it), and routing them to a model would change behavior — the
-// factory wiring lands with the engine-cleanup task. The model itself is
-// filled per the brief (Task 10, step 2).
+/// ReFS: the dedup axis only (spec §3.3). The `min_block` in the model's
+/// `granularity` is the static default — the volume's real cluster size
+/// (`caps.block_size`, measured by the Windows capability probe) is the
+/// runtime truth the conveyor uses.
+#[cfg(target_os = "windows")]
+static REFS: refs::Refs = refs::Refs;
 
 pub fn detect(path: &Path) -> DetectedFs {
     // A failing stat (missing path, EACCES) degrades to `kind: None`
@@ -88,9 +91,11 @@ pub fn detect(path: &Path) -> DetectedFs {
     };
     #[cfg(target_os = "windows")]
     let (compress, share) = match kind_found {
-        // Windows detects NTFS by volume name (kind.rs); the model is the
-        // same struct the Linux ntfs3 arm routes.
+        // Windows detects by volume name (kind.rs); NTFS is the same
+        // struct the Linux ntfs3 arm routes, ReFS shares range-wise
+        // through block cloning — dedup only, no compress route.
         Some(Kind::Ntfs) => (Some(&NTFS as &'static dyn CompressFs), None),
+        Some(Kind::Refs) => (None, Some(&REFS as &'static dyn ShareFs)),
         _ => (None, None),
     };
     #[cfg(target_os = "macos")]

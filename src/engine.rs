@@ -217,8 +217,9 @@ impl PhaseDriver for RealDriver {
     // first root answers with the FS's `ShareFs`, and its granularity
     // picks the backend — whole-file cloning where the FS offers no
     // range surface (APFS), the block conveyor everywhere else
-    // (`crate::dedup::plan` module docs). No cfg here: the pure selector
-    // below is the whole decision, tested on every platform.
+    // (`crate::dedup::plan` module docs). Multi-root runs route by the
+    // first root's FS: one phase, one backend. No cfg here: the pure
+    // selector below is the whole decision, tested on every platform.
     fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
         let share = ctx
             .cfg

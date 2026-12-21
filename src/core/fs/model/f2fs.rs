@@ -274,9 +274,9 @@ pub fn f2fs_probe_cached(dir: &Path) -> io::Result<ProbeResult> {
     Ok(verdict)
 }
 
-/// The spec §4 interface shim: just the supported bit.
-// No tool route consumes the bare supported bit yet (the backend uses
-/// the full verdict); kept as the model's documented interface shim.
+/// The spec §4 interface shim: just the supported bit. No tool route
+/// consumes the bare supported bit yet (the backend uses the full
+/// verdict); kept as the model's documented interface shim.
 pub fn f2fs_supports_compress_cached(dir: &Path) -> io::Result<bool> {
     Ok(f2fs_probe_cached(dir)?.supported)
 }

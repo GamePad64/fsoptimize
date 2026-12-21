@@ -261,6 +261,9 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
                 // APFS detection never fires on Linux (the magic table has
                 // no APFS entry) — the arm exists for exhaustiveness.
                 Kind::Apfs => &SwapRewriteBackend,
+                // ReFS exists only on Windows; the arm exists for
+                // exhaustiveness.
+                Kind::Refs => &SwapRewriteBackend,
             }
         }
         target_os = "windows" => {
@@ -268,8 +271,10 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
                 Kind::Ntfs => &crate::core::fs::model::ntfs::NTFS_BACKEND,
                 // No Kind::Other anymore: detect answers None for an
                 // unknown fs, which the orchestrator skips before a
-                // backend is chosen. The remaining kinds have no route
-                // on Windows.
+                // backend is chosen. ReFS routes only the dedup axis
+                // (spec §3.3) — this phase never sees it. The remaining
+                // kinds have no route on Windows.
+                Kind::Refs => unreachable!("ReFS has no compress route"),
                 _ => unreachable!("no route for {kind:?} on Windows"),
             }
         }
@@ -391,11 +396,13 @@ fn algo_rejection(kind: Kind, algo: &Algo, level: Option<i8>) -> Option<(&'stati
             ))
         }
         // APFS never reaches here off macOS (detect answers None there),
-        // so the arm above is the only Apfs route.
+        // so the arm above is the only Apfs route. ReFS routes only the
+        // dedup axis (spec §3.3): a ReFS file is skipped as
+        // unsupported-fs before this table is consulted on Windows.
         #[cfg(not(target_os = "macos"))]
-        Kind::Apfs | Kind::Btrfs | Kind::F2fs => None,
+        Kind::Apfs | Kind::Btrfs | Kind::F2fs | Kind::Refs => None,
         #[cfg(target_os = "macos")]
-        Kind::Btrfs | Kind::F2fs => None,
+        Kind::Btrfs | Kind::F2fs | Kind::Refs => None,
     }
 }
 
