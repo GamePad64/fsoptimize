@@ -2,6 +2,7 @@
 //! per-tool contracts from [`traits`]. The single factory [`detect`] is
 //! the only place cfg selection happens for FS routing.
 
+pub mod generic;
 pub mod traits;
 
 // Re-exported as the model API surface; unused until the per-FS structs

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+use crate::core::fs::model::{SparseFs, generic::GenericPunch};
 use crate::core::id::FileId;
 use crate::core::walk::{self, WalkEntry, WalkParams, WalkStream};
 use rayon::prelude::*;
@@ -229,6 +230,18 @@ fn process_entry(
     entry: &WalkEntry,
 ) -> Result<FileOutcome, SkipReason> {
     let dir = probe_dir(&entry.path);
+    // The model's formal seam (plan Task 2): the FS model's route decision
+    // comes through the `SparseFs` trait. The empirical probe below stays
+    // the truth source — it gates the actual punch exactly as before.
+    let sparse_model = GenericPunch;
+    if sparse_model.route().is_none() {
+        tracing::warn!(
+            path = %entry.path.display(),
+            fs = ?filesystem_name(&dir),
+            "filesystem does not support punch-hole; skipping"
+        );
+        return Err(SkipReason::UnsupportedFs);
+    }
     let supported = match engine.punch_support.supported(&dir) {
         Ok(supported) => supported,
         Err(e) => {
