@@ -10,6 +10,8 @@ use std::path::Path;
 pub enum CompressRoute {
     /// btrfs: the kernel rewrites in place via the compressing defrag.
     BtrfsDefrag,
+    /// f2fs: per-file compression via `F2FS_IOC_*` (spec §5a).
+    F2fsCompress,
 }
 pub trait CompressFs: Sync {
     fn route(&self) -> Option<CompressRoute>;

@@ -16,10 +16,6 @@ pub mod btrfs;
 pub mod config;
 pub mod decide;
 #[cfg(target_os = "linux")]
-pub mod f2fs;
-#[cfg(target_os = "linux")]
-pub mod f2fs_backend;
-#[cfg(target_os = "linux")]
 pub mod ffi;
 #[cfg(any(target_os = "macos", test))]
 pub mod macos_backend;

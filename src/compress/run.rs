@@ -37,8 +37,6 @@ use crate::compress::config::Config;
 use crate::compress::decide;
 #[cfg(target_os = "linux")]
 use crate::compress::decide::Decision;
-#[cfg(target_os = "linux")]
-use crate::compress::f2fs_backend::F2FS_BACKEND;
 use crate::compress::rewrite;
 #[cfg(target_os = "windows")]
 use crate::compress::windows;
@@ -161,8 +159,8 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
                 Kind::Btrfs => &Btrfs,
                 // f2fs: the ioctl route (flag-carrying files) with the
                 // flag-first copy rewrite fallback, decided inside the
-                // backend.
-                Kind::F2fs => &F2FS_BACKEND,
+                // model's backend.
+                Kind::F2fs => &crate::core::fs::model::f2fs::F2fsBackend,
                 Kind::Zfs | Kind::Bcachefs => &SwapRewriteBackend,
                 // Linux ntfs3: the flag-setting copy-swap route (Task 5).
                 // `detect` never routes an unknown fs here; the

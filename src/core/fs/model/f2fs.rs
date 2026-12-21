@@ -1,4 +1,4 @@
-//! The f2fs route (spec §4/§5a): per-file compression through the
+//! The f2fs model (spec §3/§4/§5a): per-file compression through the
 //! `F2FS_IOC_*` ioctls, in two flavors the probe distinguishes:
 //!
 //! - `compress_mode=user` (the mount option): the tool drives it — set
@@ -17,25 +17,213 @@
 //! also write-locks the file until `F2FS_IOC_RESERVE_COMPRESS_BLOCKS`
 //! reverts it. Hence `--release-blocks`: opt-in, and the only route whose
 //! `delta_known` is true.
-// Items kept pub as the module API surface: platform arms and alternate
-// routes the single fsoptimize binary does not exercise in this build.
-#![allow(dead_code)]
+//!
+//! The definitions follow `include/uapi/linux/f2fs.h`; the request numbers
+//! were verified against the installed UAPI headers
+//! (`/usr/include/linux/f2fs.h`) and the bit layout against
+//! `asm-generic/ioctl.h` (`_IOC(dir, type, nr, size) =
+//! (dir << 30) | (size << 16) | (type << 8) | nr`, `_IOC_READ = 2U`). The
+//! kernel encodes RELEASE/RESERVE with `_IOR` even though the value is
+//! copied back out of the kernel — the direction bit is cosmetic there and
+//! we match the header encoding verbatim. The compress flag bit comes from
+//! `include/uapi/linux/fs.h` (`FS_COMPR_FL`), read and written through the
+//! generic `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` pair, which take a pointer
+//! to a C `long` (64-bit on the Linux ABIs we build for).
+//!
+//! Documented temporary debt (plan note, mirrored after the btrfs
+//! model's `compress::ffi` import): the compress *tool* contracts
+//! (`compress::backend`, `compress::decide`, `compress::rewrite`) are
+//! consumed here until the relocation task moves them behind the seam.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use rustix::io::Errno;
+use rustix::ioctl::{self, Getter, NoArg, opcode};
 
+use super::{CompressFs, CompressRoute};
 #[cfg(test)]
 use crate::compress::algo::Algo;
 use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
 use crate::compress::decide::{self, Decision};
-use crate::compress::f2fs;
 use crate::core::fs::os::linux::ffi as core_ffi;
+
+/// The f2fs model. Stateless: everything per-file travels with the call.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct F2fs;
+
+impl CompressFs for F2fs {
+    fn route(&self) -> Option<CompressRoute> {
+        Some(CompressRoute::F2fsCompress)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The ioctl numbers (verified against /usr/include/linux/f2fs.h)
+// ---------------------------------------------------------------------------
+
+pub const F2FS_IOCTL_MAGIC: u8 = 0xf5;
+
+// asm-generic/ioctl.h: _IOC(dir, type, nr, size) = (dir<<30)|(size<<16)|(type<<8)|nr;
+// _IOC_NONE = 0, _IOC_READ = 2U. Kernel headers use _IOR for RELEASE/RESERVE
+// even though the value is copied OUT of the kernel — the direction bit is
+// cosmetic there; we match the header encoding verbatim (linux/f2fs.h).
+pub const fn io(magic: u8, nr: u8) -> u32 {
+    (magic as u32) << 8 | nr as u32
+}
+pub const fn ior(magic: u8, nr: u8, size: u32) -> u32 {
+    (2 << 30) | (size << 16) | (magic as u32) << 8 | nr as u32
+}
+
+pub const F2FS_IOC_COMPRESS_FILE: ioctl::Opcode = io(F2FS_IOCTL_MAGIC, 24); // _IO(0xf5, 24)
+pub const F2FS_IOC_DECOMPRESS_FILE: ioctl::Opcode = io(F2FS_IOCTL_MAGIC, 23); // _IO(0xf5, 23)
+pub const F2FS_IOC_GET_COMPRESS_BLOCKS: ioctl::Opcode =
+    ior(F2FS_IOCTL_MAGIC, 17, std::mem::size_of::<u64>() as u32); // _IOR(0xf5, 17, __u64)
+pub const F2FS_IOC_RELEASE_COMPRESS_BLOCKS: ioctl::Opcode =
+    ior(F2FS_IOCTL_MAGIC, 18, std::mem::size_of::<u64>() as u32); // _IOR(0xf5, 18, __u64)
+pub const F2FS_IOC_RESERVE_COMPRESS_BLOCKS: ioctl::Opcode =
+    ior(F2FS_IOCTL_MAGIC, 19, std::mem::size_of::<u64>() as u32); // _IOR(0xf5, 19, __u64)
+
+// Pinned to the kernel UAPI values, like the fs-core opcodes.
+const _: () = assert!(F2FS_IOC_COMPRESS_FILE == 0x0000_f518);
+const _: () = assert!(F2FS_IOC_DECOMPRESS_FILE == 0x0000_f517);
+const _: () = assert!(F2FS_IOC_GET_COMPRESS_BLOCKS == 0x8008_f511);
+const _: () = assert!(F2FS_IOC_RELEASE_COMPRESS_BLOCKS == 0x8008_f512);
+const _: () = assert!(F2FS_IOC_RESERVE_COMPRESS_BLOCKS == 0x8008_f513);
+
+// include/uapi/linux/fs.h: FS_COMPR_FL, the FS_IOC_GETFLAGS/SETFLAGS inode
+// flag that marks the file for f2fs compression.
+pub const FS_COMPR_FL: u64 = 0x0000_0004;
+
+// include/uapi/linux/fs.h: FS_IOC_GETFLAGS / FS_IOC_SETFLAGS —
+// _IOW('f', 1/2, long) with size 8 on 64-bit ABIs.
+const FS_IOC_GETFLAGS: ioctl::Opcode = opcode::read::<u64>(b'f', 1);
+const FS_IOC_SETFLAGS: ioctl::Opcode = opcode::write::<u64>(b'f', 2);
+const _: () = assert!(FS_IOC_GETFLAGS == 0x8008_6601);
+const _: () = assert!(FS_IOC_SETFLAGS == 0x4008_6602);
+
+// include/uapi/linux/fs.h: FS_INLINE_DATA_FL — f2fs marks fresh files
+// with it and parks small writes inside the inode; an inline inode
+// refuses F2FS_IOC_RELEASE_COMPRESS_BLOCKS with EBUSY (live-verified).
+pub const FS_INLINE_DATA_FL: u64 = 0x1000_0000;
+
+// ---------------------------------------------------------------------------
+// The ioctl mechanics
+// ---------------------------------------------------------------------------
+
+/// `FS_IOC_SETFLAGS`: set `FS_COMPR_FL` on the file. f2fs (with
+/// `compress_mode=user`) only honors the flag on an empty file, and only
+/// when the mount carries `compress_algorithm`; other filesystems reject it
+/// with `ENOTTY`/`EOPNOTSUPP` — callers classify the raw errno.
+pub fn set_compress_flag(file: &File) -> io::Result<()> {
+    // Read-modify-write: preserve the flags the kernel already carries.
+    // SAFETY: the fd is valid while `file` lives; `Getter` passes a pointer
+    // to its own buffer, which is exactly what `_IOR('f', 1, long)` promises
+    // to fill. `u64` matches C `long` on 64-bit Linux.
+    let flags: u64 = unsafe { ioctl::ioctl(file, Getter::<{ FS_IOC_GETFLAGS }, u64>::new())? };
+    // SAFETY: `Setter` owns the value and passes a pointer to it; the kernel
+    // only reads it, which is what `_IOW('f', 2, long)` promises.
+    unsafe {
+        ioctl::ioctl(
+            file,
+            ioctl::Setter::<{ FS_IOC_SETFLAGS }, u64>::new(flags | FS_COMPR_FL),
+        )?
+    };
+    Ok(())
+}
+
+/// `FS_IOC_SETFLAGS`: clear `FS_INLINE_DATA_FL`, keeping every other
+/// flag (the caller sets `FS_COMPR_FL` first). f2fs only compresses
+/// clusters, so the data must be forced out of the inode.
+pub fn clear_inline_data_flag(file: &File) -> io::Result<()> {
+    // SAFETY: as in `set_compress_flag` — the fd is valid, `Getter` owns the
+    // output buffer the `_IOR('f', 1, long)` kernel handler fills.
+    let flags: u64 = unsafe { ioctl::ioctl(file, Getter::<{ FS_IOC_GETFLAGS }, u64>::new())? };
+    // SAFETY: as in `set_compress_flag` — `Setter` owns the value; the
+    // kernel reads it from the `_IOW('f', 2, long)` pointer.
+    unsafe {
+        ioctl::ioctl(
+            file,
+            ioctl::Setter::<{ FS_IOC_SETFLAGS }, u64>::new(flags & !FS_INLINE_DATA_FL),
+        )?
+    };
+    Ok(())
+}
+
+/// `FS_IOC_GETFLAGS`: whether `FS_COMPR_FL` is set.
+pub fn has_compress_flag(file: &File) -> io::Result<bool> {
+    // SAFETY: as in `set_compress_flag` — the fd is valid, `Getter` owns the
+    // output buffer the `_IOR('f', 1, long)` kernel handler fills.
+    let flags: u64 = unsafe { ioctl::ioctl(file, Getter::<{ FS_IOC_GETFLAGS }, u64>::new())? };
+    Ok(flags & FS_COMPR_FL != 0)
+}
+
+/// `F2FS_IOC_COMPRESS_FILE`: force compression of the whole file. No
+/// argument (a plain `_IO`). The file must already carry `FS_COMPR_FL` and
+/// be written in compressible clusters; the kernel rewrites the extents in
+/// place.
+pub fn compress_file(file: &File) -> io::Result<()> {
+    // SAFETY: the fd is valid while `file` lives; `NoArg` passes a null
+    // pointer, which a plain `_IO` opcode expects.
+    unsafe { ioctl::ioctl(file, NoArg::<{ F2FS_IOC_COMPRESS_FILE }>::new())? };
+    Ok(())
+}
+
+/// `F2FS_IOC_DECOMPRESS_FILE`: the inverse of `compress_file`.
+// Unused by the single fsoptimize binary (no decompress route yet);
+// kept as the model's complete mechanic surface.
+#[allow(dead_code)]
+pub fn decompress_file(file: &File) -> io::Result<()> {
+    // SAFETY: as in `compress_file` — valid fd, null-pointer `_IO`.
+    unsafe { ioctl::ioctl(file, NoArg::<{ F2FS_IOC_DECOMPRESS_FILE }>::new())? };
+    Ok(())
+}
+
+/// `F2FS_IOC_GET_COMPRESS_BLOCKS`: the number of compressed clusters
+/// (cblocks) the file occupies. `_IOR(0xf5, 17, __u64)` — the kernel writes
+/// the count out.
+pub fn get_compress_blocks(file: &File) -> io::Result<u64> {
+    // SAFETY: valid fd; `Getter` owns the `__u64` buffer the kernel fills.
+    Ok(unsafe { ioctl::ioctl(file, Getter::<{ F2FS_IOC_GET_COMPRESS_BLOCKS }, u64>::new())? })
+}
+
+/// `F2FS_IOC_RELEASE_COMPRESS_BLOCKS`: release the compressed clusters'
+/// physical space (the file keeps its logical size); returns the released
+/// cblock count.
+pub fn release_compress_blocks(file: &File) -> io::Result<u64> {
+    // SAFETY: valid fd; `Getter` owns the `__u64` buffer the kernel fills
+    // (the header's `_IOR` direction, matched verbatim).
+    Ok(unsafe {
+        ioctl::ioctl(
+            file,
+            Getter::<{ F2FS_IOC_RELEASE_COMPRESS_BLOCKS }, u64>::new(),
+        )?
+    })
+}
+
+/// `F2FS_IOC_RESERVE_COMPRESS_BLOCKS`: revert a release; returns the
+/// reserved cblock count.
+// Used by the live tests (the user's recovery path); no tool route
+// calls it yet.
+#[allow(dead_code)]
+pub fn reserve_compress_blocks(file: &File) -> io::Result<u64> {
+    // SAFETY: valid fd; `Getter` owns the `__u64` buffer the kernel fills
+    // (the header's `_IOR` direction, matched verbatim).
+    Ok(unsafe {
+        ioctl::ioctl(
+            file,
+            Getter::<{ F2FS_IOC_RESERVE_COMPRESS_BLOCKS }, u64>::new(),
+        )?
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The probe (compress_mode=user vs =fs)
+// ---------------------------------------------------------------------------
 
 /// Which mechanism the volume answers: [`ProbeMode::User`] — the
 /// `F2FS_IOC_COMPRESS_FILE` ioctl worked on the probe scratch;
@@ -90,6 +278,9 @@ pub fn f2fs_probe_cached(dir: &Path) -> io::Result<ProbeResult> {
 }
 
 /// The spec §4 interface shim: just the supported bit.
+// No tool route consumes the bare supported bit yet (the backend uses
+/// the full verdict); kept as the model's documented interface shim.
+#[allow(dead_code)]
 pub fn f2fs_supports_compress_cached(dir: &Path) -> io::Result<bool> {
     Ok(f2fs_probe_cached(dir)?.supported)
 }
@@ -115,7 +306,7 @@ pub fn f2fs_probe(dir: &Path) -> io::Result<ProbeResult> {
     // The flag only sets on an EMPTY file (live-verified): before any
     // data lands. On a non-f2fs filesystem this fails and answers
     // unsupported.
-    if let Err(e) = f2fs::set_compress_flag(&scratch) {
+    if let Err(e) = set_compress_flag(&scratch) {
         tracing::debug!(
             dir = %dir.display(),
             error = %e,
@@ -131,7 +322,7 @@ pub fn f2fs_probe(dir: &Path) -> io::Result<ProbeResult> {
 
     // User mode drives the compression; fs mode refuses the ioctl and
     // lets the kernel's own writeback do it (already done at sync_all).
-    let ioctl_ok = match f2fs::compress_file(&scratch) {
+    let ioctl_ok = match compress_file(&scratch) {
         Ok(()) => true,
         Err(e) if is_unsupported_errno(&e) => {
             tracing::debug!(
@@ -154,7 +345,7 @@ pub fn f2fs_probe(dir: &Path) -> io::Result<ProbeResult> {
     // refuses the compress-blocks ioctl: that refusal IS the unsupported
     // verdict, not a probe error — loud via the debug log, never a
     // propagated Err that would poison the cache.
-    let blocks = match f2fs::get_compress_blocks(&scratch) {
+    let blocks = match get_compress_blocks(&scratch) {
         Ok(b) => b,
         Err(e) if is_unsupported_errno(&e) => {
             tracing::debug!(
@@ -187,6 +378,10 @@ fn is_unsupported_errno(e: &io::Error) -> bool {
         Some(Errno::NOTTY) | Some(Errno::INVAL) | Some(Errno::OPNOTSUPP)
     )
 }
+
+// ---------------------------------------------------------------------------
+// The belt + outcome classification
+// ---------------------------------------------------------------------------
 
 /// The outcome classifier (the WOF rule, spec §5a): an equal allocation
 /// pair on a held f2fs file means the clusters are compressed and held —
@@ -226,8 +421,12 @@ pub fn classify_outcome(before: u64, after: u64) -> Outcome {
     }
 }
 
-/// The f2fs backend: user-mode ioctl route first, copy-swap fallback for
-/// compress_mode=fs volumes (spec §4/§5a route block).
+// ---------------------------------------------------------------------------
+// The backend: user-mode ioctl route first, copy-swap fallback for
+// compress_mode=fs volumes (spec §4/§5a route block)
+// ---------------------------------------------------------------------------
+
+/// The f2fs backend the compress orchestrator routes `Kind::F2fs` to.
 pub struct F2fsBackend;
 
 const WRITE_LOCK_REMEDY: &str = "file is write-locked until F2FS_IOC_RESERVE_COMPRESS_BLOCKS";
@@ -268,7 +467,7 @@ impl Backend for F2fsBackend {
         //    volumes). Only a file that ALREADY carries the flag (e.g.
         //    created by an f2fs-aware writer) takes the in-place ioctl
         //    route, where COMPRESS_FILE drives the held clusters.
-        if f2fs::has_compress_flag(&ctx.file)? {
+        if has_compress_flag(&ctx.file)? {
             // THE belt to decide's suspenders, and it carries real weight:
             // decide answers Already only when every extent carries
             // FIEMAP_EXTENT_ENCODED, but that flag can LAG the ioctl state
@@ -286,7 +485,7 @@ impl Backend for F2fsBackend {
             // volume hold nothing, carry no ENCODED, and decide says
             // Rewrite. This is exactly the class the in-place ioctl route
             // exists for, so it falls through to the compression attempt.
-            match belt_decision(f2fs::get_compress_blocks(&ctx.file)?) {
+            match belt_decision(get_compress_blocks(&ctx.file)?) {
                 Belt::Compress => self.process_in_place(ctx, allocated_before),
                 Belt::Already => {
                     let after = allocated_bytes(&ctx.file.metadata()?);
@@ -312,7 +511,7 @@ impl F2fsBackend {
         // The route: force the compression in place. A refusal here
         // (mount flipped under us) skips the file as unsupported, not an
         // error.
-        if let Err(e) = f2fs::compress_file(&ctx.file) {
+        if let Err(e) = compress_file(&ctx.file) {
             tracing::debug!(path = %ctx.path.display(), error = %e, "COMPRESS_FILE on the target");
             if is_unsupported_errno(&e) {
                 return Ok(Outcome::Skipped(SkipKind::CompressionUnsupported));
@@ -353,13 +552,13 @@ impl F2fsBackend {
             .open(&temp_path)?;
         // Flag first, on the empty file — the invariant that makes f2fs
         // compress the incoming bytes.
-        f2fs::set_compress_flag(&temp)?;
+        set_compress_flag(&temp)?;
         // f2fs marks fresh small-writable files FS_INLINE_DATA_FL and
         // parks the bytes in the inode — an inline inode answers RELEASE
         // with EBUSY (live-verified), so it must be cleared alongside the
         // compress flag or the data never becomes a compressible cluster
         // chain at all.
-        crate::compress::f2fs::clear_inline_data_flag(&temp)?;
+        clear_inline_data_flag(&temp)?;
         // The copy: write-time compression happens inside the kernel
         // (both compress_mode=user, which skips the automatic path but
         // honors the flag, and compress_mode=fs writeback).
@@ -370,7 +569,7 @@ impl F2fsBackend {
         // live-verified). The flag is already set, so the ioctl is
         // legal — and this holds on compress_mode=fs volumes too, which
         // would compress at writeback but not before RELEASE.
-        f2fs::compress_file(&temp)?;
+        compress_file(&temp)?;
         temp.sync_all()?;
         crate::compress::rewrite::swap::copy_metadata(&ctx.path, &temp_path)?;
         crate::compress::ffi::rename_exchange(&ctx.path, &temp_path)?;
@@ -410,7 +609,7 @@ impl F2fsBackend {
     /// names the remedy); otherwise the held pair stands.
     fn finish(&self, ctx: &FileCtx, allocated_before: u64, file: &File) -> io::Result<Outcome> {
         if ctx.release_blocks {
-            let released = f2fs::release_compress_blocks(file)?;
+            let released = release_compress_blocks(file)?;
             let allocated_after = allocated_bytes(&file.metadata()?);
             tracing::warn!(
                 path = %ctx.path.display(),
@@ -431,21 +630,65 @@ impl F2fsBackend {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn parent_dir_of(path: &Path) -> std::path::PathBuf {
+fn parent_dir_of(path: &Path) -> PathBuf {
     path.parent()
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
-
-/// The static backend the orchestrator routes `Kind::F2fs` to.
-pub static F2FS_BACKEND: F2fsBackend = F2fsBackend;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::compress::backend::Outcome;
+    use crate::core::fs::kind::Kind;
     use std::path::PathBuf;
+
+    // --- ioctl numbers (verified against /usr/include/linux/f2fs.h) ---
+
+    #[test]
+    fn ioctl_numbers_match_kernel_encoding() {
+        // asm-generic/ioctl.h: _IO = dir0|size0|magic<<8|nr;
+        // _IOR = _IOC(READ=2, magic, nr, 8).
+        assert_eq!(F2FS_IOC_COMPRESS_FILE, 0x0000_f518);
+        assert_eq!(F2FS_IOC_DECOMPRESS_FILE, 0x0000_f517);
+        assert_eq!(F2FS_IOC_GET_COMPRESS_BLOCKS, 0x8008_f511);
+        assert_eq!(F2FS_IOC_RELEASE_COMPRESS_BLOCKS, 0x8008_f512);
+        assert_eq!(F2FS_IOC_RESERVE_COMPRESS_BLOCKS, 0x8008_f513);
+    }
+
+    #[test]
+    fn compr_flag_value_is_0x4() {
+        // linux/fs.h FS_COMPR_FL, cited.
+        assert_eq!(FS_COMPR_FL, 0x4);
+    }
+
+    #[test]
+    fn inline_data_flag_value_is_0x10000000() {
+        // linux/fs.h FS_INLINE_DATA_FL, cited.
+        assert_eq!(FS_INLINE_DATA_FL, 0x1000_0000);
+    }
+
+    #[test]
+    fn fs_ioc_flags_opcodes_match_kernel_encoding() {
+        // _IOR('f', 1, long) / _IOW('f', 2, long), size 8 on 64-bit.
+        assert_eq!(FS_IOC_GETFLAGS, 0x8008_6601);
+        assert_eq!(FS_IOC_SETFLAGS, 0x4008_6602);
+    }
+
+    #[test]
+    fn magic_is_0xf5() {
+        assert_eq!(F2FS_IOCTL_MAGIC, 0xf5);
+    }
+
+    // --- route selection, retargeted at the trait (Task 4) ---
+
+    #[test]
+    fn f2fs_compress_route_is_f2fs_compress() {
+        assert!(matches!(
+            <F2fs as CompressFs>::route(&F2fs),
+            Some(CompressRoute::F2fsCompress)
+        ));
+    }
 
     // --- classify_outcome: the WOF rule ---
 
@@ -573,7 +816,7 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
 
         let mut ctx = make_ctx(&path, data.len() as u64, false);
-        let outcome = F2FS_BACKEND.process_file(&mut ctx).unwrap();
+        let outcome = F2fsBackend.process_file(&mut ctx).unwrap();
         let Outcome::Compressed {
             allocated_before,
             allocated_after,
@@ -591,7 +834,7 @@ mod tests {
 
         // The held saving is visible through the ioctl.
         let f = File::open(&path).unwrap();
-        let cblocks = f2fs::get_compress_blocks(&f).unwrap();
+        let cblocks = get_compress_blocks(&f).unwrap();
         assert!(cblocks > 0, "held clusters must be recorded");
         eprintln!("held cblocks: {cblocks}");
         drop(f);
@@ -608,7 +851,7 @@ mod tests {
         // Already before any ioctl.
         let mut ctx2 = make_ctx(&path, data.len() as u64, false);
         assert_eq!(
-            F2FS_BACKEND.process_file(&mut ctx2).unwrap(),
+            F2fsBackend.process_file(&mut ctx2).unwrap(),
             Outcome::AlreadyCompressed,
             "second run must be a no-op"
         );
@@ -634,7 +877,7 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
 
         let mut ctx = make_ctx(&path, data.len() as u64, true);
-        let outcome = F2FS_BACKEND.process_file(&mut ctx).unwrap();
+        let outcome = F2fsBackend.process_file(&mut ctx).unwrap();
         let Outcome::Compressed {
             allocated_before,
             allocated_after,
@@ -667,7 +910,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let reserved = f2fs::reserve_compress_blocks(&f).unwrap();
+        let reserved = reserve_compress_blocks(&f).unwrap();
         assert!(reserved > 0, "reserve must take the clusters back");
         drop(f);
         std::fs::write(&path, &data).unwrap(); // writable again
@@ -690,7 +933,7 @@ mod tests {
         if crate::testsupport::loop_matrix_enabled() && crate::testsupport::available("ext4") {
             _vol = crate::testsupport::volume("ext4", 64, None)
                 .unwrap_or_else(|e| panic!("loop volume setup failed on the CI runner: {e}"));
-            dir = std::path::PathBuf::from(&_vol.mount);
+            dir = PathBuf::from(&_vol.mount);
         } else {
             let t = tempfile::tempdir().unwrap();
             dir = t.path().to_path_buf();
@@ -701,5 +944,22 @@ mod tests {
             !probe.supported,
             "a non-f2fs filesystem must not pass the probe"
         );
+    }
+
+    // --- detect() wiring (the factory, end to end) ---
+
+    #[test]
+    fn detect_does_not_route_share_for_f2fs_on_a_non_f2fs_host() {
+        // The f2fs model wires the compress axis only. A full end-to-end
+        // detect() check needs a live f2fs volume (FSCOMPRESS_F2FS_TEST_DIR);
+        // without one, pin at least that the share axis never routes:
+        // f2fs implements no ShareFs, whatever the host FS is.
+        let dir = tempfile::tempdir().unwrap();
+        let d = super::super::detect(dir.path());
+        if d.kind == Some(Kind::F2fs) {
+            assert!(d.share.is_none(), "f2fs has no share route");
+        } else {
+            assert!(d.share.is_none(), "no share model wired for this FS");
+        }
     }
 }

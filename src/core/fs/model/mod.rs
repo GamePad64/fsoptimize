@@ -4,6 +4,8 @@
 
 #[cfg(target_os = "linux")]
 pub mod btrfs;
+#[cfg(target_os = "linux")]
+pub mod f2fs;
 pub mod generic;
 pub mod traits;
 
@@ -31,6 +33,8 @@ pub struct DetectedFs {
 /// compress and the share axis to the same stateless struct.
 #[cfg(target_os = "linux")]
 static BTRFS: btrfs::Btrfs = btrfs::Btrfs;
+#[cfg(target_os = "linux")]
+static F2FS: f2fs::F2fs = f2fs::F2fs;
 
 pub fn detect(path: &Path) -> DetectedFs {
     // A failing stat (missing path, EACCES) degrades to `kind: None`
@@ -39,13 +43,14 @@ pub fn detect(path: &Path) -> DetectedFs {
     // Per-axis selection stays inside one cfg block so a non-Linux build
     // sees a single `None` per axis, no dead arms.
     #[cfg(target_os = "linux")]
-    let (compress, share) = if kind_found == Some(Kind::Btrfs) {
-        (
+    let (compress, share) = match kind_found {
+        // btrfs routes both axes; f2fs has no share route — compress only.
+        Some(Kind::Btrfs) => (
             Some(&BTRFS as &'static dyn CompressFs),
             Some(&BTRFS as &'static dyn ShareFs),
-        )
-    } else {
-        (None, None)
+        ),
+        Some(Kind::F2fs) => (Some(&F2FS as &'static dyn CompressFs), None),
+        _ => (None, None),
     };
     #[cfg(not(target_os = "linux"))]
     let (compress, share) = (None, None);
