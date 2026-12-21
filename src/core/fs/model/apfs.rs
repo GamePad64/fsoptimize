@@ -87,6 +87,27 @@ impl ShareFs for Apfs {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl Apfs {
+    /// The startup probe: one real clonefile(2) between two scratch files
+    /// in `dir`. Answers, in one stroke, whether the volume clones at all
+    /// and whether our privileges suffice — no filesystem name table.
+    /// Moved here from the old `dedup::macos` act (Task 10): a probe of
+    /// the share route is the model's knowledge, not the tool's.
+    pub fn probe(&self, dir: &Path) -> io::Result<()> {
+        use std::io::Write;
+        let a = tempfile::NamedTempFile::new_in(dir)?;
+        a.as_file().write_all(b"fsdedup clonefile probe")?;
+        a.as_file().sync_all()?;
+        // clonefile demands a nonexistent dst — the path form does that
+        // naturally; the caller's temp file takes care of its own cleanup.
+        let b = a.path().with_extension("probe-dst");
+        let r = macos::clone_file(a.path(), &b);
+        let _ = std::fs::remove_file(&b);
+        r
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{CompressFs, ShareFs};

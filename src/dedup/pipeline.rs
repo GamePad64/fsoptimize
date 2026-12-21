@@ -10,6 +10,15 @@
 //! The stages in `crate::dedup::stage` still know nothing about this module — all
 //! orchestration, the database funnel (`Stores`) and the stop protocol live
 //! here.
+//!
+//! Granularity: this conveyor IS the `Granularity::Range` branch of
+//! `ShareFs::granularity()` — anchor-block indexing is what a range-
+//! granular share route (`FIDEDUPERANGE`, ReFS block cloning) means. The
+//! whole-file branch never reaches this module: the engine's pure
+//! selector (`engine::dedup_phase_selects_route`) routes those roots to
+//! [`super::act`] before a walk starts. The block sizes this module reads
+//! (`cfg.block_size`, `caps.block_size`) are the Range route's
+//! `min_block` as the config and the per-device probe report them.
 
 use std::collections::HashMap;
 use std::io;

@@ -72,6 +72,9 @@ pub enum ProbeVerdict {
 pub enum ShareRoute {
     /// Range-wise sharing through `FIDEDUPERANGE`.
     Fideduperange,
+    /// Range-wise ReFS block cloning
+    /// (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`, spec §3.3).
+    RefsBlockClone,
     /// Whole-file copy-on-write clone (`clonefile(2)` on APFS).
     ApfsClonefile,
 }

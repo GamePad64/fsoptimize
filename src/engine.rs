@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use anyhow::Context;
 
-#[cfg(not(target_os = "macos"))]
+use crate::core::fs::model::{Granularity, ShareFs};
 use crate::core::fs::os::PlatformBackend;
 use crate::core::walk::{self, WalkParams, WalkStream};
 
@@ -213,98 +213,105 @@ impl PhaseDriver for RealDriver {
         fscompress_run::run_with_progress(&compress_cfg, ctx.cfg.no_progress, &ctx.stop)
     }
 
-    // macOS has no FIDEDUPERANGE surface: the whole-file clonefile mode
-    // replaces the block conveyor there (crate::dedup::macos module docs).
-    // Linux keeps the conveyor untouched — one cfg per backend, both
-    // methods share the signature.
+    // The routing question is the share model's now: `detect` on the
+    // first root answers with the FS's `ShareFs`, and its granularity
+    // picks the backend — whole-file cloning where the FS offers no
+    // range surface (APFS), the block conveyor everywhere else
+    // (`crate::dedup::plan` module docs). No cfg here: the pure selector
+    // below is the whole decision, tested on every platform.
     fn run_dedup(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
-        core::cfg_select! {
-            target_os = "macos" => {
-                self.run_dedup_whole_file(ctx)
-            }
-            _ => {
-            let cfg = ctx.cfg;
-            let dedup_cfg = crate::dedup::config::Config {
-                roots: cfg.paths.clone(),
-                // Never true here: the wet phases are skipped under a dry run.
-                dry_run: cfg.dry_run,
-                jobs: cfg.jobs,
-                // One worker knob: `-j` feeds both of the conveyor's stages.
-                dedup_jobs: cfg.jobs,
-                block_size: cfg.block_size,
-                anchor_rate: cfg.anchor_rate,
-                min_match: cfg.min_match,
-                excludes: cfg.excludes.clone(),
-                one_file_system: cfg.one_file_system,
-                strict: cfg.strict,
-                hashfile: cfg.hashfile.clone(),
-                scan_only: false,
-                dedupe_only: false,
-            };
-            let bundle = setup::from_args(cfg.hashfile.as_deref(), &dedup_cfg)?;
-            // The bundle must live as long as the phase: dropping it deletes
-            // a temporary (one-shot) hashfile under the running conveyor —
-            // and `..` below leaves `_keep` in `bundle`, not dropped.
-            let StoresBundle {
-                db,
-                writer,
-                index,
-                caps_cache,
-                epoch,
-                roots,
-                ..
-            } = bundle;
-            let wp = WalkParams {
-                excludes: walk::build_globset(&cfg.excludes)?,
-                one_file_system: cfg.one_file_system,
-                min_size: cfg.min_match,
-            };
-            let mut stream = WalkStream::new(&roots, &wp);
-            let stats = DedupStats::new();
-            let stores = Stores {
-                db: &db,
-                writer: &writer,
-                epoch,
-            };
-            let modes = Modes {
-                scan_only: false,
-                dedupe_only: false,
-            };
-            pipeline::run(
-                &PlatformBackend,
-                &stores,
-                &dedup_cfg,
-                &modes,
-                caps_cache,
-                &mut stream,
-                &index,
-                &stats,
-                &ctx.stop,
-                // The conveyor's progress parameter wants a sized type; the
-                // context carries the sink as a trait object. One-tap adapter.
-                &DedupSink(ctx.dedup_progress),
-            )?;
-            // The walk's own errors ride along: unreadable directories are
-            // the phase's skips-under-strict, not its failure.
-            let walk_errors = stream.stats().errors;
-            Ok(DedupReport { stats, walk_errors })
+        let share = ctx
+            .cfg
+            .paths
+            .first()
+            .map(|p| crate::core::fs::model::detect(p))
+            .and_then(|d| d.share);
+        match dedup_phase_selects_route(share) {
+            DedupRoute::WholeFile => self.run_dedup_whole_file(ctx),
+            DedupRoute::Conveyor => {
+                let cfg = ctx.cfg;
+                let dedup_cfg = crate::dedup::config::Config {
+                    roots: cfg.paths.clone(),
+                    // Never true here: the wet phases are skipped under a dry run.
+                    dry_run: cfg.dry_run,
+                    jobs: cfg.jobs,
+                    // One worker knob: `-j` feeds both of the conveyor's stages.
+                    dedup_jobs: cfg.jobs,
+                    block_size: cfg.block_size,
+                    anchor_rate: cfg.anchor_rate,
+                    min_match: cfg.min_match,
+                    excludes: cfg.excludes.clone(),
+                    one_file_system: cfg.one_file_system,
+                    strict: cfg.strict,
+                    hashfile: cfg.hashfile.clone(),
+                    scan_only: false,
+                    dedupe_only: false,
+                };
+                let bundle = setup::from_args(cfg.hashfile.as_deref(), &dedup_cfg)?;
+                // The bundle must live as long as the phase: dropping it deletes
+                // a temporary (one-shot) hashfile under the running conveyor —
+                // and `..` below leaves `_keep` in `bundle`, not dropped.
+                let StoresBundle {
+                    db,
+                    writer,
+                    index,
+                    caps_cache,
+                    epoch,
+                    roots,
+                    ..
+                } = bundle;
+                let wp = WalkParams {
+                    excludes: walk::build_globset(&cfg.excludes)?,
+                    one_file_system: cfg.one_file_system,
+                    min_size: cfg.min_match,
+                };
+                let mut stream = WalkStream::new(&roots, &wp);
+                let stats = DedupStats::new();
+                let stores = Stores {
+                    db: &db,
+                    writer: &writer,
+                    epoch,
+                };
+                let modes = Modes {
+                    scan_only: false,
+                    dedupe_only: false,
+                };
+                pipeline::run(
+                    &PlatformBackend,
+                    &stores,
+                    &dedup_cfg,
+                    &modes,
+                    caps_cache,
+                    &mut stream,
+                    &index,
+                    &stats,
+                    &ctx.stop,
+                    // The conveyor's progress parameter wants a sized type; the
+                    // context carries the sink as a trait object. One-tap adapter.
+                    &DedupSink(ctx.dedup_progress),
+                )?;
+                // The walk's own errors ride along: unreadable directories are
+                // the phase's skips-under-strict, not its failure.
+                let walk_errors = stream.stats().errors;
+                Ok(DedupReport { stats, walk_errors })
             }
         }
     }
 }
 
-/// The macOS-only helper lives in its own inherent impl: a trait impl may
+/// The whole-file helper lives in its own inherent impl: a trait impl may
 /// carry only trait items, and this method is not part of `PhaseDriver`.
-#[cfg(target_os = "macos")]
+/// Not cfg-gated: the act (`crate::dedup::act`) refuses on platforms with
+/// no clone primitive, so the selector may route here unconditionally.
 impl RealDriver {
-    /// The macOS dedup phase: fsdedup's whole-file clonefile backend over
+    /// The whole-file dedup phase: fsdedup's clonefile backend over
     /// the same walk parameters the conveyor would use. No hashfile:
     /// whole-file hashing is cheap enough not to need anchor memory, and
-    /// the anchor schema is a block-conveyor concept (crate::dedup::macos
+    /// the anchor schema is a block-conveyor concept (crate::dedup::plan
     /// module docs).
     fn run_dedup_whole_file(&mut self, ctx: &PhaseCtx) -> anyhow::Result<DedupReport> {
         let cfg = ctx.cfg;
-        let mac_cfg = crate::dedup::macos::Config {
+        let mac_cfg = crate::dedup::act::Config {
             roots: cfg.paths.clone(),
             dry_run: cfg.dry_run,
             excludes: cfg.excludes.clone(),
@@ -313,7 +320,7 @@ impl RealDriver {
             jobs: cfg.jobs,
         };
         let stats = DedupStats::new();
-        let walk_errors = crate::dedup::macos::run(
+        let walk_errors = crate::dedup::act::run(
             &mac_cfg,
             &stats,
             &ctx.stop,
@@ -321,6 +328,25 @@ impl RealDriver {
             &DedupSink(ctx.dedup_progress),
         )?;
         Ok(DedupReport { stats, walk_errors })
+    }
+}
+
+/// The dedup phase's backend, as the pure selector answers it: whole-file
+/// cloning where the share model's granularity says the FS has no range
+/// surface, the block conveyor everywhere else (conveyor also when no
+/// model routes the FS at all — the same unsupported-FS degradation the
+/// other phases make). Routing cfg died here: the granularity value is
+/// the whole decision (Review Focus 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DedupRoute {
+    WholeFile,
+    Conveyor,
+}
+
+fn dedup_phase_selects_route(share: Option<&dyn ShareFs>) -> DedupRoute {
+    match share.map(|s| s.granularity()) {
+        Some(Granularity::WholeFile) => DedupRoute::WholeFile,
+        _ => DedupRoute::Conveyor,
     }
 }
 
@@ -434,6 +460,79 @@ mod tests {
     fn cfg() -> Config {
         Config::from_args(&Args::parse_from(["fsoptimize", "-s", "-c", "-d", "/data"]))
             .expect("defaults must validate")
+    }
+
+    /// Review Focus 4 pin: the granularity value is the whole routing
+    /// decision. The share models answer through their `ShareFs` impls;
+    /// the no-model case degrades to the conveyor.
+    #[test]
+    fn dedup_phase_selects_route_by_granularity() {
+        use crate::core::fs::model::{Granularity, ShareFs, ShareRoute};
+
+        // Whole-file granularity → whole file. No macOS-only model is
+        // constructible off macOS, so the WholeFile answer is exercised
+        // through a minimal stand-in with the same contract shape (the
+        // APFS model's actual answer is pinned in model/apfs.rs tests).
+        struct WholeFileFs;
+        impl ShareFs for WholeFileFs {
+            fn route(&self) -> Option<ShareRoute> {
+                Some(ShareRoute::ApfsClonefile)
+            }
+            fn granularity(&self) -> Granularity {
+                Granularity::WholeFile
+            }
+            fn share_range(
+                &self,
+                _: &std::fs::File,
+                _: u64,
+                _: &std::fs::File,
+                _: u64,
+                _: u64,
+            ) -> std::io::Result<()> {
+                unimplemented!()
+            }
+            fn clone_file(&self, _: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+                unimplemented!()
+            }
+        }
+        assert_eq!(
+            dedup_phase_selects_route(Some(&WholeFileFs as &dyn ShareFs)),
+            DedupRoute::WholeFile
+        );
+
+        // No share model on the root (unsupported FS, no FS at all) →
+        // conveyor — the same degradation the other phases make.
+        assert_eq!(dedup_phase_selects_route(None), DedupRoute::Conveyor);
+
+        // A range-granular model → conveyor. No Linux share model is
+        // constructible off Linux, so the range answer is exercised
+        // through a minimal stand-in with the same contract shape.
+        struct RangeFs;
+        impl ShareFs for RangeFs {
+            fn route(&self) -> Option<ShareRoute> {
+                Some(ShareRoute::Fideduperange)
+            }
+            fn granularity(&self) -> Granularity {
+                Granularity::Range { min_block: 4096 }
+            }
+            fn share_range(
+                &self,
+                _: &std::fs::File,
+                _: u64,
+                _: &std::fs::File,
+                _: u64,
+                _: u64,
+            ) -> std::io::Result<()> {
+                unimplemented!()
+            }
+            fn clone_file(&self, _: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+                unimplemented!()
+            }
+        }
+        assert_eq!(
+            dedup_phase_selects_route(Some(&RangeFs as &dyn ShareFs)),
+            DedupRoute::Conveyor
+        );
     }
 
     use crate::cli::Args;
