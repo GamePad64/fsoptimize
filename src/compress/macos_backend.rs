@@ -32,7 +32,19 @@ use crate::compress::macos_compress::{
     COMPRESSION_LZFSE, COMPRESSION_ZLIB, build_decmpfs_xattr, build_resource_fork, encode_buffer,
     parse_resource_fork,
 };
-use crate::compress::macos_compress::{DECMPFS_HEADER_SIZE, MAX_DECMPFS_XATTR_SIZE};
+/// The inline-limit arithmetic the route's policy is built on (the zlib
+/// inline threshold and the 16-byte decmpfs head). These are policy
+/// mirrors, exactly like `algo.rs`'s `DECMPFS_TYPE_*`: the format
+/// originals live in [`crate::core::fs::os::macos::decmpfs`] and are
+/// const-asserted equal on macOS.
+pub const DECMPFS_HEADER_SIZE: usize = 16;
+pub const MAX_DECMPFS_XATTR_SIZE: usize = 3802;
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(DECMPFS_HEADER_SIZE == crate::core::fs::os::macos::decmpfs::DECMPFS_HEADER_SIZE);
+    assert!(MAX_DECMPFS_XATTR_SIZE == crate::core::fs::os::macos::decmpfs::MAX_DECMPFS_XATTR_SIZE);
+};
 
 /// sys/stat.h: `UF_COMPRESSED 0x0020` — the file is stored compressed and
 /// the kernel decompresses reads. The pure predicate: the flags word in,

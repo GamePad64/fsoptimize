@@ -19,8 +19,12 @@ pub mod decide;
 pub mod ffi;
 #[cfg(any(target_os = "macos", test))]
 pub mod macos_backend;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub mod macos_compress;
+// The shim's imports resolve into `core::fs::os::macos`, which only
+// compiles on macOS — even under `test` on Linux the module must stay
+// gated out (the route's Linux tests reach its policy surface via
+// `macos_backend` only).
 #[cfg(target_os = "linux")]
 pub mod ntfs_probe;
 pub mod rewrite;

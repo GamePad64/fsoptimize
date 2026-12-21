@@ -70,19 +70,19 @@ const _: () = {
     assert!(WOF_ALGO_LZX == crate::core::fs::os::windows::FILE_PROVIDER_COMPRESSION_LZX);
 };
 
-/// macOS decmpfs xattr compression types (xnu's decmpfs, vendored in
-/// `macos_compress.rs`): zlib inline (type 3) and the LZFSE resource fork
-/// (type 12). Mirrored here like the WOF ids; const-asserted against
-/// `macos_compress`'s originals wherever that module is compiled.
+/// macOS decmpfs xattr compression types (xnu's decmpfs; the primitives
+/// live in `core::fs::os::macos::decmpfs`): zlib inline (type 3) and the
+/// LZFSE resource fork (type 12). Mirrored here like the WOF ids;
+/// const-asserted against the OS-layer originals on macOS.
 pub const DECMPFS_TYPE_ZLIB_XATTR: u32 = 3;
 pub const DECMPFS_TYPE_LZFSE_RESOURCE_FORK: u32 = 12;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const _: () = {
-    assert!(DECMPFS_TYPE_ZLIB_XATTR == crate::compress::macos_compress::CMP_ZLIB_XATTR);
+    assert!(DECMPFS_TYPE_ZLIB_XATTR == crate::core::fs::os::macos::decmpfs::CMP_ZLIB_XATTR);
     assert!(
         DECMPFS_TYPE_LZFSE_RESOURCE_FORK
-            == crate::compress::macos_compress::CMP_LZFSE_RESOURCE_FORK
+            == crate::core::fs::os::macos::decmpfs::CMP_LZFSE_RESOURCE_FORK
     );
 };
 
