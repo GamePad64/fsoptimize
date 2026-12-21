@@ -28,22 +28,30 @@ use crate::compress::algo::Algo;
 use crate::compress::backend::{Backend, FileCtx, Outcome, SkipKind, allocated_bytes};
 use crate::compress::decide::{self, Decision};
 #[cfg(target_os = "macos")]
-use crate::compress::macos_compress::{
+use crate::core::fs::os::macos::decmpfs::{
     COMPRESSION_LZFSE, COMPRESSION_ZLIB, build_decmpfs_xattr, build_resource_fork, encode_buffer,
     parse_resource_fork,
 };
 /// The inline-limit arithmetic the route's policy is built on (the zlib
-/// inline threshold and the 16-byte decmpfs head). These are policy
-/// mirrors, exactly like `algo.rs`'s `DECMPFS_TYPE_*`: the format
-/// originals live in [`crate::core::fs::os::macos::decmpfs`] and are
-/// const-asserted equal on macOS.
+/// inline threshold and the 16-byte decmpfs head). Task 8: the policy
+/// originals moved to the APFS model (`core::fs::model::apfs`, which
+/// re-exports them from `os::macos::decmpfs`); these are the tool-side
+/// mirrors the route executor checks compressed payloads against —
+/// const-asserted equal on macOS, exactly like `algo.rs`'s
+/// `DECMPFS_TYPE_*`.
 pub const DECMPFS_HEADER_SIZE: usize = 16;
 pub const MAX_DECMPFS_XATTR_SIZE: usize = 3802;
 
 #[cfg(target_os = "macos")]
 const _: () = {
+    assert!(DECMPFS_HEADER_SIZE == 16);
+    assert!(MAX_DECMPFS_XATTR_SIZE == 3802);
     assert!(DECMPFS_HEADER_SIZE == crate::core::fs::os::macos::decmpfs::DECMPFS_HEADER_SIZE);
     assert!(MAX_DECMPFS_XATTR_SIZE == crate::core::fs::os::macos::decmpfs::MAX_DECMPFS_XATTR_SIZE);
+    assert!(
+        DECMPFS_HEADER_SIZE == crate::core::fs::model::apfs::DECMPFS_HEADER_SIZE
+            && MAX_DECMPFS_XATTR_SIZE == crate::core::fs::model::apfs::MAX_DECMPFS_XATTR_SIZE
+    );
 };
 
 /// sys/stat.h: `UF_COMPRESSED 0x0020` — the file is stored compressed and
@@ -55,9 +63,10 @@ pub fn is_uf_compressed(flags: u32) -> bool {
     flags & UF_COMPRESSED != 0
 }
 
-/// The named-skip floor (brief route step 3): below this the decmpfs
-/// bookkeeping (an xattr, often a resource fork) costs more than the
-/// saving on anything the tool would produce.
+/// The named-skip floor (task 8): the DECISION moved into the APFS
+/// model's `per_file_policy` (`TooSmall`); the constant here is the
+/// tool-side mirror, const-asserted equal to the model's.
+#[allow(dead_code)] // the decision site is the model; the mirror stays for tests
 pub const MIN_COMPRESSIBLE_SIZE: u64 = 60 * 1024;
 
 /// The whole-read cap: the route reads the file into memory to compress
@@ -102,7 +111,10 @@ pub fn route_for(algo: Algo, compressed_len: usize) -> Route {
     }
 }
 
-/// Files smaller than the floor are a named skip.
+/// Files smaller than the floor are a named skip. Kept as the pure
+/// predicate (tests use it); the decision site is now the model's
+/// `per_file_policy` — this delegates to the model's constant.
+#[allow(dead_code)] // the macOS arm consults the model; the predicate stays for tests
 pub fn floor_too_small(size: u64) -> bool {
     size < MIN_COMPRESSIBLE_SIZE
 }
@@ -128,9 +140,28 @@ impl Backend for MacosBackend {
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
             Decision::Rewrite => {}
         }
-        // 3. The floor and the ceiling: too small costs more than it
-        //    saves; too big costs more memory than the route is worth
-        //    (the whole-read cap above).
+        // 3. The floor and the ceiling: the floor decision moved into the
+        //    APFS model's per_file_policy (task 8) — the backend consults
+        //    it and translates the model's Policy into the report
+        //    vocabulary. The ceiling stays tool-side: the whole-read cap
+        //    is a memory budget of THIS executor, not of the route. Off
+        //    macOS (test builds) the model is not compiled; the floor
+        //    mirror predicate keeps the pure decision identical.
+        #[cfg(target_os = "macos")]
+        match crate::core::fs::model::CompressFs::per_file_policy(
+            &crate::core::fs::model::apfs::Apfs,
+            &ctx.file,
+            ctx.algo.map(|(a, _)| a).unwrap_or(Algo::Lzfse),
+        ) {
+            crate::core::fs::model::Policy::TooSmall => {
+                return Ok(Outcome::Skipped(SkipKind::TooSmall));
+            }
+            crate::core::fs::model::Policy::Proceed => {}
+            other => unreachable!(
+                "the apfs model returned a policy verdict this executor never sets up: {other:?}"
+            ),
+        }
+        #[cfg(not(target_os = "macos"))]
         if floor_too_small(ctx.size) {
             return Ok(Outcome::Skipped(SkipKind::TooSmall));
         }
@@ -296,7 +327,7 @@ fn commit_staged(
             // Verify what landed: read the xattr + fork back, decode, and
             // compare against the original bytes — full read-back identity
             // before the rename is allowed to commit.
-            let (_, stored_size) = crate::compress::macos_compress::parse_decmpfs_xattr(&get_xattr(
+            let (_, stored_size) = crate::core::fs::os::macos::decmpfs::parse_decmpfs_xattr(&get_xattr(
                 &temp_path,
                 "com.apple.decmpfs",
             )?)?;
@@ -344,7 +375,7 @@ fn commit_staged(
                     })
                     .collect()
             };
-            let decoded = crate::compress::macos_compress::decompress_chunks(
+            let decoded = crate::core::fs::os::macos::decmpfs::decompress_chunks(
                 code,
                 &chunk_sizes,
                 &stored_chunks,

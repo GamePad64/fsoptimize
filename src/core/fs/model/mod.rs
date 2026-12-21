@@ -2,6 +2,8 @@
 //! per-tool contracts from [`traits`]. The single factory [`detect`] is
 //! the only place cfg selection happens for FS routing.
 
+#[cfg(target_os = "macos")]
+pub mod apfs;
 #[cfg(target_os = "linux")]
 pub mod btrfs;
 #[cfg(target_os = "linux")]
@@ -19,7 +21,8 @@ pub mod traits;
 // (later tasks) and their consumers reference them.
 #[allow(unused_imports)]
 pub use traits::{
-    CompressFs, CompressRoute, Granularity, ShareFs, ShareRoute, SparseFs, SparseRoute,
+    CompressFs, CompressRoute, Granularity, Policy, ProbeVerdict, ShareFs, ShareRoute, SparseFs,
+    SparseRoute,
 };
 
 use std::path::Path;
@@ -45,6 +48,10 @@ static F2FS: f2fs::F2fs = f2fs::F2fs;
 /// on Windows — the same model on both platform arms.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 static NTFS: ntfs::Ntfs = ntfs::Ntfs;
+/// APFS: both axes on macOS — decmpfs compression and whole-file
+/// clonefile sharing.
+#[cfg(target_os = "macos")]
+static APFS: apfs::Apfs = apfs::Apfs;
 
 pub fn detect(path: &Path) -> DetectedFs {
     // A failing stat (missing path, EACCES) degrades to `kind: None`
@@ -71,7 +78,17 @@ pub fn detect(path: &Path) -> DetectedFs {
         Some(Kind::Ntfs) => (Some(&NTFS as &'static dyn CompressFs), None),
         _ => (None, None),
     };
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    let (compress, share) = match kind_found {
+        // macOS detects APFS by f_fstypename (kind.rs); the model routes
+        // both axes — decmpfs compression and clonefile sharing.
+        Some(Kind::Apfs) => (
+            Some(&APFS as &'static dyn CompressFs),
+            Some(&APFS as &'static dyn ShareFs),
+        ),
+        _ => (None, None),
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     let (compress, share) = (None, None);
     DetectedFs {
         kind: kind_found,
