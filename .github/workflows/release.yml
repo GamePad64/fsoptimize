@@ -14,6 +14,6 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: release-plz
-      - run: release-plz release --release-version "${GITHUB_REF_NAME#v}" --no-verify
+      - run: release-plz release --no-verify
         env:
           GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
