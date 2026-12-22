@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.100"
 description = "Whole-tree optimizer: composes sparse, compress, and dedup phases in one ordered pass"
 license = "MIT"
+repository = "https://github.com/gamepad64/fsoptimize"
 
 [dependencies]
 anyhow = "1.0.105"
