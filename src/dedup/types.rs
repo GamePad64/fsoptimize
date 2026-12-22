@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 pub use crate::core::id::FileId;
 
-/// Файл: устойчивый идентификатор плюс путь, по которому его можно открыть.
+/// A file: a stable identifier plus the path it can be opened by.
 #[derive(Debug, Clone)]
 pub struct FileRef {
     pub id: FileId,
@@ -22,23 +22,23 @@ impl FileRef {
     }
 }
 
-/// Позиция блока: файл и смещение от начала файла.
+/// A chunk's position: a file and an offset from the start of the file.
 #[derive(Debug, Clone)]
 pub struct Location {
     pub file: FileRef,
     pub offset: u64,
 }
 
-/// Блок, отобранный контентным фильтром для попадания в индекс.
+/// A chunk selected by the content filter to enter the index.
 #[derive(Debug, Clone)]
 pub struct Anchor {
     pub hash: u64,
     pub loc: Location,
-    /// Физический адрес блока по данным FIEMAP.
+    /// Physical address of the chunk per FIEMAP.
     pub phys: u64,
 }
 
-/// Найденный совпадающий регион: `len` байт, начиная с `src` и `dst`.
+/// A found matching region: `len` bytes starting at `src` and `dst`.
 #[derive(Debug, Clone)]
 pub struct Match {
     pub src: Location,

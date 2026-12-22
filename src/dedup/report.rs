@@ -6,24 +6,24 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Причина, по которой файл или совпадение не были обработаны.
-/// Порядок вариантов задаёт порядок строк в отчёте.
+/// Why a file or a match was not processed.
+/// Variant order sets the order of lines in the report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkipReason {
     Permission,
     ReadOnly,
     Busy,
     Unsupported,
-    /// Файл исчез или был подменён между обходом и открытием.
+    /// The file disappeared or was swapped between the walk and the open.
     Vanished,
-    /// `FileId` не совпал с тем, что видели при обходе.
+    /// `FileId` did not match what the walk saw.
     Changed,
-    /// Ядро сообщило, что данные разошлись. Штатный исход, не ошибка.
+    /// The kernel reported that the data differed. A normal outcome, not an error.
     Differs,
-    /// `EINVAL` или `EBADE`: наш код передал ядру невыровненный или иначе
-    /// некорректный запрос. Это не ФС и не диск — это баг в fsdedup.
-    /// Отдельный вариант, а не `Io`, чтобы такая регрессия не выглядела в
-    /// отчёте как обычная ошибка ввода-вывода.
+    /// `EINVAL` or `EBADE`: our code handed the kernel a misaligned or
+    /// otherwise malformed request. Not the FS and not the disk — a bug in
+    /// fsdedup. A separate variant rather than `Io`, so such a regression
+    /// does not look in the report like an ordinary I/O error.
     Internal,
     Io,
 }
@@ -44,8 +44,8 @@ impl SkipReason {
     }
 }
 
-/// Счётчики прогона. Все поля публичные и атомарные: конвейер обновляет их
-/// из многих потоков без блокировок.
+/// Run counters. All fields are public and atomic: the pipeline updates
+/// them from many threads without locks.
 #[derive(Debug, Default)]
 pub struct Stats {
     pub files_scanned: AtomicU64,
@@ -173,7 +173,7 @@ impl Stats {
     }
 }
 
-/// Приёмник прогресса. Существует, чтобы конвейер не зависел от `indicatif`.
+/// Progress sink. Exists so the pipeline does not depend on `indicatif`.
 pub trait Progress: Sync {
     fn inc(&self, bytes: u64);
 }

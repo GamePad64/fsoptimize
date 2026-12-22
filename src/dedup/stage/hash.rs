@@ -9,15 +9,15 @@ use crate::dedup::types::{Anchor, FileRef, Location};
 #[derive(Debug, Clone, Copy)]
 pub struct HashParams {
     pub block_size: u32,
-    /// `hash & anchor_mask == 0` — блок попадает в индекс.
+    /// `hash & anchor_mask == 0` — the block goes into the index.
     pub anchor_mask: u64,
 }
 
-/// Читает годные для дедупа экстенты блоками и возвращает блоки,
-/// прошедшие контентный фильтр.
+/// Reads dedup-suitable extents in blocks and returns the blocks that
+/// passed the content filter.
 ///
-/// `size` — фактический размер файла. Он нужен отдельно, потому что экстент
-/// на btrfs может заявлять длину за пределами EOF, и читать оттуда нельзя.
+/// `size` is the actual file size. It is needed separately because an extent
+/// on btrfs may claim a length past EOF, and reading from there is not allowed.
 pub fn anchors<B: FsBackend>(
     backend: &B,
     h: &B::Handle,
@@ -30,16 +30,17 @@ pub fn anchors<B: FsBackend>(
     let mut buf = vec![0u8; bs as usize];
     let mut out = Vec::new();
 
-    // Курсор читает окнами и попутно prefetch'ит следующее — один syscall
-    // на WINDOW байт вместо одного на блок.
+    // The cursor reads in windows and prefetches the next one along the
+    // way — one syscall per WINDOW bytes instead of one per block.
     let mut cur = ForwardCursor::new(backend, h);
 
     for ex in extents {
         if !ex.flags.is_dedupable() {
             continue;
         }
-        // Блоки нарезаются от начала файла, а не от начала экстента, иначе
-        // одинаковое содержимое в разных файлах попало бы в разные границы.
+        // Blocks are cut from the start of the file, not the start of the
+        // extent; otherwise identical content in different files would land
+        // on different boundaries.
         let start = ex.logical.next_multiple_of(bs);
         let end = ex.logical.saturating_add(ex.len).min(size);
 
@@ -120,7 +121,10 @@ mod tests {
     fn every_returned_anchor_passes_the_filter() {
         let (be, file) = setup(pattern(3, 512 * BS as usize));
         let got = run(&be, &file, 31);
-        assert!(!got.is_empty(), "на 512 блоках при 1/32 якорей быть должно");
+        assert!(
+            !got.is_empty(),
+            "with 512 blocks at 1/32 there must be anchors"
+        );
         for a in &got {
             assert_eq!(a.hash & 31, 0);
         }
@@ -128,9 +132,10 @@ mod tests {
 
     #[test]
     fn identical_content_yields_identical_anchor_sets() {
-        // Ключевое свойство контентного фильтра: выбор якорей согласован
-        // между файлами. В файле B те же данные лежат со сдвигом на 2 блока,
-        // и якоря обязаны найтись на тех же позициях внутри содержимого.
+        // The key property of the content filter: anchor selection is
+        // consistent across files. In file B the same data sits shifted by
+        // 2 blocks, and the anchors must be found at the same positions
+        // within the content.
         let payload = pattern(9, 64 * BS as usize);
 
         let be = FakeBackend::new();
@@ -149,7 +154,7 @@ mod tests {
         let ha: Vec<u64> = aa.iter().map(|a| a.hash).collect();
         let hb: Vec<u64> = ab.iter().map(|a| a.hash).collect();
         for h in &ha {
-            assert!(hb.contains(h), "якорь {h:#x} из A не найден в B");
+            assert!(hb.contains(h), "anchor {h:#x} from A not found in B");
         }
     }
 
@@ -183,7 +188,7 @@ mod tests {
         assert_eq!(
             got.len(),
             2,
-            "должны остаться только два блока последнего экстента"
+            "only the two blocks of the last extent should remain"
         );
         assert_eq!(got[0].loc.offset, 6 * BS as u64);
         assert_eq!(got[1].loc.offset, 7 * BS as u64);
@@ -193,13 +198,13 @@ mod tests {
     fn partial_tail_block_is_not_hashed() {
         let (be, file) = setup(pattern(2, 2 * BS as usize + 100));
         let got = run(&be, &file, 0);
-        assert_eq!(got.len(), 2, "хвост в 100 байт не образует блока");
+        assert_eq!(got.len(), 2, "a 100-byte tail does not form a block");
     }
 
     #[test]
     fn extent_running_past_eof_is_clamped() {
         let (be, file) = setup(pattern(4, 2 * BS as usize));
-        // Экстент заявляет 8 блоков, а файл — 2. Такое бывает на btrfs.
+        // The extent claims 8 blocks; the file has 2. This happens on btrfs.
         be.set_extents(
             "/a",
             vec![Extent {
@@ -210,7 +215,7 @@ mod tests {
             }],
         );
         let got = run(&be, &file, 0);
-        assert_eq!(got.len(), 2, "нельзя хешировать за пределами файла");
+        assert_eq!(got.len(), 2, "must not hash past the end of the file");
     }
 
     #[test]
@@ -232,11 +237,11 @@ mod tests {
 
     #[test]
     fn blocks_are_cut_from_file_start_not_extent_start() {
-        // Экстент начинается не на границе блока (логическое смещение 1000,
-        // не кратное 4096). Если бы блоки нарезались от начала экстента, а
-        // не от начала файла, первый якорь оказался бы на смещении 1000.
-        // Правильное поведение — округлить вверх до ближайшей границы блока
-        // от начала файла, то есть до 4096.
+        // The extent does not start on a block boundary (logical offset
+        // 1000, not a multiple of 4096). If blocks were cut from the start
+        // of the extent rather than the start of the file, the first anchor
+        // would land at offset 1000. The correct behavior is to round up to
+        // the nearest block boundary from the start of the file, i.e. 4096.
         let (be, file) = setup(pattern(6, 8 * BS as usize));
         be.set_extents(
             "/a",
@@ -253,12 +258,12 @@ mod tests {
             assert_eq!(
                 a.loc.offset % BS as u64,
                 0,
-                "смещение якоря должно быть кратно block_size"
+                "anchor offset must be a multiple of block_size"
             );
         }
         assert_eq!(
             got[0].loc.offset, 4096,
-            "первый блок должен начинаться на границе блока от начала файла"
+            "the first block must start on a block boundary from the file start"
         );
     }
 }

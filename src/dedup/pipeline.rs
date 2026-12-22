@@ -337,8 +337,8 @@ struct HashCtx<'a, B: FsBackend, P: Progress> {
 fn hash_file<B: FsBackend, P: Progress>(ctx: &HashCtx<B, P>, w: WalkEntry) -> io::Result<()> {
     let h = ctx.backend.open_ro(&w.path)?;
 
-    // Между обходом и открытием файл могли переименовать или подменить.
-    // Путь ненадёжен, идентичность проверяем по dev/ino.
+    // Between the walk and the open, the file may have been renamed or
+    // swapped. The path is untrustworthy; identity is checked via dev/ino.
     if ctx.backend.file_id(&h)? != w.id {
         ctx.stats.skip(SkipReason::Changed);
         return Ok(());
@@ -390,7 +390,7 @@ fn hash_file<B: FsBackend, P: Progress>(ctx: &HashCtx<B, P>, w: WalkEntry) -> io
         };
         ctx.stats.candidates.fetch_add(1, Relaxed);
 
-        // Источник — тот, кто попал в индекс первым; цель — текущий файл.
+        // The source is whoever hit the index first; the target is the current file.
         if let Some(pairs) = &ctx.pairs {
             // Blocking send = backpressure. An error means the dedup stage
             // is gone, which only happens after a stop: leave the file
@@ -426,10 +426,10 @@ struct DedupCtx<'a, B: FsBackend> {
 /// visible now, and the target's extent map is taken right here, before
 /// `already_shared`.
 fn try_dedup<B: FsBackend>(ctx: &DedupCtx<B>, pair: &Pair) -> io::Result<()> {
-    // При плотной анкеровке множество якорей может лечь внутри одного и
-    // того же продублированного региона; каждый из них независимо
-    // расширился бы до всего региона. Проверяем это первым делом, чтобы
-    // отбросить такой якорь без единого системного вызова.
+    // With dense anchoring, many anchors may land inside the same
+    // duplicated region; each of them would independently expand to the
+    // whole region. Checking this first drops such an anchor without a
+    // single syscall.
     if ctx.planned.covers(pair.dst.file.id, pair.dst.offset) {
         return Ok(());
     }
@@ -486,18 +486,18 @@ fn try_dedup<B: FsBackend>(ctx: &DedupCtx<B>, pair: &Pair) -> io::Result<()> {
         return Ok(());
     };
 
-    // Две независимые защиты от повторной работы, каждая на своём уровне.
-    // `ctx.planned` (проверен выше) не даёт повторно обработать один и тот
-    // же участок в рамках текущего прогона — это внутрипроцессное состояние,
-    // которое обнуляется при следующем запуске программы. `already_shared`
-    // ниже сравнивает физические адреса по FIEMAP и поэтому переживает
-    // перезапуск: именно она делает повторный прогон по уже
-    // дедуплицированным файлам холостым. The target's extent map is taken
+    // Two independent guards against repeated work, one per level.
+    // `ctx.planned` (checked above) keeps the same area from being
+    // re-processed within the current run — it is in-process state that
+    // resets on the next launch of the program. `already_shared` below
+    // compares physical addresses via FIEMAP and therefore survives a
+    // restart: it is what makes a re-run over already deduplicated files a
+    // no-op. The target's extent map is taken
     // right before this check and can still be stale by execute time — due
     // to earlier dedups of the same file within this run, or concurrent
-    // writes. Это безопасно: устаревшая карта даёт ложное «не расшарено», и
-    // мы просто выполним идемпотентную операцию — от которой теперь
-    // дополнительно защищает `ctx.planned`.
+    // writes. That is safe: a stale map yields a false "not shared", and
+    // we simply execute an idempotent operation — which `ctx.planned` now
+    // additionally guards against.
     let src_extents = ctx.backend.extents(&src_h)?;
     let dst_extents = ctx.backend.extents(&dst_h)?;
     if dedup::already_shared(
@@ -509,10 +509,10 @@ fn try_dedup<B: FsBackend>(ctx: &DedupCtx<B>, pair: &Pair) -> io::Result<()> {
         caps.block_size,
     ) {
         ctx.stats.already_shared.fetch_add(1, Relaxed);
-        // Регион уже физически расшарен — экономить нечего, но следующий
-        // якорь того же региона не должен повторять эту же дорогую проверку
-        // (полное расширение совпадения плюс FIEMAP), поэтому отмечаем
-        // покрытие, не считая его сбережённым.
+        // The region is already physically shared — nothing to save, but
+        // the next anchor of the same region must not repeat this same
+        // expensive check (full match expansion plus FIEMAP), so we mark
+        // coverage without counting it as saved.
         ctx.planned.add(m.dst.file.id, p.dst_off, p.len);
         return Ok(());
     }
@@ -528,8 +528,8 @@ fn try_dedup<B: FsBackend>(ctx: &DedupCtx<B>, pair: &Pair) -> io::Result<()> {
         return Ok(());
     }
 
-    // Цель открываем на запись: непривилегированный FIDEDUPERANGE требует
-    // либо владения файлом, либо дескриптора, открытого на запись.
+    // The target is opened for writing: unprivileged FIDEDUPERANGE requires
+    // either file ownership or a write-opened descriptor.
     let dst_rw = ctx.backend.open_rw(&m.dst.file.path)?;
     if ctx.backend.file_id(&dst_rw)? != m.dst.file.id {
         ctx.stats.skip(SkipReason::Changed);
@@ -538,33 +538,34 @@ fn try_dedup<B: FsBackend>(ctx: &DedupCtx<B>, pair: &Pair) -> io::Result<()> {
 
     let out = dedup::execute(ctx.backend, &src_h, &dst_rw, &p, caps.block_size, ctx.stop)?;
 
-    // Засчитываем в bytes_saved только то, что ядро расшарило фактически, а
-    // не то, что было запрошено.
+    // Count in bytes_saved only what the kernel actually shared, not what
+    // was requested.
     let fresh = ctx.planned.add(m.dst.file.id, p.dst_off, out.deduped);
     if fresh > 0 {
         ctx.stats.dedups.fetch_add(1, Relaxed);
         ctx.stats.bytes_saved.fetch_add(fresh, Relaxed);
     }
 
-    // Покрытие региона не должно зависеть от того, каким из своих исходов
-    // `execute` вернула Ok. Она могла остановиться и без Differs/Unsupported
-    // — например, ядро сообщило нулевой или невыровненный частичный прогресс
-    // без явной ошибки (это законный исход, см. доккомментарий
-    // `FsBackend::dedup`). Не пометив регион покрытым в этом случае, мы
-    // оставляем его открытым — тот же квадратичный взрыв, ради устранения
-    // которого `execute` был приучен останавливаться на нулевом прогрессе в
-    // задаче 10: там никто не спросил, что вызывающий код делает с этим
-    // результатом. Помечаем целиком, не начисляя лишнего кредита — он уже
-    // начислен выше, и только за фактически расшаренное.
+    // Region coverage must not depend on which of its outcomes `execute`
+    // returned Ok with. It may have stopped without Differs/Unsupported —
+    // for example, the kernel reported zero or unaligned partial progress
+    // without an explicit error (a legitimate outcome; see the doc comment
+    // of `FsBackend::dedup`). Not marking the region covered in that case
+    // leaves it open — the same quadratic blowup that `execute` was taught
+    // to stop on zero progress for in task 10: there nobody asked what the
+    // calling code does with that result. We mark it in full without
+    // granting extra credit — that was already granted above, and only for
+    // what was actually shared.
     //
-    // Исключение — не Ok, а `?` на самом вызове `execute` выше. Если
-    // `backend.dedup` вернёт ошибку не на первом куске плана, накопленный
-    // внутри `execute` прогресс теряется вместе с `out`, и весь этот блок —
-    // включая начисление `bytes_saved` и разметку покрытия — просто не
-    // выполняется: регион остаётся открытым, и следующий якорь того же
-    // региона повторит `extend_match` и FIEMAP заново, упершись в ту же
-    // ошибку ioctl. Это поведение старше текущей серии правок и не входит в
-    // её объём — здесь только зафиксировано как известное исключение.
+    // The exception is not Ok but `?` on the `execute` call itself above. If
+    // `backend.dedup` returns an error on anything but the first piece of the
+    // plan, the progress accumulated inside `execute` is lost along with
+    // `out`, and this whole block — including the `bytes_saved` accounting
+    // and coverage marking — simply does not run: the region stays open, and
+    // the next anchor of the same region repeats `extend_match` and FIEMAP,
+    // hitting the same ioctl error. This behavior predates the current
+    // series of edits and is out of its scope — it is only recorded here as
+    // a known exception.
     if out.deduped < p.len {
         ctx.planned.add(m.dst.file.id, p.dst_off, p.len);
     }
@@ -607,13 +608,13 @@ mod tests {
         Config {
             roots: vec![PathBuf::from("/")],
             dry_run,
-            // jobs = 1 sizes BOTH worker pools: большинство тестов
-            // проверяют точные, детерминированные счётчики, а
-            // `insert_or_get` резолвит гонки по хешу, а не по файлу — при
-            // нескольких потоках два идентичных файла могут расщепить
-            // владение блоками и продедупить друг друга в обе стороны
-            // (см. `dedup_race_with_multiple_jobs_stays_bounded` ниже,
-            // которая намеренно гоняет jobs = 2). In the conveyor `jobs`
+            // jobs = 1 sizes BOTH worker pools: most tests
+            // check exact, deterministic counters, and
+            // `insert_or_get` resolves races by hash, not by file — under
+            // several threads two identical files can split
+            // block ownership and dedup each other in both directions
+            // (see `dedup_race_with_multiple_jobs_stays_bounded` below,
+            // which deliberately runs jobs = 2). In the conveyor `jobs`
             // sizes the hashing pool AND the dedup worker count: a single
             // dedup worker takes pairs in send order, so region coverage
             // stays deterministic.
@@ -622,8 +623,8 @@ mod tests {
             // as the conveyor did before `--dedup-jobs` split them apart.
             dedup_jobs: 1,
             block_size: BS,
-            // anchor_rate = 1 индексирует каждый блок: тестам нужен
-            // детерминизм, а не экономия памяти.
+            // anchor_rate = 1 indexes every chunk: the tests need
+            // determinism, not memory savings.
             anchor_rate: 1,
             min_match: BS as u64,
             excludes: vec![],
@@ -740,14 +741,14 @@ mod tests {
         .unwrap();
     }
 
-    /// Бэкенд-дублёр вокруг `FakeBackend`, у которого `dedup()` всегда
-    /// сообщает нулевой прогресс (`Deduped(0)`) без `Differs`/`Unsupported` —
-    /// именно ту "тихую" комбинацию, которую `dedup::execute` пропускает без
-    /// ошибки (см. `execute_stops_when_kernel_reports_zero_progress` в
-    /// `stage::dedup`). Нужен, чтобы обнажить баг #2 финального ревью:
-    /// `try_dedup` обязан пометить регион покрытым даже тогда, когда
-    /// фактически расшарено 0 байт, иначе каждый следующий якорь того же
-    /// региона повторяет дорогие `extend_match` + FIEMAP заново.
+    /// Backend double around `FakeBackend` whose `dedup()` always
+    /// reports zero progress (`Deduped(0)`) without `Differs`/`Unsupported` —
+    /// exactly the "quiet" combination that `dedup::execute` passes through
+    /// without an error (see `execute_stops_when_kernel_reports_zero_progress`
+    /// in `stage::dedup`). Needed to expose final-review bug #2:
+    /// `try_dedup` must mark the region covered even when
+    /// 0 bytes were actually shared, otherwise every next anchor of the same
+    /// region repeats the expensive `extend_match` + FIEMAP.
     struct ZeroProgressBackend {
         inner: FakeBackend,
         dedup_calls: AtomicU32,
@@ -825,15 +826,15 @@ mod tests {
         );
 
         let ops = be.ops();
-        assert!(!ops.is_empty(), "дедуп не выполнен");
+        assert!(!ops.is_empty(), "dedup was not performed");
         assert_eq!(
             ops.len(),
             1,
-            "лишние якоря того же региона должны быть отсеяны без вызова ядра"
+            "extra anchors of the same region must be filtered out without a kernel call"
         );
         assert_eq!(ops.iter().map(|o| o.len).sum::<u64>(), data.len() as u64);
         assert_eq!(stats.bytes_saved.load(Relaxed), data.len() as u64);
-        // Содержимое не изменилось.
+        // The contents are unchanged.
         assert_eq!(be.content("/a"), data);
         assert_eq!(be.content("/b"), data);
     }
@@ -893,14 +894,15 @@ mod tests {
             &stop,
         );
 
-        assert!(be.ops().is_empty(), "сухой прогон не должен ничего менять");
+        assert!(be.ops().is_empty(), "a dry run must change nothing");
         assert_eq!(stats.bytes_saved.load(Relaxed), data.len() as u64);
     }
 
     #[test]
     fn dry_run_does_not_double_count_the_same_region() {
-        // Три одинаковых файла: второй и третий оба «сэкономят» относительно
-        // первого, но каждый байт цели должен быть засчитан ровно один раз.
+        // Three identical files: the second and third both "save" relative
+        // to the first, but every byte of the target must be counted exactly
+        // once.
         let data = pattern(1, 32 * BS as usize);
         let be = FakeBackend::new();
         for (i, p) in ["/a", "/b", "/c"].iter().enumerate() {
@@ -929,9 +931,9 @@ mod tests {
             &stop,
         );
 
-        // Ровно два файла по размеру данных (b и c относительно a): учёт
-        // покрытых диапазонов детерминирует итог независимо от того, в
-        // каком порядке потоки обработали кандидатов.
+        // Exactly two files worth of data (b and c relative to a): the
+        // covered-range accounting makes the result deterministic regardless
+        // of the order threads processed the candidates.
         assert_eq!(stats.bytes_saved.load(Relaxed), 2 * data.len() as u64);
     }
 
@@ -941,7 +943,7 @@ mod tests {
         let be = FakeBackend::new();
         be.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
         be.add_file("/b", data.clone(), FileId { dev: 1, ino: 2 });
-        // Делаем вид, что оба файла уже указывают на одни физические блоки.
+        // Pretend both files already point at the same physical blocks.
         let shared = vec![Extent {
             logical: 0,
             physical: 1 << 40,
@@ -966,24 +968,24 @@ mod tests {
             &stop,
         );
 
-        assert!(be.ops().is_empty(), "повторный дедуп уже расшаренного");
-        // Ровно одно срабатывание: покрытие региона после первого же
-        // попадания должно отсеять оставшиеся 31 якорь без повторной дорогой
-        // проверки (расширение совпадения + FIEMAP).
+        assert!(be.ops().is_empty(), "re-dedup of already shared data");
+        // Exactly one hit: region coverage after the first hit must
+        // filter out the remaining 31 anchors without repeating the
+        // expensive check (match expansion + FIEMAP).
         assert_eq!(stats.already_shared.load(Relaxed), 1);
     }
 
     #[test]
     fn zero_progress_dedup_still_marks_the_region_covered() {
-        // `ZeroProgressBackend::dedup` всегда возвращает `Deduped(0)` без
-        // Differs/Unsupported — до фикса `try_dedup` вызывал
-        // `planned.add(.., 0)`, который для нулевой длины возвращается сразу
-        // же, ничего не помечая (см. `PlannedRanges::add`). Регион оставался
-        // непокрытым, и все 32 якоря, приходящиеся на одно и то же
-        // 32-блочное совпадение (anchor_rate = 1 в `cfg()`), заново вызывали
-        // extend_match + FIEMAP + dedup(). После фикса регион помечается
-        // целиком независимо от того, сколько байт реально расшарено, и
-        // dedup() должен позваться ровно один раз.
+        // `ZeroProgressBackend::dedup` always returns `Deduped(0)` without
+        // Differs/Unsupported — before the fix `try_dedup` called
+        // `planned.add(.., 0)`, which returns immediately for zero length,
+        // marking nothing (see `PlannedRanges::add`). The region stayed
+        // uncovered, and all 32 anchors falling on the same
+        // 32-block match (anchor_rate = 1 in `cfg()`) re-called
+        // extend_match + FIEMAP + dedup(). After the fix the region is
+        // marked in full regardless of how many bytes were actually shared,
+        // and dedup() must be called exactly once.
         let data = pattern(1, 32 * BS as usize);
         let inner = FakeBackend::new();
         inner.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
@@ -1005,13 +1007,13 @@ mod tests {
             &stop,
         );
 
-        // Ничего фактически не расшарено — кредит только за реальную работу.
+        // Nothing was actually shared — credit only for real work.
         assert_eq!(stats.bytes_saved.load(Relaxed), 0);
         assert_eq!(
             be.dedup_calls.load(Relaxed),
             1,
-            "непокрытый регион после нулевого прогресса заставил повторные \
-             якоря того же региона снова звать dedup()"
+            "the uncovered region after zero progress made repeated \
+             anchors of the same region call dedup() again"
         );
     }
 
@@ -1043,13 +1045,13 @@ mod tests {
 
     #[test]
     fn dedup_race_with_multiple_jobs_stays_bounded() {
-        // `insert_or_get` резолвит гонки по хешу, а не по файлу: с несколькими
-        // потоками два идентичных файла могут расщепить владение блоками
-        // между собой и продедупить друг друга в обе стороны — `PlannedRanges`
-        // это не предотвращает, поскольку для каждого из файлов это законное
-        // первое попадание в роли цели. Здесь нет точного детерминированного
-        // числа, но какой бы ни была раскладка гонки, итог не может превысить
-        // экономию по объёму двух файлов относительно третьего.
+        // `insert_or_get` resolves races by hash, not by file: with several
+        // threads two identical files can split block ownership between
+        // themselves and dedup each other in both directions — `PlannedRanges`
+        // does not prevent this, since for each file it is a legitimate
+        // first hit in the target role. There is no exact deterministic
+        // number here, but whatever the race layout, the result cannot
+        // exceed the savings of two files' volume relative to the third.
         // jobs = 2 in the conveyor means two hashing workers AND two dedup
         // workers — the pair-level race layout is exercised for real.
         let data = pattern(1, 32 * BS as usize);
@@ -1082,7 +1084,7 @@ mod tests {
 
         assert!(
             stats.bytes_saved.load(Relaxed) <= 2 * data.len() as u64,
-            "экономия завышена: {}",
+            "savings overstated: {}",
             stats.bytes_saved.load(Relaxed)
         );
     }

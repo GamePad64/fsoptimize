@@ -102,12 +102,12 @@ pub trait FsBackend: Send + Sync {
     fn extents(&self, h: &Self::Handle) -> io::Result<Vec<Extent>>;
     fn read_at(&self, h: &Self::Handle, buf: &mut [u8], offset: u64) -> io::Result<usize>;
 
-    /// Подсказка ядру «скоро понадобится диапазон [offset, offset+len)»:
-    /// Linux — `POSIX_FADV_WILLNEED` (запускает readahead в page cache),
-    /// macOS — `fcntl(F_RDADVISE)`, прочие платформы и бэкенды без
-    /// поддержки — no-op. Ошибку подсказки не обязательно фатальна
-    /// (например, диапазон за EOF), поэтому вызывающий код волен её
-    /// игнорировать; курсоры игнорируют.
+    /// Hints to the kernel that the range `[offset, offset+len)` will be
+    /// needed soon: Linux — `POSIX_FADV_WILLNEED` (starts readahead into
+    /// the page cache), macOS — `fcntl(F_RDADVISE)`, other platforms and
+    /// backends without support — a no-op. A hint failure is not
+    /// necessarily fatal (e.g. the range is past EOF), so the caller is
+    /// free to ignore the error; the cursors do.
     fn advise_willneed(&self, h: &Self::Handle, offset: u64, len: u64) -> io::Result<()> {
         let _ = (h, offset, len);
         Ok(())

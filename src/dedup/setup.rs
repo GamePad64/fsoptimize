@@ -214,14 +214,14 @@ pub fn from_args(path: Option<&Path>, cfg: &Config) -> anyhow::Result<StoresBund
     from_hashfile(path, cfg, cfg.dry_run)
 }
 
-/// Каталог, который стоит пробовать возможностями ФС для данного корня.
+/// The directory worth probing for FS capabilities for a given root.
 ///
-/// `probe` создаёт временный файл через `tempfile_in`, а это требует
-/// каталога. Корень-файл (`fsdedup scan a.bin b.bin`) сам каталогом не
-/// является, поэтому пробуем его родителя. Голое имя файла без явного
-/// каталога (`a.bin`) даёт `parent() == Some("")` — пустой путь, который
-/// `tempfile_in` не примет, поэтому такой случай тоже сводим к текущему
-/// каталогу.
+/// `probe` creates a temporary file via `tempfile_in`, which requires a
+/// directory. A file root (`fsdedup scan a.bin b.bin`) is not a directory
+/// itself, so we probe its parent. A bare file name with no explicit
+/// directory (`a.bin`) gives `parent() == Some("")` — an empty path that
+/// `tempfile_in` will not accept, so that case also reduces to the current
+/// directory.
 fn probe_dir(root: &Path) -> PathBuf {
     if root.is_dir() {
         return root.to_path_buf();
@@ -232,8 +232,8 @@ fn probe_dir(root: &Path) -> PathBuf {
     }
 }
 
-/// Пробует каждый корень и требует, чтобы все они лежали на ФС с дедупом
-/// и одинаковым размером блока.
+/// Probes each root and requires that all of them sit on FSes with dedup
+/// and the same block size.
 pub fn probe_all(roots: &[PathBuf]) -> anyhow::Result<Capabilities> {
     let mut acc: Option<Capabilities> = None;
     for root in roots {

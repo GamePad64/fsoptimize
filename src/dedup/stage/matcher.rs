@@ -5,23 +5,23 @@ use crate::core::fs::cursor::{BackwardCursor, ForwardCursor};
 use crate::core::fs::{FsBackend, read_exact_at};
 use crate::dedup::types::{Location, Match};
 
-/// Размер порции при побайтовом сравнении. Читать по одному байту было бы
-/// катастрофически медленно, читать всё целиком — расточительно по памяти.
+/// Portion size for the byte-by-byte comparison. Reading one byte at a time
+/// would be catastrophically slow; reading everything at once wastes memory.
 const CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct MatchParams {
     pub block_size: u32,
-    /// Совпадения короче отбрасываются: выигрыш не окупает фрагментацию.
+    /// Shorter matches are dropped: the gain does not pay for the fragmentation.
     pub min_match: u64,
 }
 
-/// Длина общего префикса двух срезов равной длины.
+/// Length of the common prefix of two equal-length slices.
 ///
-/// Ядро — широкое (32 байта за итерацию). `multiversion` компилирует функции
-/// в двух версиях и выбирает подходящую в рантайме: на AVX2-машинах `u8x32`
-/// ложится на один 256-битный `vpcmpeqb`, на остальных — на два 128-битных
-/// сравнения; в любом случае бинарник остаётся переносимым.
+/// The kernel is wide (32 bytes per iteration). `multiversion` compiles the
+/// function in two versions and picks one at runtime: on AVX2 machines
+/// `u8x32` fits into a single 256-bit `vpcmpeqb`, elsewhere into two
+/// 128-bit compares; either way the binary stays portable.
 #[multiversion::multiversion(targets("x86_64+avx+avx2", "aarch64+neon"))]
 pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
@@ -31,10 +31,10 @@ pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
         let y = wide::u8x32::from_array(b[i..i + 32].try_into().unwrap());
         let mask = x.simd_eq(y).to_bitmask();
         if mask != 0xFFFF_FFFF {
-            // Бит N маски соответствует байту N окна: длина совпадающего
-            // префикса внутри окна — число единичных битов подряд от
-            // младшего, т.е. trailing_ones (первый нулевой бит — первое
-            // расхождение).
+            // Bit N of the mask corresponds to byte N of the window: the
+            // matching prefix length within the window is the number of
+            // consecutive set bits from the least significant, i.e.
+            // trailing_ones (the first clear bit is the first mismatch).
             return i + mask.trailing_ones() as usize;
         }
         i += 32;
@@ -45,7 +45,7 @@ pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     i
 }
 
-/// Длина общего суффикса двух срезов равной длины.
+/// Length of the common suffix of two equal-length slices.
 #[multiversion::multiversion(targets("x86_64+avx+avx2", "aarch64+neon"))]
 pub fn common_suffix(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
@@ -56,9 +56,10 @@ pub fn common_suffix(a: &[u8], b: &[u8]) -> usize {
         let y = wide::u8x32::from_array(b[s..s + 32].try_into().unwrap());
         let mask = x.simd_eq(y).to_bitmask();
         if mask != 0xFFFF_FFFF {
-            // Окно читается с конца среза, поэтому байт N окна — это
-            // байт (N-31) от конца: длина общего суффикса — число
-            // единичных битов перед первым нулевым, т.е. leading_ones.
+            // The window is read from the end of the slice, so byte N of the
+            // window is byte (N-31) from the end: the common suffix length
+            // is the number of set bits before the first clear one, i.e.
+            // leading_ones.
             return i + mask.leading_ones() as usize;
         }
         i += 32;
@@ -69,17 +70,17 @@ pub fn common_suffix(a: &[u8], b: &[u8]) -> usize {
     i
 }
 
-/// Расширяет совпадение якорных блоков до максимального совпадающего региона.
+/// Extends a match of anchor blocks to the maximal matching region.
 ///
-/// Возвращает `None`, если якорные блоки на самом деле различаются (хеш
-/// совпал случайно) или если итоговый регион короче `min_match`.
+/// Returns `None` if the anchor blocks actually differ (the hash collided)
+/// or if the resulting region is shorter than `min_match`.
 ///
-/// `stop` проверяется на каждой итерации обоих циклов расширения: на паре
-/// многогигабайтных дублей один якорь может дать совпадение на весь файл, и
-/// без этой проверки прерывание ждало бы, пока расширение не упрётся в
-/// границу файла. Остановка на `stop` — не ошибка: расширение просто
-/// прекращается там, где было, и возвращает то, что уже нашло (или `None`,
-/// если это меньше `min_match`), а не сигнализирует сбой.
+/// `stop` is checked on every iteration of both extension loops: on a pair
+/// of multi-gigabyte duplicates one anchor can yield a whole-file match, and
+/// without this check an interrupt would wait until the extension ran into
+/// a file boundary. Stopping on `stop` is not an error: the extension just
+/// halts where it was and returns what it already found (or `None` if that
+/// is less than `min_match`) rather than signaling a failure.
 #[allow(clippy::too_many_arguments)]
 pub fn extend_match<B: FsBackend>(
     backend: &B,
@@ -97,9 +98,9 @@ pub fn extend_match<B: FsBackend>(
         return Ok(None);
     }
 
-    // Шаг 1: убеждаемся, что якорные блоки действительно одинаковы.
-    // Совпадение хешей этого не гарантирует, а вся дальнейшая арифметика
-    // опирается на равенство.
+    // Step 1: make sure the anchor blocks are really identical. Matching
+    // hashes do not guarantee that, and all the arithmetic below relies on
+    // equality.
     let mut ba = vec![0u8; bs as usize];
     let mut bb = vec![0u8; bs as usize];
     read_exact_at(backend, src_h, &mut ba, src.offset)?;
@@ -108,17 +109,18 @@ pub fn extend_match<B: FsBackend>(
         return Ok(None);
     }
 
-    // Правое и левое расширения идут в разные стороны — каждой стороне
-    // свой направленный курсор: форвардный движется вперёд окнами и
-    // prefetch'ит следующее, бэквардный — окнами назад. Прямые pread в
-    // циклах заменились одним syscall'ом на окно 512 KiB.
+    // The right and left extensions go in opposite directions — each side
+    // gets its own directional cursor: the forward one moves ahead in
+    // windows and prefetches the next, the backward one moves back in
+    // windows. Direct preads in the loops became one syscall per 512 KiB
+    // window.
     let mut fwd_src = ForwardCursor::new(backend, src_h);
     let mut fwd_dst = ForwardCursor::new(backend, dst_h);
     let mut bwd_src = BackwardCursor::new(backend, src_h);
     let mut bwd_dst = BackwardCursor::new(backend, dst_h);
 
-    // Шаг 2: вправо, до первого расхождения, до EOF любого из файлов или до
-    // сигнала остановки.
+    // Step 2: to the right, until the first mismatch, the EOF of either
+    // file, or the stop signal.
     let mut right = 0u64;
     loop {
         if stop.load(Relaxed) {
@@ -142,8 +144,8 @@ pub fn extend_match<B: FsBackend>(
         }
     }
 
-    // Шаг 3: влево, до первого расхождения, до начала любого из файлов или
-    // до сигнала остановки.
+    // Step 3: to the left, until the first mismatch, the start of either
+    // file, or the stop signal.
     let mut left = 0u64;
     loop {
         if stop.load(Relaxed) {
@@ -169,8 +171,8 @@ pub fn extend_match<B: FsBackend>(
     let start_dst = dst.offset - left;
     let mut len = left + bs + right;
 
-    // Внутри одного файла диапазоны не имеют права пересекаться: ядро
-    // отвергнет такой FIDEDUPERANGE с EINVAL. Подрезаем до стыка.
+    // Within one file the ranges must not overlap: the kernel would reject
+    // such a FIDEDUPERANGE with EINVAL. Trim to the junction.
     if src.file.id == dst.file.id {
         let lo = start_src.min(start_dst);
         let hi = start_src.max(start_dst);
@@ -179,9 +181,9 @@ pub fn extend_match<B: FsBackend>(
         }
     }
 
-    // Клэмп внутри одного файла может выродить регион в нулевую длину
-    // (якори совпадают): инвариант "не отдаём пустой Match" должен
-    // держаться сам по себе, а не только потому, что `min_match` больше 0.
+    // The clamp within one file can degrade the region to zero length (the
+    // anchors match): the "never return an empty Match" invariant must hold
+    // on its own, not just because `min_match` is greater than 0.
     if len == 0 {
         return Ok(None);
     }
@@ -283,7 +285,7 @@ mod tests {
     fn identical_files_match_entirely() {
         let data = pattern(1, 16 * BS as usize);
         let e = env(data.clone(), data.clone());
-        let m = run(&e, 8 * BS as u64, 8 * BS as u64, BS as u64).expect("совпадение");
+        let m = run(&e, 8 * BS as u64, 8 * BS as u64, BS as u64).expect("match");
         assert_eq!(m.src.offset, 0);
         assert_eq!(m.dst.offset, 0);
         assert_eq!(m.len, data.len() as u64);
@@ -293,19 +295,19 @@ mod tests {
     fn extension_stops_at_differing_bytes() {
         let mut da = pattern(1, 16 * BS as usize);
         let mut db = da.clone();
-        // Портим байт до якоря и байт после.
+        // Corrupt a byte before the anchor and one after.
         da[3 * BS as usize] ^= 0xFF;
         db[13 * BS as usize] ^= 0xFF;
         let e = env(da, db);
-        let m = run(&e, 8 * BS as u64, 8 * BS as u64, BS as u64).expect("совпадение");
+        let m = run(&e, 8 * BS as u64, 8 * BS as u64, BS as u64).expect("match");
         assert_eq!(m.src.offset, 3 * BS as u64 + 1);
         assert_eq!(m.src.offset + m.len, 13 * BS as u64);
     }
 
     #[test]
     fn hash_collision_is_caught_by_byte_comparison() {
-        // Якорные блоки различаются — расширение обязано вернуть None,
-        // не полагаясь на то, что хеши совпали.
+        // The anchor blocks differ — the extension must return None, not
+        // rely on the hashes having matched.
         let da = pattern(1, 4 * BS as usize);
         let db = pattern(2, 4 * BS as usize);
         let e = env(da, db);
@@ -316,7 +318,7 @@ mod tests {
     fn match_shorter_than_min_match_is_rejected() {
         let mut da = pattern(1, 8 * BS as usize);
         let db = da.clone();
-        // Оставляем совпадающими ровно два блока вокруг якоря.
+        // Leave exactly two blocks around the anchor matching.
         da[3 * BS as usize] ^= 0xFF;
         da[6 * BS as usize] ^= 0xFF;
         let e = env(da, db);
@@ -328,20 +330,20 @@ mod tests {
     fn anchor_at_file_start_extends_right_only() {
         let data = pattern(7, 4 * BS as usize);
         let e = env(data.clone(), data);
-        let m = run(&e, 0, 0, BS as u64).expect("совпадение");
+        let m = run(&e, 0, 0, BS as u64).expect("match");
         assert_eq!(m.src.offset, 0);
         assert_eq!(m.len, 4 * BS as u64);
     }
 
     #[test]
     fn extension_spans_multiple_chunks() {
-        // Файл больше 2*CHUNK: обе стороны расширения обязаны пройти через
-        // цикл больше одного раза, иначе продвижение курсора внутри цикла
-        // (`+ right` / `- left`) никогда не проверяется.
+        // The file is larger than 2*CHUNK: both sides of the extension must
+        // go through the loop more than once, otherwise cursor advancement
+        // inside the loop (`+ right` / `- left`) is never exercised.
         let data = pattern(1, 3 * CHUNK);
         let e = env(data.clone(), data.clone());
         let anchor = (data.len() / 2) as u64;
-        let m = run(&e, anchor, anchor, BS as u64).expect("совпадение");
+        let m = run(&e, anchor, anchor, BS as u64).expect("match");
         assert_eq!(m.src.offset, 0);
         assert_eq!(m.len, data.len() as u64);
     }
@@ -351,15 +353,15 @@ mod tests {
         let long = pattern(3, 16 * BS as usize);
         let short = long[..6 * BS as usize].to_vec();
         let e = env(long, short);
-        let m = run(&e, 2 * BS as u64, 2 * BS as u64, BS as u64).expect("совпадение");
+        let m = run(&e, 2 * BS as u64, 2 * BS as u64, BS as u64).expect("match");
         assert_eq!(m.src.offset, 0);
         assert_eq!(m.len, 6 * BS as u64);
     }
 
     #[test]
     fn ranges_within_one_file_never_overlap() {
-        // Один и тот же блок повторён 8 раз: наивное расширение выдало бы
-        // пересекающиеся диапазоны, которые ядро отвергнет с EINVAL.
+        // The same block repeated 8 times: naive extension would produce
+        // overlapping ranges, which the kernel rejects with EINVAL.
         let block = pattern(11, BS as usize);
         let data: Vec<u8> = std::iter::repeat_n(block, 8).flatten().collect();
 
@@ -388,23 +390,23 @@ mod tests {
             &AtomicBool::new(false),
         )
         .unwrap()
-        .expect("совпадение");
+        .expect("match");
 
         let (lo, hi) = if m.src.offset < m.dst.offset {
             (m.src.offset, m.dst.offset)
         } else {
             (m.dst.offset, m.src.offset)
         };
-        assert!(lo + m.len <= hi, "диапазоны пересекаются: {m:?}");
+        assert!(lo + m.len <= hi, "ranges overlap: {m:?}");
     }
 
     #[test]
     fn stop_flag_prevents_extension_beyond_the_anchor_block() {
-        // Без стопа расширение нашло бы весь файл целиком, ровно как в
-        // `identical_files_match_entirely` ниже. С флагом, взведённым
-        // заранее (эмулируя SIGINT, случившийся до расширения), оба цикла
-        // обязаны остановиться на первой же итерации — расширение не должно
-        // выйти за пределы уже провалидированного якорного блока.
+        // Without the stop the extension would find the whole file, exactly
+        // as in `identical_files_match_entirely` below. With the flag raised
+        // in advance (emulating a SIGINT that arrived before the extension),
+        // both loops must stop on the very first iteration — the extension
+        // must not go beyond the already-validated anchor block.
         let data = pattern(1, 16 * BS as usize);
         let e = env(data.clone(), data);
         let ha = e.be.open_ro(e.a.path.as_ref()).unwrap();
@@ -431,11 +433,11 @@ mod tests {
             &stop,
         )
         .unwrap()
-        .expect("якорный блок сам по себе всё ещё совпадает");
+        .expect("the anchor block on its own still matches");
 
         assert_eq!(
             m.len, BS as u64,
-            "расширение продолжилось несмотря на выставленный стоп"
+            "the extension continued despite the raised stop"
         );
     }
 }
@@ -459,9 +461,8 @@ mod props {
             tail_a in prop::collection::vec(any::<u8>(), 0..256),
             tail_b in prop::collection::vec(any::<u8>(), 0..256),
         ) {
-            // Выравниваем головы на границу блока, чтобы якорь оказался
-            // блочно-выровненным в обоих файлах — так же, как это делает
-            // стадия хеширования.
+            // Align the heads to a block boundary so the anchor is
+            // block-aligned in both files — just as the hashing stage does.
             let pad = |mut v: Vec<u8>| {
                 while !v.len().is_multiple_of(BS as usize) { v.push(0xAA); }
                 v
@@ -490,12 +491,12 @@ mod props {
                 &AtomicBool::new(false),
             ).unwrap();
 
-            let m = res.expect("общий блок длиннее BS, совпадение обязано найтись");
+            let m = res.expect("the common block is longer than BS, a match must be found");
             let (s, d, l) = (m.src.offset as usize, m.dst.offset as usize, m.len as usize);
 
-            // Найденный диапазон действительно совпадает...
+            // The found range really matches...
             prop_assert_eq!(&da[s..s + l], &db[d..d + l]);
-            // ...и не может быть расширен ни влево, ни вправо.
+            // ...and cannot be extended left or right.
             if s > 0 && d > 0 {
                 prop_assert_ne!(da[s - 1], db[d - 1]);
             }

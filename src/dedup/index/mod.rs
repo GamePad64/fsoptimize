@@ -6,15 +6,15 @@ pub mod sqlite;
 
 use crate::dedup::types::Location;
 
-/// Индекс якорей: хеш блока → место, где этот блок впервые встретился.
+/// Anchor index: chunk hash → the location where that chunk was first seen.
 ///
-/// Реализация обязана быть потокобезопасной и **никогда не перезаписывать**
-/// существующую запись: источником дедупа всегда становится блок, попавший
-/// в индекс первым. Именно это делает результат прогона детерминированным
-/// относительно порядка обхода, а не относительно планировщика потоков.
+/// Implementations must be thread-safe and **never overwrite** an existing
+/// entry: the source of a dedup is always the chunk that hit the index
+/// first. This is what makes a run's result deterministic relative to the
+/// traversal order, not to the thread scheduler.
 pub trait Index: Send + Sync {
-    /// Вставляет якорь. Если хеш уже известен, возвращает ранее сохранённую
-    /// локацию и оставляет индекс без изменений.
+    /// Inserts an anchor. If the hash is already known, returns the stored
+    /// location and leaves the index unchanged.
     fn insert_or_get(&self, hash: u64, loc: Location) -> Option<Location>;
 
     fn len(&self) -> usize;

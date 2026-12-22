@@ -7,7 +7,7 @@ use dashmap::mapref::entry::Entry;
 use crate::dedup::index::Index;
 use crate::dedup::types::Location;
 
-/// Индекс целиком в памяти. Дефолтная реализация для one-shot прогона.
+/// In-memory index. The default implementation for a one-shot run.
 pub struct MemoryIndex {
     map: DashMap<u64, Location>,
 }
@@ -83,7 +83,7 @@ mod tests {
         idx.insert_or_get(42, loc(1, 0));
         idx.insert_or_get(42, loc(2, 0));
         idx.insert_or_get(42, loc(3, 0));
-        // Источником всегда остаётся тот, кто попал первым.
+        // The source is always whoever hit the index first.
         let prev = idx.insert_or_get(42, loc(4, 0)).unwrap();
         assert_eq!(prev.file.id.ino, 1);
         assert_eq!(idx.len(), 1);
@@ -111,17 +111,13 @@ mod tests {
             .collect();
 
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        // Ровно один поток вставил запись, остальные семь увидели её же.
+        // Exactly one thread inserted the entry; the other seven saw it.
         assert_eq!(results.iter().filter(|r| r.is_none()).count(), 1);
         let winners: std::collections::HashSet<u64> = results
             .iter()
             .filter_map(|r| r.as_ref().map(|l| l.file.id.ino))
             .collect();
-        assert_eq!(
-            winners.len(),
-            1,
-            "все промахи должны указывать на одну запись"
-        );
+        assert_eq!(winners.len(), 1, "all misses must point to a single entry");
         assert_eq!(idx.len(), 1);
     }
 }

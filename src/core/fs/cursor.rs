@@ -1,27 +1,28 @@
-//! Буферизованные позиционные курсоры для стадий fsdedup.
+//! Buffered positional cursors for the fsdedup stages.
 //!
-//! Курсоры — не `Read`/`Seek`: позиция живёт внутри курсора, а чтение идёт
-//! через `pread` (путём [`FsBackend::read_at`]), поэтому сколько угодно
-//! курсоров на одном хэндле (и в разных потоках) не мешают друг другу —
-//! никакой разделяемой позиции дескриптора.
+//! Cursors are not `Read`/`Seek`: the position lives inside the cursor and
+//! reads go through `pread` (via [`FsBackend::read_at`]), so any number of
+//! cursors on one handle (and across threads) never interfere with each
+//! other — no shared descriptor position.
 //!
-//! Оба курсора направленные: [`ForwardCursor`] движется вперёд (hash-стадия,
-//! правое расширение совпадения), [`BackwardCursor`] — назад (левое
-//! расширение). На каждой дозаправке окна курсор заранее запрашивает у ядра
-//! следующее окно ([`FsBackend::advise_willneed`]) — prefetch совпадает с
-//! границами буфера и перекрывается со сравнением текущего окна.
+//! Both cursors are directional: [`ForwardCursor`] moves forward (hash
+//! stage, right extension of a match), [`BackwardCursor`] moves backward
+//! (left extension). On every window refill the cursor asks the kernel in
+//! advance for the next window ([`FsBackend::advise_willneed`]) — the
+//! prefetch matches the buffer bounds and overlaps with comparing the
+//! current window.
 
 use std::io;
 
 use super::FsBackend;
 
-/// Размер окна по умолчанию: 1 syscall на 512 KiB вместо 128 на 4-KiB
-/// блоках. Меньше — больше syscall'ов, больше — тесним page cache при
-/// большом числе параллельных воркеров.
+/// Default window size: 1 syscall per 512 KiB instead of 128 on 4-KiB
+/// blocks. Smaller — more syscalls; larger — page cache pressure with
+/// many parallel workers.
 pub const WINDOW: usize = 512 * 1024;
 
-/// Читает ровно `buf.len()` байт — используется только референсными
-/// тестами; рабочий путь возит данные курсорными окнами.
+/// Reads exactly `buf.len()` bytes — used only by reference tests; the
+/// working path moves data in cursor windows.
 #[cfg(test)]
 fn read_exact_at<B: FsBackend>(
     backend: &B,
@@ -40,25 +41,27 @@ fn read_exact_at<B: FsBackend>(
     Ok(())
 }
 
-/// Просит ядро заранее подгрузить диапазон. Advisory-подсказка: любой сбой
-/// (диапазон за EOF, старое ядро, неподдерживающий бэкенд) просто значит
-/// «предзагрузки не будет» — чтение всё равно работает.
+/// Asks the kernel to load the range ahead of time. An advisory hint: any
+/// failure (range past EOF, old kernel, unsupported backend) simply means
+/// "no prefetch" — reads work regardless.
 fn prefetch<B: FsBackend>(backend: &B, h: &B::Handle, offset: u64, len: u64) {
     let _ = backend.advise_willneed(h, offset, len);
 }
 
-/// Направленный вперёд буферизованный курсор: `read_exact_at(offset)` с
-/// `offset`, монотонно растущим от окна к окну.
+/// Forward buffered cursor: `read_exact_at(offset)` with `offset`
+/// monotonically growing from window to window.
 ///
-/// Прыжок далеко вперёд допустим: окно просто перезаправляется с новой
-/// позиции (буфер не «инвалидируется» — его никто не обещал сохранять).
+/// Jumping far ahead is fine: the window simply refills from the new
+/// position (the buffer is not "invalidated" — nobody promised to preserve
+/// it).
 pub struct ForwardCursor<'a, B: FsBackend> {
     backend: &'a B,
     h: &'a B::Handle,
     buf: Vec<u8>,
-    /// Файловое смещение buf[0].
+    /// File offset of buf[0].
     win_start: u64,
-    /// Сколько байт буфера реально прочитано (хвост файла может не влезть).
+    /// How many bytes of the buffer are actually read (the file tail may
+    /// not fill it).
     win_len: usize,
 }
 
@@ -73,9 +76,9 @@ impl<'a, B: FsBackend> ForwardCursor<'a, B> {
         }
     }
 
-    /// Читает ровно `buf.len()` байт с `offset`. Ожидается, что offset
-    /// попадает в текущее или следующее окно; любой offset корректен,
-    /// просто вне окна вызывает дозаправку.
+    /// Reads exactly `buf.len()` bytes at `offset`. The offset is expected
+    /// to land in the current or next window; any offset is valid — being
+    /// outside the window just triggers a refill.
     pub fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         let end = offset + buf.len() as u64;
         if !(offset >= self.win_start && end <= self.win_start + self.win_len as u64) {
@@ -88,14 +91,15 @@ impl<'a, B: FsBackend> ForwardCursor<'a, B> {
 
     fn refill(&mut self, offset: u64) -> io::Result<()> {
         self.win_start = offset;
-        // Prefetch следующего окна перекрывается с обработкой текущего.
+        // Prefetching the next window overlaps with processing this one.
         prefetch(
             self.backend,
             self.h,
             offset + self.buf.len() as u64,
             self.buf.len() as u64,
         );
-        // Читаем сколько есть: у файла может не быть целого окна до EOF.
+        // Read what is available: the file may not have a full window left
+        // before EOF.
         let mut done = 0;
         loop {
             let n = self
@@ -117,14 +121,14 @@ impl<'a, B: FsBackend> ForwardCursor<'a, B> {
     }
 }
 
-/// Направленный назад буферизованный курсор: потребление идёт к началу
-/// файла, окно `[win_end - buf.len(), win_end)` движется в минус.
+/// Backward buffered cursor: consumption walks toward the start of the
+/// file, with the window `[win_end - buf.len(), win_end)` moving down.
 pub struct BackwardCursor<'a, B: FsBackend> {
     backend: &'a B,
     h: &'a B::Handle,
     buf: Vec<u8>,
-    /// Правая граница окна (exclusive), уже выровненная под фактическое
-    /// чтение.
+    /// Right window boundary (exclusive), already aligned to the actual
+    /// read.
     win_end: u64,
     win_len: usize,
 }
@@ -140,20 +144,21 @@ impl<'a, B: FsBackend> BackwardCursor<'a, B> {
         }
     }
 
-    /// Читает ровно `buf.len()` байт, заканчивающихся на `end` (exclusive),
-    /// т.е. диапазон `[end - buf.len(), end)`. Ожидается, что `end`
-    /// монотонно убывает; произвольный `end` тоже корректен — окно
-    /// перезаправится.
+    /// Reads exactly `buf.len()` bytes ending at `end` (exclusive), i.e.
+    /// the range `[end - buf.len(), end)`. The `end` is expected to
+    /// decrease monotonically; an arbitrary `end` is also valid — the
+    /// window refills.
     pub fn read_exact_before(&mut self, buf: &mut [u8], end: u64) -> io::Result<()> {
-        // Hit — только если весь диапазон [end - buf.len(), end) лежит в
-        // окне; частичное попадание нижней границы = перезаправка (matcher
-        // читает вниз, и окно, заправленное «встык», могло не дотянуться).
+        // A hit requires the whole range [end - buf.len(), end) to lie
+        // inside the window; a partial hit of the lower boundary means a
+        // refill (the matcher reads downward, and a window filled flush
+        // might not reach that far).
         let win_start = self.win_end - self.win_len as u64;
         if !(end <= self.win_end && end - buf.len() as u64 >= win_start) {
             self.refill(end)?;
         }
-        // buf — последние buf.len() байт перед end; внутри окна они
-        // начинаются на buf.len() левее позиции end.
+        // buf holds the last buf.len() bytes before end; inside the window
+        // they start buf.len() bytes left of the end position.
         let start_in_win = self.win_len - (self.win_end - end) as usize - buf.len();
         buf.copy_from_slice(&self.buf[start_in_win..start_in_win + buf.len()]);
         Ok(())
@@ -161,10 +166,11 @@ impl<'a, B: FsBackend> BackwardCursor<'a, B> {
 
     fn refill(&mut self, end: u64) -> io::Result<()> {
         self.win_end = end;
-        // Prefetch следующего (нижнего) окна.
+        // Prefetch the next (lower) window.
         let low = end.saturating_sub(2 * self.buf.len() as u64);
         prefetch(self.backend, self.h, low, self.buf.len() as u64);
-        // Окно [start, end); у начала файла окно меньше полного буфера.
+        // Window [start, end); near the start of the file it is smaller
+        // than the full buffer.
         let start = end.saturating_sub(self.buf.len() as u64);
         let win = (end - start) as usize;
         let mut done = 0;
@@ -213,7 +219,7 @@ mod tests {
         let h = be.open_ro(Path::new("/data")).unwrap();
         let mut cur = ForwardCursor::new(&be, &h);
         let mut got = [0u8; 4096];
-        // Последовательный проход и прыжок: оба должны дать байты файла.
+        // A sequential walk and a jump: both must yield the file's bytes.
         cur.read_exact_at(&mut got, 4096).unwrap();
         assert_eq!(&got[..4], &[0, 1, 2, 3]); // (4096..4100) % 256 == 0..4
         cur.read_exact_at(&mut got, 8192).unwrap();
@@ -230,14 +236,15 @@ mod tests {
         let be = backend();
         let h = be.open_ro(Path::new("/data")).unwrap();
         let mut cur = ForwardCursor::new(&be, &h);
-        // Файл всего 100_000 байт: окно целиком прочитать нельзя — проверяем
-        // пересечение границы окна двумя чтениями внутри него.
+        // The file is only 100_000 bytes: the window cannot be read in
+        // full — we check window-boundary crossing with two reads inside
+        // it.
         let mut got = [0u8; 4096];
         cur.read_exact_at(&mut got, 0).unwrap();
         assert_eq!(&got[..4], &[0, 1, 2, 3]);
         cur.read_exact_at(&mut got, 4096).unwrap();
         assert_eq!(&got[..4], &[0, 1, 2, 3]); // 4096 % 256 == 0
-        // Вплотную к EOF: последнее чтение упирается в конец файла.
+        // Right up against EOF: the last read hits the end of the file.
         let mut tail = [0u8; 128];
         cur.read_exact_at(&mut tail, 99_872).unwrap();
         assert_eq!(tail[127], ((99_999u64) % 256) as u8);
@@ -255,7 +262,7 @@ mod tests {
         let end2 = end - 4096;
         cur.read_exact_before(&mut got, end2).unwrap();
         assert_eq!(got[4095], ((end2 - 1) % 256) as u8);
-        // Прыжок назад: байты обязаны совпасть с прямым чтением.
+        // Jump backward: the bytes must match a direct read.
         let end3 = 40_000u64;
         cur.read_exact_before(&mut got, end3).unwrap();
         let mut want = vec![0u8; 4096];

@@ -79,9 +79,9 @@ impl FsBackend for LinuxBackend {
     fn advise_willneed(&self, h: &File, offset: u64, len: u64) -> io::Result<()> {
         use rustix::fd::AsFd;
         use std::num::NonZeroU64;
-        // Подсказка advisory по определению: сбой (например, диапазон за
-        // EOF) не должен рвать рабочий проход — отдаём выше как обычный
-        // io::Error, курсоры его глотают.
+        // The hint is advisory by definition: a failure (e.g. the range is
+        // past EOF) must not break the working pass — we hand the
+        // io::Error up as-is and the cursors swallow it.
         let len = NonZeroU64::new(len);
         rustix::fs::fadvise(h.as_fd(), offset, len, rustix::fs::Advice::WillNeed)
             .map_err(io::Error::from)

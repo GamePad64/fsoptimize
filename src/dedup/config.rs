@@ -51,12 +51,12 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// Маска контентного фильтра якорей. Требует, чтобы `anchor_rate` была степенью двойки.
+    /// Mask of the anchor content filter. Requires `anchor_rate` to be a power of two.
     pub fn anchor_mask(&self) -> u64 {
         (self.anchor_rate as u64).saturating_sub(1)
     }
 
-    /// Блок попадает в индекс, если его хеш проходит фильтр.
+    /// A chunk enters the index if its hash passes the filter.
     pub fn is_anchor(&self, hash: u64) -> bool {
         hash & self.anchor_mask() == 0
     }
@@ -81,7 +81,7 @@ impl Config {
         )
     }
 
-    /// Проверки, не требующие доступа к файловой системе.
+    /// Checks that do not require filesystem access.
     pub fn validate(&self) -> Result<(), ConfigError> {
         // Mode errors come first: a dedupe-only run without a hashfile must
         // report that, not "no paths given" — its roots legitimately start
@@ -110,7 +110,7 @@ impl Config {
         Ok(())
     }
 
-    /// Проверка, выполнимая только после пробы возможностей ФС.
+    /// Check that only makes sense after probing FS capabilities.
     pub fn validate_against_fs(&self, fs_block_size: u32) -> Result<(), ConfigError> {
         if fs_block_size == 0 || !self.block_size.is_multiple_of(fs_block_size) {
             return Err(ConfigError::BlockSizeNotMultipleOfFsBlock {

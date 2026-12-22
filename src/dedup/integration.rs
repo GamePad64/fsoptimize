@@ -30,8 +30,8 @@ fn test_root() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Возвращает `None`, если ФС не поддерживает дедуп: тогда сценарий
-/// пропускается, а не падает.
+/// Returns `None` if the FS does not support dedup: the scenario is then
+/// skipped rather than failed.
 fn caps_or_skip(dir: &Path) -> Option<Capabilities> {
     match probe(dir) {
         Ok(c) if c.dedup => Some(c),
@@ -52,42 +52,42 @@ fn payload(seed: u8, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Как `payload`, но без короткого периода.
+/// Like `payload`, but without a short period.
 ///
-/// `payload` намеренно периодична с периодом 251 байт (см. пояснение про
-/// 7.0 МиБ в `tests/cli.rs`). `block_size = 4096` и `gcd(4096, 251) == 1`
-/// значит, что в области крупнее ~1 МиБ (`251 * 4096` байт) блоки на
-/// РАЗНЫХ смещениях внутри ОДНОГО файла начинают буквально совпадать
-/// побайтно — не подстроенно, а взаправду. Используется вместо `payload`
-/// везде, где сценарию нужна гарантия про МЕЖФАЙЛОВОЕ/направленное
-/// совпадение, а внутрифайловые повторы способны эту гарантию исказить:
-/// - `duplicate_shifted_by_a_partial_block_is_not_found` — нужен нулевой
-///   счёт случайных совпадений;
-/// - `partial_overlap_is_deduplicated_only_where_it_matches` — верхняя
-///   граница экономии (`saved <= common.len()`) верна, только если в самом
-///   `common` нет внутренних повторов;
-/// - `duplicate_shifted_by_whole_blocks_is_found` — без этого `a.bin` САМ
-///   ПО СЕБЕ, без единого `b.bin` в каталоге, уже давал
-///   `bytes_saved = 3 166 208` за счёт собственной периодичности — тест
-///   «сдвиг найден» проходил вне зависимости от того, работает ли вообще
-///   обнаружение межфайлового сдвига (проверено: убрать запись `b.bin` и
-///   прогнать сценарий в одиночку).
+/// `payload` is deliberately periodic with a period of 251 bytes (see the
+/// note about 7.0 MiB in `tests/cli.rs`). With `block_size = 4096` and
+/// `gcd(4096, 251) == 1`, in any area larger than ~1 MiB (`251 * 4096`
+/// bytes) blocks at DIFFERENT offsets within ONE file start literally
+/// matching byte for byte — not by design, but for real. Used instead of
+/// `payload` everywhere a scenario needs a guarantee about
+/// CROSS-FILE/shifted matches that in-file repeats could distort:
+/// - `duplicate_shifted_by_a_partial_block_is_not_found` needs a zero
+///   count of accidental matches;
+/// - `partial_overlap_is_deduplicated_only_where_it_matches` — the upper
+///   savings bound (`saved <= common.len()`) holds only if `common`
+///   itself has no internal repeats;
+/// - `duplicate_shifted_by_whole_blocks_is_found` — without this, `a.bin`
+///   ON ITS OWN, with no `b.bin` in the directory at all, already yielded
+///   `bytes_saved = 3 166 208` from its own periodicity — the "shift
+///   found" test passed regardless of whether cross-file shift detection
+///   worked at all (verified: drop the `b.bin` entry and run the scenario
+///   alone).
 ///
-/// В `partial_overlap_is_deduplicated_only_where_it_matches` хвосты
-/// (`payload(50, …)` / `payload(90, …)`, по 1 МиБ = 256 блоков) намеренно
-/// остались на `payload`: разные seed сдвигают все байты на константу по
-/// модулю 256, так что хвосты никогда не совпадают ни друг с другом, ни со
-/// случайным `common`. Но 256 блоков > периода в 251 блок, так что у
-/// каждого хвоста ЕСТЬ собственные внутренние повторы — они безвредны
-/// только потому, что максимально возможное такое совпадение (сдвиг ровно
-/// на период, 251 блок) укладывается в оставшийся хвост лишь на 5 блоков =
-/// 20 480 байт, что структурно меньше `min_match = 65536` и отбрасывается
-/// matcher'ом. Если `min_match` понизят или хвосты вырастут больше чем на
-/// период, это условие нужно будет пересмотреть.
+/// In `partial_overlap_is_deduplicated_only_where_it_matches` the tails
+/// (`payload(50, …)` / `payload(90, …)`, 1 MiB = 256 blocks each) are
+/// deliberately left on `payload`: different seeds shift all bytes by a
+/// constant mod 256, so the tails never match each other or the random
+/// `common`. But 256 blocks > the 251-block period, so each tail DOES have
+/// internal repeats of its own — they are harmless only because the
+/// largest such possible match (a shift of exactly one period, 251
+/// blocks) fits into the remaining tail by only 5 blocks =
+/// 20 480 bytes, which is structurally below `min_match = 65536` and is
+/// discarded by the matcher. If `min_match` is lowered or the tails grow
+/// by more than a period, this condition will need revisiting.
 ///
-/// Xorshift64 с 64-битным состоянием даёт период, на много порядков
-/// превышающий любой файл в этом наборе тестов, так что случайных
-/// повторов внутри одного прогона не возникает.
+/// Xorshift64 with a 64-bit state has a period many orders of magnitude
+/// larger than any file in this test set, so no accidental repeats occur
+/// within a single run.
 fn unique_payload(seed: u8, len: usize) -> Vec<u8> {
     let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ (seed as u64);
     (0..len)
@@ -108,7 +108,7 @@ fn write(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
     p
 }
 
-/// Снимок содержимого всех файлов каталога — для проверки главного инварианта.
+/// Snapshot of every file's content in the directory — for checking the main invariant.
 fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     for e in walkdir::WalkDir::new(dir)
@@ -211,10 +211,10 @@ fn two_identical_files_are_deduplicated_without_data_loss() {
 
     let stats = run(dir.path(), &cfg(dir.path(), false, 65536), &caps);
 
-    assert_eq!(snapshot(dir.path()), before, "содержимое изменилось");
-    assert!(stats.bytes_saved.load(Relaxed) > 0, "ничего не сэкономлено");
+    assert_eq!(snapshot(dir.path()), before, "contents changed");
+    assert!(stats.bytes_saved.load(Relaxed) > 0, "nothing was saved");
 
-    // Физически файлы должны сойтись.
+    // Physically, the files must converge.
     let be = LinuxBackend;
     let ea = be
         .extents(&be.open_ro(&dir.path().join("a.bin")).unwrap())
@@ -248,10 +248,10 @@ fn partial_overlap_is_deduplicated_only_where_it_matches() {
 
     assert_eq!(snapshot(dir.path()), before);
     let saved = stats.bytes_saved.load(Relaxed);
-    assert!(saved > 0, "общая часть не найдена");
+    assert!(saved > 0, "the shared part was not found");
     assert!(
         saved <= common.len() as u64,
-        "сэкономлено {saved} при общей части {} — расширение ушло за пределы совпадения",
+        "saved {saved} with a shared part of {} — expansion went beyond the match",
         common.len()
     );
 }
@@ -269,7 +269,7 @@ fn duplicate_shifted_by_whole_blocks_is_found() {
     // (verified: 3,166,208 bytes "saved" from `a.bin` in isolation). See
     // the comment on `unique_payload`.
     let common = unique_payload(3, 4 << 20);
-    let mut b = payload(77, 8 * 4096); // сдвиг на 8 полных блоков
+    let mut b = payload(77, 8 * 4096); // shift by 8 whole blocks
     b.extend_from_slice(&common);
     write(dir.path(), "a.bin", &common);
     write(dir.path(), "b.bin", &b);
@@ -278,16 +278,13 @@ fn duplicate_shifted_by_whole_blocks_is_found() {
     let stats = run(dir.path(), &cfg(dir.path(), false, 65536), &caps);
 
     assert_eq!(snapshot(dir.path()), before);
-    assert!(
-        stats.bytes_saved.load(Relaxed) > 0,
-        "блочный сдвиг не найден"
-    );
+    assert!(stats.bytes_saved.load(Relaxed) > 0, "block shift not found");
 }
 
 #[test]
 fn duplicate_shifted_by_a_partial_block_is_not_found() {
-    // Осознанное ограничение схемы с якорями на фиксированных границах.
-    // Тест фиксирует его, чтобы изменение поведения было замечено.
+    // A deliberate limitation of the fixed-boundary anchor scheme. The
+    // test pins it so any behavior change gets noticed.
     let dir = tempfile::tempdir_in(test_root()).unwrap();
     let Some(caps) = caps_or_skip(dir.path()) else {
         return;
@@ -297,7 +294,7 @@ fn duplicate_shifted_by_a_partial_block_is_not_found() {
     // hard guarantee of zero accidental matches, which `payload`'s 251-byte
     // period cannot give at this size (see the comment on `unique_payload`).
     let common = unique_payload(4, 4 << 20);
-    let mut b = payload(77, 100); // сдвиг на 100 байт
+    let mut b = payload(77, 100); // shift by 100 bytes
     b.extend_from_slice(&common);
     write(dir.path(), "a.bin", &common);
     write(dir.path(), "b.bin", &b);
@@ -309,7 +306,7 @@ fn duplicate_shifted_by_a_partial_block_is_not_found() {
     assert_eq!(
         stats.bytes_saved.load(Relaxed),
         0,
-        "невыровненный сдвиг найден — значит появился CDC, обнови документацию"
+        "unaligned shift found — CDC must have appeared, update the docs"
     );
 }
 
@@ -348,7 +345,7 @@ fn second_run_is_a_no_op() {
     assert_eq!(
         second.bytes_saved.load(Relaxed),
         0,
-        "повторный прогон снова дедуплицировал — guard по физадресам не работает"
+        "the second run deduplicated again — the physical-address guard is not working"
     );
     assert!(second.already_shared.load(Relaxed) > 0);
 }
@@ -374,7 +371,7 @@ fn sparse_files_survive_intact() {
     let before = snapshot(dir.path());
 
     run(dir.path(), &cfg(dir.path(), false, 65536), &caps);
-    assert_eq!(snapshot(dir.path()), before, "sparse-файл повреждён");
+    assert_eq!(snapshot(dir.path()), before, "sparse file corrupted");
 }
 
 #[test]
@@ -384,7 +381,7 @@ fn files_below_min_match_are_left_alone() {
         return;
     };
 
-    let data = payload(7, 8192); // меньше min_match = 64K
+    let data = payload(7, 8192); // below min_match = 64K
     write(dir.path(), "a.bin", &data);
     write(dir.path(), "b.bin", &data);
     let before = snapshot(dir.path());
@@ -411,11 +408,11 @@ fn read_only_file_is_skipped_without_failing_the_run() {
     std::fs::set_permissions(&b, perms).unwrap();
 
     let before = snapshot(dir.path());
-    // Прогон обязан завершиться штатно, а не паникой.
+    // The run must complete normally, not panic.
     run(dir.path(), &cfg(dir.path(), false, 65536), &caps);
     assert_eq!(snapshot(dir.path()), before);
 
-    // Возвращаем права, иначе tempdir не удалится.
+    // Restore permissions, or the tempdir will not be deletable.
     let mut perms = std::fs::metadata(&b).unwrap().permissions();
     perms.set_mode(0o644);
     std::fs::set_permissions(&b, perms).unwrap();
@@ -472,7 +469,7 @@ fn dry_run_prediction_matches_the_real_run() {
     };
 
     let dry = run(dir.path(), &dry_cfg, &caps);
-    assert_eq!(snapshot(dir.path()), before, "сухой прогон изменил файлы");
+    assert_eq!(snapshot(dir.path()), before, "the dry run changed files");
 
     for (name, extents_before) in &extents_before {
         let extents_after = extents_of(name);
@@ -482,7 +479,7 @@ fn dry_run_prediction_matches_the_real_run() {
         // happens to match.
         assert_eq!(
             &extents_after, extents_before,
-            "экстенты {name} изменились при --dry-run — флаг не соблюдён, дошло до реального дедупа"
+            "extents of {name} changed under --dry-run — flag not honored, real dedup happened"
         );
     }
 
@@ -491,7 +488,7 @@ fn dry_run_prediction_matches_the_real_run() {
     assert_eq!(
         dry.bytes_saved.load(Relaxed),
         wet.bytes_saved.load(Relaxed),
-        "предсказание --dry-run разошлось с фактом"
+        "the --dry-run prediction diverged from the actual run"
     );
 }
 
@@ -508,7 +505,7 @@ fn duplicates_inside_a_single_file_are_handled() {
     write(dir.path(), "self.bin", &data);
     let before = snapshot(dir.path());
 
-    // Главное — не EINVAL от пересекающихся диапазонов и целые данные.
+    // The main thing: no EINVAL from overlapping ranges, and intact data.
     run(dir.path(), &cfg(dir.path(), false, 65536), &caps);
     assert_eq!(snapshot(dir.path()), before);
 }

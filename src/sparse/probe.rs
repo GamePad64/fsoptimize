@@ -138,7 +138,6 @@ fn probe_once(dir: &Path) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::io;
     use std::path::{Path, PathBuf};
 
@@ -150,8 +149,7 @@ mod tests {
             .unwrap_or_else(|_| PathBuf::from("."))
     }
 
-    /// Probe invocations made through `counting_probe` in this process.
-
+    // Probe invocations made through `counting_probe` in this process.
     thread_local! {
         /// Per-thread probe counter: tests run in parallel threads, and a
         /// process-wide static is racy across sibling tests (each test

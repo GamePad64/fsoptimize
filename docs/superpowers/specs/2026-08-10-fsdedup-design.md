@@ -1,109 +1,109 @@
-# fsdedup — дизайн
+# fsdedup — design
 
-**Дата:** 2026-08-10
-**Статус:** утверждён
+**Date:** 2026-08-10
+**Status:** approved
 
-## 1. Контекст и цель
+## 1. Context and goal
 
-[bees](https://github.com/Zygo/bees) — блочный дедупликатор для btrfs на C++: демон, который
-непрерывно обходит extent-дерево, хеширует 4К-блоки в lossy hash-таблицу фиксированного размера
-и расшаривает совпадения через `FIDEDUPERANGE`.
+[bees](https://github.com/Zygo/bees) is a block-level deduplicator for btrfs written in C++: a daemon that
+continuously scans the extent tree, hashes 4K blocks into a fixed-size lossy hash table,
+and shares matches via `FIDEDUPERANGE`.
 
-Мы пишем на Rust не совместимую замену, а **новый дизайн по мотивам bees**. Алгоритмическое ядро
-(хешируем блоки → ищем совпадения → расшариваем ядерным дедупом) берём у bees; структуры данных,
-формат состояния и CLI проектируем заново под Rust и современные крейты. Совместимость с
-`beeshome`/`beeshash.dat`/`beescrawl.dat` не обещаем.
+We are writing a Rust replacement that is not a drop-in port but a **new design inspired by bees**. We take the algorithmic core
+(hash blocks → look for matches → share via kernel dedup) from bees; the data structures,
+state format, and CLI are designed from scratch for Rust and modern crates. Compatibility with
+`beeshome`/`beeshash.dat`/`beescrawl.dat` is not promised.
 
-Критерии успеха: код проще и понятнее оригинала, ошибка в нём не может испортить данные
-пользователя, работает без root, и архитектура не запирает нас в btrfs.
+Success criteria: the code is simpler and clearer than the original, a bug in it cannot corrupt user
+data, it works without root, and the architecture does not lock us into btrfs.
 
-## 2. Целевые файловые системы
+## 2. Target filesystems
 
-Первая версия реализует единственную стратегию — обход по файлам, — которая одинаково работает
-на всех reflink-ФС. btrfs-специфичного кода нет вообще.
+The first version implements a single strategy — file-by-file traversal — which works identically
+on all reflink filesystems. There is no btrfs-specific code at all.
 
-| ФС | Обход | Обратный маппинг | Дедуп | Статус |
+| FS | Traversal | Reverse mapping | Dedup | Status |
 |---|---|---|---|---|
 | btrfs | walk + `FIEMAP` | — | `FIDEDUPERANGE` | v1 |
-| XFS (reflink) | walk + `FIEMAP` | — | `FIDEDUPERANGE` | позже |
-| bcachefs | walk + `FIEMAP` | — | `FIDEDUPERANGE` (проверяется пробой) | позже |
-| APFS | walk | — | только `clonefile(2)`, целыми файлами | позже, деградировавший бэкенд |
+| XFS (reflink) | walk + `FIEMAP` | — | `FIDEDUPERANGE` | later |
+| bcachefs | walk + `FIEMAP` | — | `FIDEDUPERANGE` (verified by probe) | later |
+| APFS | walk | — | `clonefile(2)` only, whole files | later, degraded backend |
 
-Поддержку конкретной ФС определяем не по типу ФС, а **пробой возможностей в рантайме** (§7).
-Поэтому вопрос «принимает ли bcachefs `FIDEDUPERANGE`, а не только `FICLONERANGE`» не требует
-ответа на этапе дизайна: инструмент проверит сам. Это же покрывает старые ядра.
+Support for a specific filesystem is determined not by filesystem type but by a **runtime capability probe** (§7).
+So the question of "does bcachefs accept `FIDEDUPERANGE` rather than only `FICLONERANGE`" does not need
+an answer at design time: the tool will check by itself. This also covers older kernels.
 
-APFS принципиально отличается: операции дедупа диапазонов там нет, есть только `clonefile(2)` —
-создание CoW-копии целого файла. «Дедуп» на APFS возможен лишь как «убедиться, что файлы
-идентичны → заменить один клоном другого», и это другая семантика: не атомарно и только целыми
-файлами. Бэкенд для APFS будет честно объявлять урезанные возможности.
+APFS is fundamentally different: there is no range dedup there, only `clonefile(2)` —
+creating a CoW copy of an entire file. "Dedup" on APFS is only possible as "verify that files
+are identical → replace one with a clone of the other", and that is a different semantic: not atomic, and only
+whole files. The APFS backend will honestly declare its reduced capabilities.
 
-## 3. Принятые решения
+## 3. Decisions made
 
-| Решение | Выбор | Почему |
+| Decision | Choice | Why |
 |---|---|---|
-| Совместимость с bees | Нет | Свобода в структурах данных; совместимость ничего не даёт при смене языка |
-| Охват ФС | btrfs сейчас, трейт-шов под остальные | Обход по файлам всё равно нужен для XFS/bcachefs |
-| Режим работы | one-shot; демон позже | Проще тестировать и отлаживать; демон надстраивается над тем же ядром |
-| Стратегия обхода | Только walk по файлам | Не нужен root; тот же код работает на всех целевых ФС |
-| Индекс | Трейт `Index`, дефолт — in-memory | Быстрее персистентного; персистентный добавляется той же дверью |
-| Отбор блоков | Контентные якоря 1/32 | Полный индекс по 4К-блокам — ~13 ГБ и 268 млн lookup'ов на 1 ТБ |
-| Хеш | `xxh3_64` | Ядро само сверяет байты, криптостойкость не нужна; ~10 ГБ/с |
-| Конвейер | Вариант A (rayon по файлам) | Кратчайший путь к работающему инструменту |
-| Целевой конвейер | Вариант C (акторы) | Индекс без блокировок, backpressure; переезд подготовлен швами |
+| Compatibility with bees | No | Freedom in data structures; compatibility gains nothing in a language switch |
+| FS coverage | btrfs now, trait seam for the rest | File-by-file traversal is needed for XFS/bcachefs anyway |
+| Operating mode | one-shot; daemon later | Easier to test and debug; the daemon builds on the same core |
+| Traversal strategy | File walk only | No root needed; the same code works on all target filesystems |
+| Index | `Index` trait, default in-memory | Faster than a persistent one; a persistent one is added through the same door |
+| Block selection | Content anchors at 1/32 | A full index of 4K blocks is ~13 GB and 268 million lookups per 1 TB |
+| Hash | `xxh3_64` | The kernel verifies bytes itself, cryptographic strength is not needed; ~10 GB/s |
+| Pipeline | Option A (rayon over files) | Shortest path to a working tool |
+| Target pipeline | Option C (actors) | Lock-free index, backpressure; the move is prepared via seams |
 
-### 3.1. Почему контентные якоря
+### 3.1. Why content anchors
 
-Индексировать каждый 4К-блок нельзя: на 1 ТиБ данных это 268 млн записей.
+Indexing every 4K block is not feasible: at 1 TiB of data that is 268 million entries.
 
-| Схема | Записей на 1 ТБ | Индекс в памяти | Lookup'ов |
+| Scheme | Entries per 1 TB | In-memory index | Lookups |
 |---|---|---|---|
-| Все 4К-блоки | 268 млн | ~15 ГБ | 268 млн |
-| Якоря 1/8 | 33 млн | ~1.9 ГБ | 33 млн |
-| **Якоря 1/32 (дефолт)** | **8.4 млн** | **~470 МБ** | **8.4 млн** |
+| All 4K blocks | 268 million | ~15 GB | 268 million |
+| Anchors 1/8 | 33 million | ~1.9 GB | 33 million |
+| **Anchors 1/32 (default)** | **8.4 million** | **~470 MB** | **8.4 million** |
 
-Оценка памяти: запись индекса — это `Location` (40 байт: `FileId` 16 байт + `Arc<Path>` 16 байт +
-смещение 8 байт) плюс 8-байтный ключ-хеш плюс служебные накладные расходы шардированного `DashMap`,
-в котором эти записи живут (контрольные байты `hashbrown`, запас по коэффициенту загрузки), — около
-56 байт на запись в установившемся состоянии. Рост происходит по одному шарду за раз: `DashMap`
-делит таблицу примерно на `4 × ncpus` независимых hashbrown-шардов, поэтому пик на рехеше — небольшая
-надбавка сверх установившегося состояния, а не кратный рост. Индекс целиком в памяти, ничем не
-ограничен и растёт вместе с объёмом просканированных данных — верхней границы и вытеснения нет.
+Memory estimate: an index entry is a `Location` (40 bytes: `FileId` 16 bytes + `Arc<Path>` 16 bytes +
+an 8-byte offset) plus an 8-byte hash key plus the overhead of the sharded `DashMap`
+these entries live in (hashbrown control bytes, load-factor headroom) — about
+56 bytes per entry in steady state. Growth happens one shard at a time: `DashMap`
+splits the table into roughly `4 × ncpus` independent hashbrown shards, so the rehash peak is a small
+increment over steady state, not a multiple of it. The index is entirely in memory, unbounded,
+and grows with the volume of scanned data — there is no upper limit and no eviction.
 
-Блок становится якорем, если `hash & (anchor_rate - 1) == 0`. Фильтр применяется к **содержимому**
-блока, а не к его номеру, и это обязательное свойство: если бы мы брали «каждый 32-й блок по
-смещению», то идентичные блоки на разных позициях в разных файлах попадали бы в индекс
-несогласованно — блок №32 файла A и блок №5 файла B совпадают, но в индексе только первый, и
-совпадение теряется. Контентный фильтр это исключает: одинаковые блоки либо оба якоря, либо оба
-нет.
+A block becomes an anchor if `hash & (anchor_rate - 1) == 0`. The filter is applied to the **content**
+of a block, not its number, and this is a mandatory property: if we picked "every 32nd block by
+offset", identical blocks at different positions in different files would hit the index
+inconsistently — block #32 of file A and block #5 of file B match, but only the first is in the index,
+and the match is lost. The content filter prevents this: identical blocks are either both anchors or
+neither is.
 
-**Чего эта схема не даёт: устойчивости к сдвигу.** Блоки нарезаются по фиксированным смещениям,
-кратным `--block-size`, поэтому дубликат, сдвинутый на некратное число байт, не совпадёт ни одним
-блоком и не будет найден вообще. Сдвиго-инвариантность требует настоящего content-defined chunking
-с rolling hash (как в restic/borg); в первой версии его нет. Целевые сценарии — копии файлов,
-снапшоты, образы ВМ, бэкапы — дают выровненные дубли, поэтому ограничение приемлемо. CDC остаётся
-возможным развитием.
+**What this scheme does not give: shift resilience.** Blocks are cut at fixed offsets
+that are multiples of `--block-size`, so a duplicate shifted by a non-multiple number of bytes matches
+no block and is not found at all. Shift invariance requires real content-defined chunking
+with a rolling hash (as in restic/borg); the first version does not have it. The target scenarios — file copies,
+snapshots, VM images, backups — produce aligned duplicates, so the limitation is acceptable. CDC remains
+a possible future extension.
 
-Из вида фильтра следует ограничение: `--anchor-rate` обязан быть степенью двойки. Значение, не
-являющееся степенью двойки, отвергается при разборе аргументов. Аналогично `--block-size` обязан
-быть кратен размеру блока ФС из `Capabilities` — иначе выравнивание диапазонов для
-`FIDEDUPERANGE` становится невыразимым; проверка выполняется сразу после пробы возможностей.
+The filter design implies a constraint: `--anchor-rate` must be a power of two. A value that is
+not a power of two is rejected at argument parsing. Likewise, `--block-size` must be
+a multiple of the filesystem block size from `Capabilities` — otherwise, aligning ranges for
+`FIDEDUPERANGE` becomes inexpressible; the check runs right after the capability probe.
 
-Цена — теряем короткие дубли. Регион длиной N блоков ловится с вероятностью
-`1 - (1 - 1/rate)^N`: при 1/32 регион в 128 КиБ — ~64%, 512 КиБ — ~98%, 1 МиБ — ~99.97%. Для
-целевых сценариев (образы ВМ, бэкапы, снапшоты, дубли медиа) этого достаточно, а `--anchor-rate`
-остаётся одним понятным параметром вместо «сколько гигабайт RAM отдать под таблицу».
+The cost is losing short duplicates. A region of N blocks is caught with probability
+`1 - (1 - 1/rate)^N`: at 1/32, a 128 KiB region is ~64%, 512 KiB — ~98%, 1 MiB — ~99.97%. For
+target scenarios (VM images, backups, snapshots, duplicate media) that is enough, and `--anchor-rate`
+remains a single clear parameter instead of "how many gigabytes of RAM to give the table".
 
-### 3.2. Почему конвейер A сейчас и C потом
+### 3.2. Why pipeline A now and C later
 
-`ractor` и `kameo` — tokio-ориентированные, а наша нагрузка состоит из блокирующих сисколлов
-(`pread`, `ioctl`). При переходе к варианту C их нужно честно сравнить с обычными OS-потоками на
-`crossbeam-channel`: возможно, акторный фреймворк тут проиграет по простоте и по накладным
-расходам на `spawn_blocking`. Решение принимается при переходе, не сейчас.
+`ractor` and `kameo` are tokio-oriented, while our workload consists of blocking syscalls
+(`pread`, `ioctl`). When moving to option C, they should be honestly compared against plain OS threads on
+`crossbeam-channel`: an actor framework might lose here on both simplicity and
+`spawn_blocking` overhead. The decision is made at the transition, not now.
 
-## 4. Архитектура
+## 4. Architecture
 
-Один бинарник, one-shot:
+One binary, one-shot:
 
 ```
 fsdedup scan <path>... [--dry-run] [-j N]
@@ -111,35 +111,35 @@ fsdedup scan <path>... [--dry-run] [-j N]
                        [--exclude GLOB]... [--one-file-system] [--strict] [--verbose]
 ```
 
-Слои сверху вниз: `cli → pipeline → stages → {Index, FsBackend}`. Обе нижние сущности — трейты.
+Layers top-down: `cli → pipeline → stages → {Index, FsBackend}`. Both lower entities are traits.
 
 ```
 src/
-  main.rs        CLI (clap), сборка Config, запуск
-  config.rs      Config и значения по умолчанию
-  types.rs       типы-сообщения между стадиями
+  main.rs        CLI (clap), building Config, launch
+  config.rs      Config and defaults
+  types.rs       message types between stages
   index/
     mod.rs       trait Index
-    memory.rs    DashMap-реализация (дефолт)
+    memory.rs    DashMap implementation (default)
   fs/
     mod.rs       trait FsBackend + Capabilities + probe()
     linux.rs     FIEMAP + FIDEDUPERANGE
-    ffi.rs       сырые ioctl-структуры
+    ffi.rs       raw ioctl structures
   stage/
-    walk.rs      обход дерева и фильтрация
-    hash.rs      чтение экстентов → блоки → хеши → якоря
-    matcher.rs   расширение совпадения влево/вправо
-    dedup.rs     план и исполнение
-  pipeline.rs    вариант A: rayon-оркестрация
-  report.rs      статистика и вывод
+    walk.rs      tree traversal and filtering
+    hash.rs      reading extents → blocks → hashes → anchors
+    matcher.rs   extending the match left/right
+    dedup.rs     plan and execution
+  pipeline.rs    option A: rayon orchestration
+  report.rs      statistics and output
 ```
 
-**Главное правило структуры: стадии не знают про оркестрацию.** Каждая — функция вида «взять
-сообщение, вернуть сообщение», зависящая только от `types.rs` и трейтов. Вся параллельная
-механика живёт исключительно в `pipeline.rs`. Переезд на вариант C = переписать один файл;
-стадии не трогаются.
+**The main structural rule: stages know nothing about orchestration.** Each one is a function of the form "take a
+message, return a message", depending only on `types.rs` and the traits. All parallel
+machinery lives exclusively in `pipeline.rs`. Moving to option C = rewriting one file;
+the stages are untouched.
 
-## 5. Типы и трейты
+## 5. Types and traits
 
 ```rust
 struct FileId   { dev: u64, ino: u64 }
@@ -153,8 +153,8 @@ struct Capabilities { dedup: bool, fiemap: bool, block_size: u32 }
 enum DedupOutcome { Deduped(u64), Differs, Unsupported }
 
 trait Index: Send + Sync {
-    /// Вставляет якорь. Если хеш уже известен, возвращает ранее сохранённую
-    /// локацию и НЕ перезаписывает её.
+    /// Inserts an anchor. If the hash is already known, returns the previously stored
+    /// location and does NOT overwrite it.
     fn insert_or_get(&self, hash: u64, loc: Location) -> Option<Location>;
     fn len(&self) -> usize;
 }
@@ -168,177 +168,176 @@ trait FsBackend: Send + Sync {
 }
 ```
 
-`FileId` хранится отдельно от пути, потому что путь — ненадёжный идентификатор: между обходом и
-открытием файл могли переименовать или подменить. Открыв файл, сверяем `dev`/`ino` с тем, что
-видели при обходе, и пропускаем при расхождении.
+`FileId` is stored separately from the path because the path is an unreliable identifier: between traversal and
+opening, the file could have been renamed or swapped. After opening a file, we compare `dev`/`ino` with what
+we saw during traversal and skip it on mismatch.
 
-Дедуп между разными устройствами невозможен (`EXDEV`), поэтому `Index` создаётся **по одному на
+Dedup between different devices is impossible (`EXDEV`), so the `Index` is created **one per
 `dev`**.
 
-## 6. Поток данных
+## 6. Data flow
 
-1. **walk** — `ignore::WalkBuilder` в параллельном режиме (gitignore-логику выключаем, но
-   получаем готовую фильтрацию по glob). Отбрасываем всё, кроме regular-файлов; не идём по
-   симлинкам; при `--one-file-system` режем по `dev`; пропускаем файлы меньше `--min-match`.
+1. **walk** — `ignore::WalkBuilder` in parallel mode (we turn off gitignore logic but
+   get ready-made glob filtering). We drop everything except regular files; do not follow
+   symlinks; with `--one-file-system` we cut by `dev`; skip files smaller than `--min-match`.
 
-2. **hash** (rayon-воркер на файл) — открыть `O_RDONLY`, сверить `FileId`, `FIEMAP` → список
-   экстентов. Пропускаем дыры, `FIEMAP_EXTENT_UNWRITTEN` (prealloc) и `FIEMAP_EXTENT_DATA_INLINE`
-   (инлайн-данные btrfs дедупить нечего). Экстент читаем блоками по `--block-size` и считаем
-   `xxh3_64`. Сжатые экстенты обрабатываются прозрачно: дедуп работает с логическими диапазонами,
-   ядро само разбирается с компрессией.
+2. **hash** (one rayon worker per file) — open `O_RDONLY`, verify `FileId`, `FIEMAP` → list of
+   extents. We skip holes, `FIEMAP_EXTENT_UNWRITTEN` (prealloc) and `FIEMAP_EXTENT_DATA_INLINE`
+   (there is nothing to dedup in btrfs inline data). We read an extent in `--block-size` chunks and compute
+   `xxh3_64`. Compressed extents are handled transparently: dedup works with logical ranges,
+   and the kernel deals with compression itself.
 
-3. **anchor** — блок становится якорем при `hash & (anchor_rate - 1) == 0`.
+3. **anchor** — a block becomes an anchor when `hash & (anchor_rate - 1) == 0`.
 
-4. **index** — `insert_or_get(hash, loc)`. Вернулась чужая локация → кандидат. Правило ролей
-   фиксировано и не зависит от планировщика: **ранее сохранённая в индексе локация становится
-   источником (`src`), текущая — целью (`dst`)**. Индекс никогда не перезаписывает существующую
-   запись, поэтому источником для данного содержимого всегда остаётся тот блок, который встретился
-   первым. Случай, когда обе локации принадлежат одному файлу, допустим и обрабатывается наравне
-   с остальными.
+4. **index** — `insert_or_get(hash, loc)`. A foreign location came back → candidate. The role rule
+   is fixed and does not depend on the scheduler: **the location stored earlier in the index becomes
+   the source (`src`), the current one — the target (`dst`)**. The index never overwrites an existing
+   entry, so the source for a given content is always the block that was encountered
+   first. The case where both locations belong to the same file is allowed and handled on par
+   with the rest.
 
-5. **matcher** — читаем данные вокруг обеих локаций и расширяем совпадение влево и вправо до
-   реальных границ, упираясь в границы файлов. Короче `--min-match` — выбрасываем: мелкие дедупы
-   дают фрагментацию дороже сэкономленного места.
+5. **matcher** — we read data around both locations and extend the match left and right to
+   the real boundaries, stopping at file boundaries. Shorter than `--min-match` — drop it: small dedups
+   cause fragmentation more expensive than the space saved.
 
-6. **guard** — если физические адреса из `FIEMAP` совпадают на всём диапазоне, регион уже
-   расшарен, работа не нужна.
+6. **guard** — if the physical addresses from `FIEMAP` match across the whole range, the region is already
+   shared, no work needed.
 
-7. **dedup** — выравниваем начало и длину на границу блока ФС (хвост до EOF ядро принимает
-   невыровненным) и вызываем `FIDEDUPERANGE`, разбивая длинные диапазоны на куски: ядро
-   ограничивает объём одного вызова.
+7. **dedup** — align the start and length to the filesystem block boundary (the kernel accepts the
+   tail up to EOF unaligned) and call `FIDEDUPERANGE`, splitting long ranges into chunks: the kernel
+   limits the volume of a single call.
 
-В варианте A шаги 2–7 выполняются последовательно внутри одного rayon-воркера. В варианте C ровно
-эти же стадии становятся акторами, а типы из §5 — сообщениями между ними.
+In option A, steps 2–7 run sequentially inside a single rayon worker. In option C, exactly
+these stages become actors, and the types from §5 become the messages between them.
 
-## 7. Безопасность и корректность
+## 7. Safety and correctness
 
-Главный аргумент архитектуры: `FIDEDUPERANGE` — атомарная операция ядра, которая **сама сверяет
-байты** обоих диапазонов под блокировкой, прежде чем что-то расшарить. Не совпало — возвращается
-`FILE_DEDUPE_RANGE_DIFFERS`, и не меняется ничего.
+The main argument of the architecture: `FIDEDUPERANGE` is an atomic kernel operation that **verifies
+the bytes** of both ranges under a lock itself before sharing anything. No match — it returns
+`FILE_DEDUPE_RANGE_DIFFERS`, and nothing changes.
 
-Отсюда два практических следствия:
+Two practical consequences:
 
-- **Коллизия хеша не может испортить данные.** Поэтому некриптографический 64-битный `xxh3`
-  здесь безопасен: коллизия стоит впустую прочитанных байтов, а не повреждения. Это
-  принципиальное отличие от инструментов, которые дедуплицируют по совпадению хешей или через
-  хардлинки — тем нужен криптостойкий хеш, потому что решение принимают они сами.
-- **Гонка не может испортить данные.** Между нашим чтением и вызовом ioctl файл могут переписать;
-  ядро это поймает.
+- **A hash collision cannot corrupt data.** This is why the non-cryptographic 64-bit `xxh3`
+  is safe here: a collision wastes read bytes, not data. This is
+  a fundamental difference from tools that deduplicate by hash match or via
+  hardlinks — those need a cryptographically strong hash because they make the decision themselves.
+- **A race cannot corrupt data.** Between our read and the ioctl call, the file may be rewritten;
+  the kernel will catch it.
 
-Чего инструмент не делает никогда: не пишет данные файлов, не удаляет файлы, не создаёт
-хардлинки, не меняет права и владельца. Меняются только ссылки на экстенты. Худший реалистичный
-ущерб — **фрагментация**; от неё защищает `--min-match`.
+What the tool never does: does not write file data, does not delete files, does not create
+hardlinks, does not change permissions or ownership. Only extent references change. The worst realistic
+damage is **fragmentation**; `--min-match` protects against it.
 
-Частные случаи: read-only снапшот может быть источником, но не целью — ловим отказ и пропускаем.
+Edge cases: a read-only snapshot can be a source but not a target — we catch the failure and skip it.
 
-**Проба возможностей при старте.** На целевой ФС создаём временный файл, пишем два одинаковых
-блока и пробуем дедупнуть их между собой. Не вышло — падаем сразу с внятным сообщением, а не
-после часа сканирования. Проба выполняется по одной на `dev` и заполняет `Capabilities`.
+**Capability probe at startup.** On the target filesystem we create a temporary file, write two identical
+blocks, and try to dedup them against each other. If it fails, we abort immediately with a clear message rather than
+after an hour of scanning. The probe runs once per `dev` and fills `Capabilities`.
 
-**`--dry-run`** делает всё, кроме финального ioctl. Поскольку при этом ничего реально не
-расшаривается, наивный подсчёт завысил бы экономию — один и тот же регион засчитался бы дважды.
-Поэтому в dry-run ведём учёт уже запланированных диапазонов и вычитаем их: оценка получается
-точной, а не «сверху».
+**`--dry-run`** does everything except the final ioctl. Since nothing is actually
+shared, a naive count would overstate savings — the same region would be counted twice.
+So in dry-run we track already-planned ranges and subtract them: the estimate comes out
+exact, not an upper bound.
 
-**Сигналы.** `SIGINT`/`SIGTERM` → атомарный флаг; доделываем текущий ioctl, печатаем отчёт,
-выходим. Прерывание безопасно в любой момент: после каждого вызова ФС консистентна.
+**Signals.** `SIGINT`/`SIGTERM` → an atomic flag; finish the current ioctl, print the report,
+exit. Interruption is safe at any moment: after each filesystem call, state is consistent.
 
-## 8. Обработка ошибок
+## 8. Error handling
 
-Ошибка на одном файле не валит прогон: пишем в `tracing` и идём дальше, в конце — сводка с
-разбивкой по причинам. Классифицируем явно:
+An error on one file does not sink the run: we write to `tracing` and continue, and at the end produce a summary
+broken down by cause. We classify explicitly:
 
-| Код | Смысл | Реакция |
+| Code | Meaning | Reaction |
 |---|---|---|
-| `EACCES` / `EPERM` | Нет прав на файл | Пропуск, счётчик |
-| `EOPNOTSUPP` | ФС не умеет дедуп | Фатально на этапе пробы |
-| `EINVAL` | Невыровненный диапазон | Наш баг — логируем громко |
-| `EROFS` | Цель в read-only снапшоте | Пропуск, счётчик |
-| `ETXTBSY` | Файл исполняется | Пропуск, счётчик |
-| `EXDEV` | Разные устройства | Не должно возникать: индекс шардирован по `dev` |
-| `FILE_DEDUPE_RANGE_DIFFERS` | Данные разошлись | Не ошибка, штатный исход |
+| `EACCES` / `EPERM` | No permission on the file | Skip, counter |
+| `EOPNOTSUPP` | The FS cannot dedup | Fatal at the probe stage |
+| `EINVAL` | Unaligned range | Our bug — log loudly |
+| `EROFS` | Target in a read-only snapshot | Skip, counter |
+| `ETXTBSY` | File is being executed | Skip, counter |
+| `EXDEV` | Different devices | Should not happen: index is sharded by `dev` |
+| `FILE_DEDUPE_RANGE_DIFFERS` | Data diverged | Not an error, an expected outcome |
 
-Внутри — `thiserror`, на границе CLI — `anyhow`. Коды возврата: `0` — прогон завершён (даже если
-были пропуски), `1` — фатальная ошибка. Флаг `--strict` делает любой пропуск ненулевым кодом.
+Internally — `thiserror`, at the CLI boundary — `anyhow`. Return codes: `0` — the run completed (even if
+there were skips), `1` — a fatal error. The `--strict` flag makes any skip a nonzero exit code.
 
-## 9. Тестирование
+## 9. Testing
 
-**Юнит, без файловой системы.** Стадии работают поверх трейтов, поэтому подставляем in-memory
-индекс и фейковый `FsBackend` над `Vec<u8>`. Покрываем: отбор якорей; расширение совпадения (упор
-в начало файла, в конец, совпадение внутри одного файла, пересекающиеся диапазоны); отсечку по
-`--min-match`; выравнивание границ. Расширение совпадений дополнительно гоняем через `proptest`:
-генерируем пары буферов и проверяем, что найденный диапазон — действительно максимальный
-совпадающий.
+**Unit, without a filesystem.** Stages are built on traits, so we substitute an in-memory
+index and a fake `FsBackend` over `Vec<u8>`. Coverage: anchor selection; match extension (stopping
+at file start, at file end, a match within one file, overlapping ranges); the
+`--min-match` cutoff; boundary alignment. Match extension is additionally exercised through `proptest`:
+we generate pairs of buffers and check that the found range is truly the maximal
+matching one.
 
-**Интеграционные на живой ФС**, в `tempfile` внутри рабочего btrfs-раздела, без root. Сквозной
-инвариант в каждом тесте: **контрольная сумма содержимого каждого файла до и после совпадает**.
-Это прямая проверка того, что данные целы, а не косвенная. Дополнительно — `FIEMAP` до и после:
-у дедуплицированных диапазонов физические адреса должны сойтись.
+**Integration on a live filesystem**, in `tempfile` inside a working btrfs partition, without root. The end-to-end
+invariant in each test: **the checksum of each file's contents before and after matches**.
+This is a direct check that the data is intact, not an indirect one. Additionally — `FIEMAP` before and after:
+deduplicated ranges must converge on physical addresses.
 
-Сценарии:
+Scenarios:
 
-- два идентичных файла;
-- частичное совпадение;
-- совпадение, сдвинутое на целое число блоков, — ловится;
-- совпадение, сдвинутое на некратное блоку число байт, — **не** ловится: тест фиксирует это как
-  осознанное ограничение, чтобы регрессия в обратную сторону тоже была заметна;
-- повторный прогон делает ноль операций (идемпотентность);
-- файл с дырами и sparse-файл;
-- файл меньше `--min-match`;
-- файл только на чтение;
-- модификация файла между сканом и дедупом — ждём `DIFFERS` и целые данные;
-- сверка `--dry-run` с реальным прогоном: предсказанная экономия совпадает с фактической.
+- two identical files;
+- a partial match;
+- a match shifted by a whole number of blocks — caught;
+- a match shifted by a non-multiple number of bytes — **not** caught: the test records this as
+  a deliberate limitation, so a regression in the opposite direction is also visible;
+- a rerun performs zero operations (idempotency);
+- a file with holes and a sparse file;
+- a file smaller than `--min-match`;
+- a read-only file;
+- a file modified between scan and dedup — we expect `DIFFERS` and intact data;
+- comparing `--dry-run` with a real run: the predicted savings match the actual.
 
-Если проба возможностей не прошла, интеграционные тесты **скипаются** с внятным сообщением, а не
-падают.
+If the capability probe fails, the integration tests are **skipped** with a clear message rather than
+failing.
 
-Наблюдаемость: `tracing` с `--verbose`, прогресс через `indicatif`, финальный отчёт — файлов и
-байт просканировано, якорей, кандидатов, выполнено дедупов, освобождено байт, пропуски по
-причинам.
+Observability: `tracing` with `--verbose`, progress via `indicatif`, the final report — files and
+bytes scanned, anchors, candidates, dedups performed, bytes freed, skips by
+cause.
 
-## 10. Зависимости
+## 10. Dependencies
 
-Все проверены на crates.io 2026-08-10.
+All verified on crates.io 2026-08-10.
 
-| Крейт | Версия | Роль |
+| Crate | Version | Role |
 |---|---|---|
 | `clap` | 4 | CLI |
-| `walkdir` | 2.5 | Обход дерева |
-| `globset` | 0.4 | Фильтры `--exclude` |
-| `rayon` | 1 | Параллелизм в варианте A |
-| `dashmap` | 6 (стабильная, не 7.0-rc) | Шардированный in-memory индекс |
+| `walkdir` | 2.5 | Tree traversal |
+| `globset` | 0.4 | `--exclude` filters |
+| `rayon` | 1 | Parallelism in option A |
+| `dashmap` | 6 (stable, not 7.0-rc) | Sharded in-memory index |
 | `xxhash-rust` | 0.8 | `xxh3_64` |
 | `libc` | 0.2 | `ioctl`, `statfs` |
-| `signal-hook` | 0.4 | Обработка `SIGINT`/`SIGTERM` |
-| `tracing` + `tracing-subscriber` | 0.1 / 0.3 | Логи |
-| `indicatif` | 0.18 | Прогресс |
-| `thiserror` / `anyhow` | 2 / 1 | Ошибки |
-| `tempfile`, `assert_cmd`, `predicates`, `proptest` | — | Тесты |
+| `signal-hook` | 0.4 | Handling `SIGINT`/`SIGTERM` |
+| `tracing` + `tracing-subscriber` | 0.1 / 0.3 | Logs |
+| `indicatif` | 0.18 | Progress |
+| `thiserror` / `anyhow` | 2 / 1 | Errors |
+| `tempfile`, `assert_cmd`, `predicates`, `proptest` | — | Tests |
 
-Готового крейта под `FIDEDUPERANGE` нет: `reflink-copy` умеет только `FICLONE` (клон файла
-целиком). Для `FIEMAP` есть `fiemap 0.2.0`, но он давно не обновлялся. Оба ioctl пишем сами в
+There is no ready-made crate for `FIDEDUPERANGE`: `reflink-copy` only knows `FICLONE` (cloning a whole
+file). For `FIEMAP` there is `fiemap 0.2.0`, but it has not been updated in a long time. We write both ioctls ourselves in
 `fs/ffi.rs`.
 
-Два уточнения к первоначальному списку, сделанные при проработке FFI:
+Two refinements to the initial list, made while working out the FFI:
 
-- **`libc` вместо `rustix`.** Типизированный `ioctl` из `rustix` рассчитан на структуру
-  фиксированного размера, а у `struct fiemap` переменный хвост из `fiemap_extent`, который
-  приходится размещать в собственном буфере. Прямой `libc::ioctl` в маленьком `unsafe`-блоке тут
-  честнее и короче. Всё остальное покрывается стандартной библиотекой: `FileExt::read_at` даёт
-  `pread`, `MetadataExt` — `st_dev`/`st_ino`. Отдельная зависимость `rustix` перестала быть нужна.
-- **`walkdir` + `globset` вместо `ignore`.** Параллельный обход не нужен: тяжёлая часть — чтение и
-  хеширование данных, её распараллеливает rayon, а обход отдаёт файлы лениво через `par_bridge`.
-  Явный `GlobSet` понятнее, чем whitelist/blacklist-семантика `ignore::overrides`.
+- **`libc` instead of `rustix`.** The typed `ioctl` in `rustix` is designed for a fixed-size
+  structure, while `struct fiemap` has a variable tail of `fiemap_extent` that has to be placed in a
+  separate buffer. A direct `libc::ioctl` in a small `unsafe` block is more honest and shorter here. Everything else is covered by the standard library: `FileExt::read_at` gives
+  `pread`, `MetadataExt` — `st_dev`/`st_ino`. A separate `rustix` dependency is no longer needed.
+- **`walkdir` + `globset` instead of `ignore`.** Parallel traversal is not needed: the heavy part is reading and
+  hashing data, which rayon parallelizes, while traversal feeds files lazily through `par_bridge`.
+  An explicit `GlobSet` is clearer than the whitelist/blacklist semantics of `ignore::overrides`.
 
-Версии проверены разрешением lock-файла 2026-08-10.
+Versions verified by lockfile resolution on 2026-08-10.
 
-## 11. Чего в первой версии сознательно нет
+## 11. What is deliberately absent from the first version
 
-- Демон и реакция на изменения ФС.
-- Персистентный индекс и возобновление между запусками.
-- btrfs-специфичный обход extent-дерева через `TREE_SEARCH_V2` под root.
-- Бэкенды XFS, bcachefs, APFS.
-- Акторный конвейер (вариант C).
+- The daemon and reacting to filesystem changes.
+- A persistent index and resumption between runs.
+- btrfs-specific extent-tree traversal via `TREE_SEARCH_V2` under root.
+- XFS, bcachefs, APFS backends.
+- The actor pipeline (option C).
 
-Всё перечисленное заложено швами — трейтами `Index` и `FsBackend` и стадиями, не знающими про
-оркестрацию, — но не реализуется сейчас.
+Everything listed is pre-seeded via seams — the `Index` and `FsBackend` traits and stages that know nothing about
+orchestration — but is not implemented now.

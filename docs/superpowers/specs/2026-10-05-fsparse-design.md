@@ -154,7 +154,7 @@ files: processed 812, skipped 31     (skips by reason: unsupported-fs 30, io-err
 ## 7. Explicit non-goals (v1)
 
 Creating sparse files from scratch (the tool only modifies existing ones —
-that is what "протыкание дыр в существующих" means); content-aware hole
+that is what "punching holes in existing ones" means); content-aware hole
 detection beyond all-zero runs (no "mostly zeros" heuristics); compressing
 (fsoptimize composes fsparse with the other tools later); Windows/macOS;
 any dedup interaction beyond what falls out of shared extents naturally.

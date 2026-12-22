@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use crate::core::fs::{DedupOutcome, Extent, FsBackend};
 use crate::dedup::types::{FileId, Match};
 
-/// Потолок длины одного вызова FIDEDUPERANGE. Ядро само режет длинные
-/// запросы, но явное разбиение делает прогресс наблюдаемым и позволяет
-/// проверять флаг остановки между кусками.
+/// Ceiling on the length of a single FIDEDUPERANGE call. The kernel itself
+/// cuts long requests short, but explicit splitting makes progress
+/// observable and lets the stop flag be checked between chunks.
 pub const MAX_DEDUP_CHUNK: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -17,7 +17,7 @@ pub struct DedupParams {
     pub min_match: u64,
 }
 
-/// Выровненный диапазон, готовый к передаче в ядро.
+/// An aligned range ready to be handed to the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
     pub src_off: u64,
@@ -32,21 +32,18 @@ pub struct ExecOutcome {
     pub unsupported: bool,
 }
 
-/// Приводит найденное совпадение к требованиям FIDEDUPERANGE.
+/// Reduces a found match to the requirements of FIDEDUPERANGE.
 pub fn plan(m: &Match, params: &DedupParams) -> Option<Plan> {
     let bs = params.block_size as u64;
-    // Округление длины ниже (`& !(bs - 1)`) — это маскирование битов и
-    // корректно только для степени двойки. У всех реальных ФС размер блока
-    // ею является, а `probe` отвергает файловые системы, для которых это не
-    // так, но здесь предположение стоит зафиксировать явно.
-    debug_assert!(
-        bs.is_power_of_two(),
-        "block_size обязан быть степенью двойки"
-    );
+    // Rounding the length down below (`& !(bs - 1)`) is bit masking and is
+    // correct only for a power of two. Every real FS has a block size that
+    // is one, and `probe` rejects filesystems for which that is not so, but
+    // the assumption is worth pinning explicitly here.
+    debug_assert!(bs.is_power_of_two(), "block_size must be a power of two");
     let residue = m.src.offset % bs;
 
-    // Оба смещения сдвигаются на одну величину, поэтому выровнять их
-    // одновременно можно только при равных остатках.
+    // Both offsets are shifted by the same amount, so aligning them at once
+    // is only possible when the residues are equal.
     if residue != m.dst.offset % bs {
         return None;
     }
@@ -67,7 +64,7 @@ pub fn plan(m: &Match, params: &DedupParams) -> Option<Plan> {
     })
 }
 
-/// Физический адрес, соответствующий логическому смещению.
+/// The physical address corresponding to a logical offset.
 fn phys_at(extents: &[Extent], off: u64) -> Option<u64> {
     extents
         .iter()
@@ -75,31 +72,33 @@ fn phys_at(extents: &[Extent], off: u64) -> Option<u64> {
         .map(|e| e.physical.saturating_add(off - e.logical))
 }
 
-/// Указывают ли оба диапазона уже на одни и те же физические блоки.
+/// Whether both ranges already point at the same physical blocks.
 ///
-/// Это единственный дешёвый способ не тратить работу на то, что уже
-/// дедуплицировано: без root обратного маппинга у нас нет, но сравнить
-/// физические адреса из FIEMAP мы можем.
+/// This is the only cheap way to avoid spending work on what is already
+/// deduplicated: we have no root for reverse mapping, but we can compare
+/// the physical addresses from FIEMAP.
 ///
-/// Гарантия здесь не в том, что означает `fe_physical` — на сжатом экстенте
-/// (флаг `FIEMAP_EXTENT_ENCODED`) это внутреннее представление ядра, а не
-/// «физический адрес» в обычном понимании. Гарантия в **симметрии**: к
-/// обеим сторонам применяется одна и та же формула, и сравнение даёт верный
-/// ответ ровно тогда, когда карты экстентов обеих сторон устроены
-/// одинаково, — а это именно то состояние, которое создаёт успешный дедуп.
-/// На btrfs `FIDEDUPERANGE` копирует file-extent item, и после этого оба
-/// файла получают идентичные `disk_bytenr` и смещение внутри экстента,
-/// сжатые они или нет. Проверено вручную на каталоге с `chattr +c`:
-/// повторный прогон по уже дедуплицированным сжатым данным даёт `already
-/// shared: 1, deduped: 0` — идемпотентность держится и там.
+/// The guarantee here is not what `fe_physical` means — on a compressed
+/// extent (the `FIEMAP_EXTENT_ENCODED` flag) it is the kernel's internal
+/// representation, not a "physical address" in the usual sense. The
+/// guarantee is **symmetry**: the same formula is applied to both sides,
+/// and the comparison answers correctly exactly when the extent maps of
+/// both sides are laid out the same way — which is precisely the state a
+/// successful dedup creates. On btrfs `FIDEDUPERANGE` copies the
+/// file-extent item, and after that both files get identical `disk_bytenr`
+/// and offset within the extent, compressed or not. Verified by hand on a
+/// directory with `chattr +c`: a second pass over already-deduplicated
+/// compressed data gives `already shared: 1, deduped: 0` — idempotence
+/// holds there too.
 ///
-/// Ошибиться эта проверка может на дублях, сдвинутых блоками внутри сжатых
-/// данных, или когда экстенты по двум сторонам разбиты по-разному. Цена
-/// промаха в обе стороны безопасна: ложноотрицательный результат стоит
-/// одного лишнего, но идемпотентного вызова ядра; ложноположительный —
-/// пропущенной возможности дедупа. Ни один не может повредить данные: к
-/// моменту вызова этой функции `extend_match` уже сверил байты диапазона, а
-/// решение ниже — только звать ли ядро, которое сверит их ещё раз само.
+/// This check can be wrong on duplicates shifted by blocks inside
+/// compressed data, or when the extents on the two sides are split
+/// differently. A miss in either direction is safe: a false negative costs
+/// one extra, but idempotent, kernel call; a false positive costs a missed
+/// dedup opportunity. Neither can damage data: by the time this function
+/// is called, `extend_match` has already compared the bytes of the range,
+/// and the decision below is only whether to call the kernel, which will
+/// compare them once more itself.
 pub fn already_shared(
     src_ex: &[Extent],
     src_off: u64,
@@ -123,13 +122,15 @@ pub fn already_shared(
     true
 }
 
-/// Выполняет план, разбивая его на куски не длиннее `MAX_DEDUP_CHUNK`.
+/// Executes the plan, splitting it into chunks no longer than
+/// `MAX_DEDUP_CHUNK`.
 ///
-/// `stop` проверяется между кусками, а не только между файлами или
-/// якорями: один якорь на паре многогигабайтных дублей может дать план в
-/// тысячи кусков, и без этой проверки прерывание ждало бы, пока весь план
-/// не будет выполнен. Остановка на `stop` — не ошибка: функция просто
-/// возвращает то, что успела сделать, как и при нулевом прогрессе от ядра.
+/// `stop` is checked between chunks, not only between files or anchors:
+/// one anchor on a pair of multi-gigabyte duplicates can yield a plan of
+/// thousands of chunks, and without this check an interrupt would wait
+/// until the whole plan was executed. Stopping on `stop` is not an error:
+/// the function simply returns what it managed to do, just as on zero
+/// progress from the kernel.
 pub fn execute<B: FsBackend>(
     backend: &B,
     src_h: &B::Handle,
@@ -151,9 +152,9 @@ pub fn execute<B: FsBackend>(
             DedupOutcome::Deduped(n) => {
                 out.deduped += n;
                 done += n;
-                // Ядро вправе расшарить меньше запрошенного. Если остаток
-                // перестал быть блочно-выровненным, продолжать нельзя —
-                // следующий вызов вернул бы EINVAL.
+                // The kernel is free to share less than requested. If the
+                // remainder is no longer block-aligned, we cannot continue —
+                // the next call would return EINVAL.
                 if n == 0 || !done.is_multiple_of(bs) {
                     break;
                 }
@@ -172,16 +173,16 @@ pub fn execute<B: FsBackend>(
     Ok(out)
 }
 
-/// Учёт уже запланированных или выполненных в рамках текущего прогона
-/// диапазонов файла-цели.
+/// Bookkeeping for target-file ranges already planned or executed within
+/// the current run.
 ///
-/// В `--dry-run` без него оценка экономии завышается: ничего реально не
-/// расшаривается, поэтому один и тот же участок файла-цели может стать
-/// кандидатом многократно и быть засчитан несколько раз. В боевом режиме он
-/// же не даёт повторно обрабатывать один участок: при плотной анкеровке
-/// (низкий `anchor_rate`) внутри одного продублированного региона попадает
-/// много якорей, и каждый независимо расширяется до всего региона — без
-/// этого учёта каждый такой якорь заново читал бы файлы и звал ядро.
+/// Without it, `--dry-run` overestimates the savings: nothing is actually
+/// shared, so the same region of a target file can become a candidate many
+/// times and be counted several times. In the live mode it also prevents
+/// reprocessing one region: with dense anchoring (a low `anchor_rate`) a
+/// single duplicated region contains many anchors, and each is extended
+/// independently to the whole region — without this bookkeeping every such
+/// anchor would re-read the files and call the kernel again.
 #[derive(Default)]
 pub struct PlannedRanges {
     inner: Mutex<HashMap<FileId, Vec<(u64, u64)>>>,
@@ -192,8 +193,8 @@ impl PlannedRanges {
         Self::default()
     }
 
-    /// Регистрирует диапазон-цель и возвращает, сколько его байт ещё не
-    /// были запланированы раньше.
+    /// Records a target range and returns how many of its bytes were not
+    /// planned before.
     pub fn add(&self, file: FileId, start: u64, len: u64) -> u64 {
         if len == 0 {
             return 0;
@@ -225,7 +226,8 @@ impl PlannedRanges {
         len - overlap
     }
 
-    /// Покрыт ли уже этот байт цели ранее выполненной или запланированной операцией.
+    /// Whether this target byte is already covered by a previously executed
+    /// or planned operation.
     pub fn covers(&self, file: FileId, offset: u64) -> bool {
         let guard = self.inner.lock().unwrap();
         match guard.get(&file) {
@@ -276,8 +278,8 @@ mod tests {
         }
     }
 
-    /// Флаг остановки, который никогда не взводится — для тестов, которым
-    /// прерывание не интересно.
+    /// A stop flag that is never raised — for tests that do not care about
+    /// interruption.
     fn no_stop() -> AtomicBool {
         AtomicBool::new(false)
     }
@@ -297,7 +299,7 @@ mod tests {
 
     #[test]
     fn unaligned_start_is_trimmed_on_both_sides_equally() {
-        // Оба смещения дают остаток 100, значит сдвиг на 3996 выравнивает оба.
+        // Both offsets have residue 100, so a shift of 3996 aligns both.
         let p = plan(&m(100, 4096 + 100, 65536), &params(4096)).unwrap();
         assert_eq!(p.src_off, 4096);
         assert_eq!(p.dst_off, 8192);
@@ -307,7 +309,7 @@ mod tests {
 
     #[test]
     fn mismatched_residues_are_rejected() {
-        // Такого не должно возникать, но чистая функция обязана защищаться.
+        // This should never arise, but a pure function must defend itself.
         assert!(plan(&m(100, 200, 1 << 20), &params(4096)).is_none());
     }
 
@@ -346,7 +348,7 @@ mod tests {
 
     #[test]
     fn already_shared_handles_shifted_offsets() {
-        // Один и тот же физический блок, но на разных логических смещениях.
+        // The same physical block, but at different logical offsets.
         let a = vec![ext(0, 1 << 30, 1 << 20)];
         let b = vec![ext(1 << 20, 1 << 30, 1 << 20)];
         assert!(already_shared(&a, 0, &b, 1 << 20, 1 << 20, BS));
@@ -355,7 +357,7 @@ mod tests {
     #[test]
     fn execute_splits_long_ranges_into_chunks() {
         let be = FakeBackend::new();
-        let len = 40 * 1024 * 1024u64; // 40 МиБ — больше MAX_DEDUP_CHUNK
+        let len = 40 * 1024 * 1024u64; // 40 MiB — larger than MAX_DEDUP_CHUNK
         let data = vec![0x5Au8; len as usize];
         be.add_file("/a", data.clone(), FileId { dev: 1, ino: 1 });
         be.add_file("/b", data, FileId { dev: 1, ino: 2 });
@@ -373,7 +375,7 @@ mod tests {
         assert!(!out.differs);
 
         let ops = be.ops();
-        assert_eq!(ops.len(), 3, "40 МиБ должны лечь в три вызова по <=16 МиБ");
+        assert_eq!(ops.len(), 3, "40 MiB must land in three calls of <=16 MiB");
         assert!(ops.iter().all(|o| o.len <= MAX_DEDUP_CHUNK));
         assert_eq!(ops.iter().map(|o| o.len).sum::<u64>(), len);
     }
@@ -405,13 +407,13 @@ mod tests {
         assert!(be.ops().is_empty());
     }
 
-    /// Бэкенд-дублёр, отвечающий заранее заданной последовательностью
-    /// исходов `dedup`. `FakeBackend` не может смоделировать частичный или
-    /// нулевой прогресс — она либо расшаривает весь запрошенный диапазон
-    /// (байты совпали), либо целиком возвращает `Differs`. А именно нулевой
-    /// прогресс без ошибки — риск, отмеченный в доккомментарии
-    /// `FsBackend::dedup`: `execute` обязана воспринять `n == 0` как сигнал
-    /// остановиться, а не как повод повторить попытку.
+    /// A backend test double that answers with a predetermined sequence of
+    /// `dedup` outcomes. `FakeBackend` cannot model partial or zero progress
+    /// — it either shares the whole requested range (the bytes matched) or
+    /// returns `Differs` wholesale. Zero progress without an error is
+    /// exactly the risk noted in the doc comment of `FsBackend::dedup`:
+    /// `execute` must treat `n == 0` as a signal to stop, not as a reason to
+    /// retry.
     struct ScriptedBackend {
         outcomes: Mutex<std::collections::VecDeque<DedupOutcome>>,
         calls: Mutex<u32>,
@@ -434,27 +436,27 @@ mod tests {
         type Handle = ();
 
         fn open_ro(&self, _path: &std::path::Path) -> io::Result<()> {
-            unimplemented!("execute() не вызывает open_ro")
+            unimplemented!("execute() does not call open_ro")
         }
 
         fn open_rw(&self, _path: &std::path::Path) -> io::Result<()> {
-            unimplemented!("execute() не вызывает open_rw")
+            unimplemented!("execute() does not call open_rw")
         }
 
         fn file_id(&self, _h: &()) -> io::Result<FileId> {
-            unimplemented!("execute() не вызывает file_id")
+            unimplemented!("execute() does not call file_id")
         }
 
         fn size(&self, _h: &()) -> io::Result<u64> {
-            unimplemented!("execute() не вызывает size")
+            unimplemented!("execute() does not call size")
         }
 
         fn extents(&self, _h: &()) -> io::Result<Vec<Extent>> {
-            unimplemented!("execute() не вызывает extents")
+            unimplemented!("execute() does not call extents")
         }
 
         fn read_at(&self, _h: &(), _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
-            unimplemented!("execute() не вызывает read_at")
+            unimplemented!("execute() does not call read_at")
         }
 
         fn dedup(
@@ -471,16 +473,16 @@ mod tests {
                 .lock()
                 .unwrap()
                 .pop_front()
-                .expect("сценарий исчерпан"))
+                .expect("script exhausted"))
         }
     }
 
     #[test]
     fn execute_stops_when_kernel_reports_zero_progress() {
-        // Первый вызов — частичный, но блочно-выровненный прогресс: цикл
-        // обязан продолжить со второго куска. Второй вызов — нулевой
-        // прогресс: цикл обязан остановиться, а не повторять попытку (иначе
-        // — зависание) и не считать это дополнительным прогрессом.
+        // The first call is partial but block-aligned progress: the loop
+        // must continue from the second chunk. The second call is zero
+        // progress: the loop must stop, not retry (otherwise — a hang) and
+        // not count it as extra progress.
         let be = ScriptedBackend::new(vec![
             DedupOutcome::Deduped(BS as u64),
             DedupOutcome::Deduped(0),
@@ -496,16 +498,16 @@ mod tests {
         assert_eq!(out.deduped, BS as u64);
         assert!(!out.differs);
         assert!(!out.unsupported);
-        // Если бы `n == 0` не останавливал цикл, третий вызов упёрся бы в
-        // исчерпанный сценарий (панику) вместо аккуратной остановки на двух
-        // вызовах.
+        // If `n == 0` did not stop the loop, the third call would run into
+        // the exhausted script (a panic) instead of stopping cleanly on two
+        // calls.
         assert_eq!(be.call_count(), 2);
     }
 
-    /// Бэкенд, у которого `dedup()` сам взводит переданный ему `stop` —
-    /// имитирует SIGINT, случившийся прямо во время вызова ядра, и всегда
-    /// сообщает прогресс ровно в один блок, чтобы `execute` был обязан
-    /// сделать несколько кусков для покрытия всего плана.
+    /// A backend whose `dedup()` raises the `stop` it was passed — it
+    /// emulates a SIGINT that arrived right during the kernel call, and
+    /// always reports progress of exactly one block, so `execute` is forced
+    /// to make several chunks to cover the whole plan.
     struct StopDuringCall<'a> {
         stop: &'a AtomicBool,
         calls: Mutex<u32>,
@@ -515,27 +517,27 @@ mod tests {
         type Handle = ();
 
         fn open_ro(&self, _path: &std::path::Path) -> io::Result<()> {
-            unimplemented!("execute() не вызывает open_ro")
+            unimplemented!("execute() does not call open_ro")
         }
 
         fn open_rw(&self, _path: &std::path::Path) -> io::Result<()> {
-            unimplemented!("execute() не вызывает open_rw")
+            unimplemented!("execute() does not call open_rw")
         }
 
         fn file_id(&self, _h: &()) -> io::Result<FileId> {
-            unimplemented!("execute() не вызывает file_id")
+            unimplemented!("execute() does not call file_id")
         }
 
         fn size(&self, _h: &()) -> io::Result<u64> {
-            unimplemented!("execute() не вызывает size")
+            unimplemented!("execute() does not call size")
         }
 
         fn extents(&self, _h: &()) -> io::Result<Vec<Extent>> {
-            unimplemented!("execute() не вызывает extents")
+            unimplemented!("execute() does not call extents")
         }
 
         fn read_at(&self, _h: &(), _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
-            unimplemented!("execute() не вызывает read_at")
+            unimplemented!("execute() does not call read_at")
         }
 
         fn dedup(
@@ -554,12 +556,13 @@ mod tests {
 
     #[test]
     fn execute_checks_the_stop_flag_between_chunks() {
-        // На паре многогигабайтных дублей один якорь даёт план в тысячи
-        // кусков по MAX_DEDUP_CHUNK; без проверки внутри цикла Ctrl-C
-        // ждал бы, пока весь план не будет выполнен. Здесь план всего в 3
-        // блока, но `StopDuringCall` взводит флаг прямо во время первого
-        // вызова ядра — так же, как настоящий SIGINT мог бы случиться
-        // посреди ioctl — и второго вызова быть не должно.
+        // On a pair of multi-gigabyte duplicates one anchor yields a plan of
+        // thousands of MAX_DEDUP_CHUNK chunks; without a check inside the
+        // loop, Ctrl-C would wait until the whole plan was executed. Here
+        // the plan is just 3 blocks, but `StopDuringCall` raises the flag
+        // right during the first kernel call — just as a real SIGINT could
+        // arrive in the middle of an ioctl — and there must be no second
+        // call.
         let stop = AtomicBool::new(false);
         let be = StopDuringCall {
             stop: &stop,
@@ -573,12 +576,12 @@ mod tests {
 
         let out = execute(&be, &(), &(), &p, BS, &stop).unwrap();
 
-        assert_eq!(out.deduped, BS as u64, "первый кусок остаётся в зачёте");
-        assert!(!out.differs && !out.unsupported, "остановка — не ошибка");
+        assert_eq!(out.deduped, BS as u64, "the first chunk still counts");
+        assert!(!out.differs && !out.unsupported, "stopping is not an error");
         assert_eq!(
             *be.calls.lock().unwrap(),
             1,
-            "флаг, выставленный во время первого вызова, обязан предотвратить второй"
+            "the flag raised during the first call must prevent the second"
         );
     }
 
@@ -587,11 +590,11 @@ mod tests {
         let f = FileId { dev: 1, ino: 1 };
         let pr = PlannedRanges::new();
         assert_eq!(pr.add(f, 0, 1000), 1000);
-        // Полное повторение не приносит новой экономии.
+        // A full repeat brings no new savings.
         assert_eq!(pr.add(f, 0, 1000), 0);
-        // Частичное пересечение: новыми являются только 500 байт.
+        // A partial overlap: only 500 bytes are new.
         assert_eq!(pr.add(f, 500, 1000), 500);
-        // Непересекающийся диапазон засчитывается целиком.
+        // A disjoint range is counted in full.
         assert_eq!(pr.add(f, 5000, 100), 100);
     }
 
@@ -601,7 +604,7 @@ mod tests {
         let pr = PlannedRanges::new();
         pr.add(f, 0, 100);
         pr.add(f, 100, 100);
-        // Диапазон, накрывающий оба слитых интервала, не даёт нового.
+        // A range covering both merged intervals yields nothing new.
         assert_eq!(pr.add(f, 0, 200), 0);
     }
 
@@ -618,12 +621,12 @@ mod tests {
     fn covers_reflects_recorded_ranges() {
         let f = FileId { dev: 1, ino: 1 };
         let pr = PlannedRanges::new();
-        assert!(!pr.covers(f, 500), "ничего ещё не записано");
+        assert!(!pr.covers(f, 500), "nothing recorded yet");
         pr.add(f, 500, 1000);
-        assert!(!pr.covers(f, 499), "перед началом диапазона");
-        assert!(pr.covers(f, 500), "начало диапазона включительно");
-        assert!(pr.covers(f, 1499), "конец диапазона включительно");
-        assert!(!pr.covers(f, 1500), "конец диапазона исключительно");
-        assert!(!pr.covers(FileId { dev: 1, ino: 2 }, 500), "другой файл");
+        assert!(!pr.covers(f, 499), "before the start of the range");
+        assert!(pr.covers(f, 500), "start of the range, inclusive");
+        assert!(pr.covers(f, 1499), "end of the range, inclusive");
+        assert!(!pr.covers(f, 1500), "end of the range, exclusive");
+        assert!(!pr.covers(FileId { dev: 1, ino: 2 }, 500), "another file");
     }
 }
