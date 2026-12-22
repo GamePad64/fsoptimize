@@ -1,0 +1,19 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+  id-token: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: release-plz
+      - run: release-plz release --release-version "${GITHUB_REF_NAME#v}" --no-verify
+        env:
+          GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}

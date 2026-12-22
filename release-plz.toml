@@ -1,0 +1,11 @@
+# release-plz configuration. Verified against release-plz 0.4.3
+# (`release-plz generate-schema`; additionalProperties is false, so unknown
+# keys fail hard — the brief's `[git] tag_prefix = "v"` is not a valid key in
+# this version; the equivalent is the `git_tag_name` template below).
+[workspace]
+changelog_config = "cliff.toml"
+# ("mode 3: no release PRs" needs no config key — the workflow only runs on
+# tag pushes and never calls `release-plz release-pr`. Note that
+# `release_always = false` would be WRONG here: in release-plz 0.4.3 it means
+# "release only from a release-plz-* PR branch", not "only on tag".)
+git_tag_name = "v{{ version }}" # tag format v<version>, e.g. v0.1.1

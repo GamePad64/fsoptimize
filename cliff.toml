@@ -1,0 +1,19 @@
+# git-cliff configuration: minimal conventional-commits changelog.
+# Verified against git-cliff 2.14.2.
+[git]
+conventional_commits = true
+filter_unconventional = false
+tag_pattern = "v[0-9].*"
+
+[changelog]
+header = "# Changelog\n"
+body = """
+{% for group, commits in commits | group_by(attribute="group") %}\
+## {{ group }}
+{% for commit in commits %}- {{ commit.message | split(pat="\n") | first }}{% endfor %}
+{% endfor %}
+"""
+trim = true
+
+[commit_parsers]
+# default parsers: feat -> "Added", fix -> "Fixed", the rest -> "Other"
