@@ -7,6 +7,7 @@
 /// fragments — `base` plus the positions inside `buf`. Scanning stops
 /// skipping at every non-zero byte, memchr-style; the fragments of one
 /// extent, scanned chunk by chunk, are what the planner consumes.
+#[optimize(speed)]
 pub fn scan_buf(buf: &[u8], base: u64) -> Vec<(u64, u64)> {
     let mut runs = Vec::new();
     let mut start: Option<usize> = None;
