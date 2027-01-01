@@ -294,7 +294,9 @@ impl MacosBackend {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| Path::new(".").to_path_buf());
         let temp_path = temp_path_for(&dir);
-        match copy_plain(&ctx.path, &temp_path, ctx.size) {
+        match copy_plain(&ctx.path, &temp_path, ctx.size)
+            .and_then(|()| copy_metadata(&ctx.path, &temp_path))
+        {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(libc::EROFS) => {
                 let _ = std::fs::remove_file(&temp_path);
@@ -348,6 +350,14 @@ fn copy_plain(source: &Path, temp: &Path, logical: u64) -> io::Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 fn copy_plain(_source: &Path, _temp: &Path, _logical: u64) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the decompress copy path requires macOS",
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_metadata(_orig: &Path, _tmp: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "the decompress copy path requires macOS",

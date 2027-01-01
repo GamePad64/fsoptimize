@@ -279,13 +279,25 @@ fn process_entry(
     // cache's rows answer "where are the zero runs", not "where are the
     // holes"), no epoch, no punch — the file is opened, its extent map
     // taken, the hole sum is the dry-run figure or the fallocate target.
+    // `--materialize`: the un-sparse direction. No cache (the punch
+    // cache's rows answer "where are the zero runs", not "where are the
+    // holes"), no epoch, no punch — the file is opened, its extent map
+    // taken, the hole sum is the dry-run figure or the fallocate target.
+    // Off Linux the fallocate route does not exist yet and falling
+    // through to the punch pipeline would run the OPPOSITE operation —
+    // a loud unsupported skip instead.
     #[cfg(target_os = "linux")]
     if engine.materialize {
         return materialize_entry(engine, &entry.path);
     }
     #[cfg(not(target_os = "linux"))]
     if engine.materialize {
-        let _ = engine;
+        tracing::warn!(
+            path = %entry.path.display(),
+            remedy = "materialize is Linux-only in this version",
+            "--materialize has no route on this platform; skipping"
+        );
+        return Err(SkipReason::UnsupportedFs);
     }
     // The epoch travels as-is: `None` under a dry run (nothing is stamped)
     // and every cache write in the pipeline requires both halves present.

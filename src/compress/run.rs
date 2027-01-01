@@ -243,12 +243,23 @@ impl Backend for NtfsSwapBackend {
                 decide::Decision::Decompress => {
                     let allocated_before = allocated_bytes(&ctx.file.metadata()?);
                     let ranges = decide::data_ranges(&ctx.extents);
-                    crate::core::fs::os::linux::swap::swap_rewrite_with(
+                    match crate::core::fs::os::linux::swap::swap_rewrite_with(
                         &ctx.path,
                         &ranges,
                         ctx.dry_run,
                         None,
-                    )?;
+                    ) {
+                        Ok(()) => {}
+                        // The rewrite is the copy-swap: on a volume
+                        // without reflink support it answers EOPNOTSUPP
+                        // from the FICLONE step — the same explicit skip
+                        // the compress route of this backend gives, not a
+                        // bare error (spec §2.4).
+                        Err(e) if core_ffi::errno_of(&e) == Some(rustix::io::Errno::OPNOTSUPP) => {
+                            return Ok(Outcome::Skipped(SkipKind::NoReflink));
+                        }
+                        Err(e) => return Err(e),
+                    }
                     let allocated_after = allocated_bytes(&ctx.file.metadata()?);
                     Ok(Outcome::Compressed {
                         logical: ctx.size,

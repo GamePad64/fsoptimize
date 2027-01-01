@@ -258,10 +258,19 @@ impl NtfsBackend {
             .path
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no parent directory"))?;
+        // Unique per call (pid + a process-wide counter): the walk is
+        // parallel, and a fixed per-process name would collide when two
+        // WOF files in the same directory un-back concurrently — the
+        // rename could land the wrong bytes over a file. Same scheme as
+        // the macOS route's temp_path_for.
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static UNBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = UNBACK_COUNTER.fetch_add(1, Relaxed);
         let temp_path = dir.join(format!(
-            "{}none-{}",
+            "{}none-{}-{}",
             crate::compress::rewrite::TEMP_PREFIX,
-            std::process::id()
+            std::process::id(),
+            n
         ));
         std::fs::copy(&ctx.path, &temp_path).inspect_err(|_e| {
             let _ = std::fs::remove_file(&temp_path);
