@@ -12,4 +12,5 @@ repo = "local"
 hooks = [
     { id = "cargo-clippy", name = "cargo clippy (host)", entry = "cargo clippy -- -D clippy::all -D warnings -A clippy::pedantic", language = "system", pass_filenames = false, always_run = true },
     { id = "cargo-fmt", name = "cargo fmt", entry = "cargo fmt --all", language = "system", pass_filenames = false, always_run = true },
+    { id = "cargo-deny", name = "cargo deny", entry = "cargo deny check", language = "system", pass_filenames = false, always_run = true },
 ]
