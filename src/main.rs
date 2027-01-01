@@ -305,8 +305,10 @@ mod e2e {
     use crate::plan::Plan;
 
     fn test_root() -> PathBuf {
-        std::env::var_os("FSOPTIMIZE_TEST_DIR")
-            .map(PathBuf::from)
+        // The loop matrix first (a fresh real btrfs volume), then the
+        // explicit env dir, then the host's own filesystem.
+        crate::testsupport::fs_dir("btrfs", 256, None, Some("FSOPTIMIZE"))
+            .or_else(|| std::env::var_os("FSOPTIMIZE_TEST_DIR").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."))
     }
 

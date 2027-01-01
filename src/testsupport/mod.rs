@@ -413,7 +413,10 @@ pub fn dmg_volume(fs: &str, size_mib: u64) -> io::Result<TempVolume> {
     // Freshly formatted volumes mount root-owned: open the root to the
     // test user (the Linux fixture's `chmod 777` equivalent), or every
     // test's file creation answers EACCES.
-    let _ = std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o777));
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o777));
+    }
     Ok(TempVolume {
         mount,
         loop_dev: None,

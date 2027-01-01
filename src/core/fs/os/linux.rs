@@ -120,9 +120,15 @@ mod tests {
     /// repository lives on btrfs); overridden via an environment variable
     /// when the tests run on a machine whose cwd is not on a reflink fs.
     fn test_dir() -> std::path::PathBuf {
-        std::env::var("FSDEDUP_TEST_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        // The loop matrix first (a fresh real btrfs volume), then the
+        // explicit env dir, then the host's own filesystem.
+        crate::testsupport::fs_dir("btrfs", 256, None, Some("FSDEDUP"))
+            .or_else(|| {
+                std::env::var("FSDEDUP_TEST_DIR")
+                    .map(std::path::PathBuf::from)
+                    .ok()
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
 
     fn write_file(dir: &std::path::Path, name: &str, data: &[u8]) -> std::path::PathBuf {
