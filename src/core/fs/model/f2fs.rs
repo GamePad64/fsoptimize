@@ -999,6 +999,7 @@ mod tests {
         // plain tempdir path still exercises the same classification.
         let dir;
         let _vol;
+        #[cfg(target_os = "linux")]
         if crate::testsupport::loop_matrix_enabled() && crate::testsupport::available("ext4") {
             _vol = crate::testsupport::volume("ext4", 64, None)
                 .unwrap_or_else(|e| panic!("loop volume setup failed on the CI runner: {e}"));

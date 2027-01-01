@@ -164,6 +164,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[cfg(target_os = "linux")]
     fn test_root() -> std::path::PathBuf {
         crate::testsupport::fs_dir("btrfs", 256, None, Some("FSDEDUP"))
             .or_else(|| {
@@ -172,6 +173,12 @@ mod tests {
                     .ok()
             })
             .unwrap_or_else(|| std::path::PathBuf::from("."))
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn test_root() -> std::path::PathBuf {
+        std::env::var("FSDEDUP_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
     }
 
     fn write(dir: &std::path::Path, name: &str, len: usize) -> std::path::PathBuf {

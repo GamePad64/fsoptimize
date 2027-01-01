@@ -236,12 +236,15 @@ pub fn volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<T
             String::from_utf8_lossy(&out.stdout),
         )));
     }
-    // The script echoes "<mount>\t<loopdev>" — split on the tab.
+    // The script echoes "<mount>\t<loopdev>" — but mkfs banners also go
+    // to stdout, so take the LAST line (the echo is the final write) and
+    // split that on the tab.
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let (mount, loop_dev) = match stdout.trim().split_once('\t') {
+    let last = stdout.trim().lines().last().unwrap_or_default();
+    let (mount, loop_dev) = match last.split_once('\t') {
         Some((m, l)) => (PathBuf::from(m), l.to_string()),
         // The pre-tab-echo shape (older scripts): derive both.
-        None => (mnt, stdout.trim().to_string()),
+        None => (mnt, last.to_string()),
     };
     Ok(TempVolume {
         mount,

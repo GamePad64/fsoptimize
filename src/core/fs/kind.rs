@@ -152,9 +152,18 @@ mod tests {
         // The loop matrix first (a fresh real btrfs volume), then the
         // explicit env dir, then the host's own filesystem (the original
         // convention: the repo lives on btrfs on the dev machine).
-        crate::testsupport::fs_dir("btrfs", 256, None, None)
-            .or_else(|| std::env::var_os("FSCOMPRESS_TEST_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("."))
+        #[cfg(target_os = "linux")]
+        {
+            crate::testsupport::fs_dir("btrfs", 256, None, None)
+                .or_else(|| std::env::var_os("FSCOMPRESS_TEST_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("."))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::env::var_os("FSCOMPRESS_TEST_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+        }
     }
 
     /// Allows skipping the btrfs-dependent tests, but only explicitly, via

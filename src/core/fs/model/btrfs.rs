@@ -95,7 +95,7 @@ pub fn defrag_compress(file: &File, flags: u64, compress_word: u32) -> io::Resul
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::io::Write;
     use std::path::PathBuf;
