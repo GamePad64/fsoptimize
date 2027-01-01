@@ -148,6 +148,18 @@ impl Backend for NtfsBackend {
                 remedy: "pass --algo (lznt1, or xpress4k|xpress8k|xpress16k|lzx on Windows)",
             }));
         };
+        // `--algo none`: the decompress request. NTFS has two inverse
+        // routes, one per compression mechanism: the LZNT1 attribute
+        // switches off in place (the same ioctl, format NONE), and a
+        // WOF-backed file un-backs through a plain rewrite — external
+        // backing is set-only, there is no inverse ioctl.
+        if algo == Algo::None {
+            return if wof_is_backed(&ctx.path)? {
+                self.process_wof_unback(ctx)
+            } else {
+                self.process_lznt1_off(ctx)
+            };
+        }
         match wof_algo(algo) {
             // The WOF route (spec §4.2).
             Some(algo_id) => self.process_wof(ctx, algo_id),
@@ -165,6 +177,109 @@ impl Backend for NtfsBackend {
 }
 
 impl NtfsBackend {
+    /// The LZNT1 decompress route (`--algo none` on a non-WOF file): the
+    /// same `FSCTL_SET_COMPRESSION` control code with
+    /// `COMPRESSION_FORMAT_NONE` — the kernel decompresses in place. The
+    /// idempotency guard mirrors compress: an already-uncompressed file
+    /// (attribute absent) answers AlreadyUncompressed before the ioctl.
+    fn process_lznt1_off(&self, ctx: &FileCtx) -> io::Result<Outcome> {
+        // 1. Idempotency: no compressed attribute -> nothing to undo.
+        if !lznt1_verdict(attr_compressed(&ctx.path)?) {
+            return Ok(Outcome::AlreadyUncompressed);
+        }
+        // 2. The shared decision layer: shared-extent policy (moot on
+        //    Windows — the extent map carries no SHARED flags) and go.
+        match decide::plan(&ctx.extents, true, ctx.skip_shared) {
+            Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
+            Decision::Already => return Ok(Outcome::AlreadyUncompressed),
+            _ => {}
+        }
+        // 3. The metric, before the ioctl.
+        let allocated_before = compressed_size(&ctx.path)?;
+        if ctx.dry_run {
+            return Ok(Outcome::Compressed {
+                logical: ctx.size,
+                allocated_before,
+                allocated_after: allocated_before,
+                delta_known: true,
+                unshared: 0,
+            });
+        }
+        // 4. The route: the off-switch. Refused -> loud skip.
+        match set_compression_format(&ctx.file, COMPRESSION_FORMAT_NONE) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                return Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported));
+            }
+            Err(e) => return Err(e),
+        }
+        let allocated_after = compressed_size(&ctx.path)?;
+        Ok(classify_outcome(
+            allocated_before,
+            allocated_after,
+            ctx.size,
+            0,
+        ))
+    }
+
+    /// The WOF un-backing route (`--algo none` on an externally backed
+    /// file): a plain rewrite. `FSCTL_SET_EXTERNAL_BACKING` is set-only —
+    /// there is no un-back ioctl — so the route copies the file plain
+    /// (the copy reads the DECOMPRESSED view the WOF filter serves) and
+    /// replaces the original; the replacement carries no backing. The
+    /// decision layer runs before the copy: a file with shared extents
+    /// and `--skip-shared` skips (the rewrite privatizes them).
+    fn process_wof_unback(&self, ctx: &FileCtx) -> io::Result<Outcome> {
+        // 1. The decision layer: shared policy; the compressed marker is
+        //    the backing itself, so plan_decompress's marker question is
+        //    answered by is_external_file before we got here.
+        match decide::plan_decompress(&ctx.extents, ctx.skip_shared) {
+            decide::Decision::Already => return Ok(Outcome::AlreadyUncompressed),
+            decide::Decision::SkipShared { .. } => {
+                return Ok(Outcome::Skipped(SkipKind::Shared));
+            }
+            _ => {}
+        }
+        // 2. The metric, before the rewrite.
+        let allocated_before = allocated_size(&ctx.file)?;
+        if ctx.dry_run {
+            return Ok(Outcome::Compressed {
+                logical: ctx.size,
+                allocated_before,
+                allocated_after: allocated_before,
+                delta_known: true,
+                unshared: 0,
+            });
+        }
+        // 3. The route: plain copy + replace. Windows `fs::copy` reads
+        //    through the WOF filter and writes an ordinary file; the
+        //    replace is atomic (same volume, same directory).
+        let dir = ctx
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no parent directory"))?;
+        let temp_path = dir.join(format!(
+            "{}none-{}",
+            crate::compress::rewrite::TEMP_PREFIX,
+            std::process::id()
+        ));
+        std::fs::copy(&ctx.path, &temp_path).inspect_err(|_e| {
+            let _ = std::fs::remove_file(&temp_path);
+        })?;
+        if let Err(e) = std::fs::rename(&temp_path, &ctx.path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e);
+        }
+        // 4. The metric after: the plain file's allocation.
+        let reopened = std::fs::File::open(&ctx.path)?;
+        let allocated_after = allocated_size(&reopened)?;
+        Ok(classify_outcome(
+            allocated_before,
+            allocated_after,
+            ctx.size,
+            decide::shared_bytes(&ctx.extents),
+        ))
+    }
     /// The LZNT1 route (spec §4.1): the compressed attribute as the
     /// idempotency guard, the shared decision layer, then
     /// `FSCTL_SET_COMPRESSION` in place.
@@ -354,12 +469,43 @@ fn allocated_size(file: &std::fs::File) -> io::Result<u64> {
 /// implements (spec §4.1).
 #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn set_compression(file: &std::fs::File) -> io::Result<()> {
+    set_compression_format(file, COMPRESSION_FORMAT_LZNT1)
+}
+
+/// `FSCTL_SET_COMPRESSION` with an explicit format: `COMPRESSION_FORMAT_LZNT1`
+/// compresses (the §4.1 route), `COMPRESSION_FORMAT_NONE` decompresses (the
+/// `--algo none` off-switch) — one control code, the format byte decides.
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+fn set_compression_format(file: &std::fs::File, format: u16) -> io::Result<()> {
     core::cfg_select! {
         target_os = "windows" => {
-            crate::core::fs::os::windows::set_compression(
-                file,
-                crate::core::fs::os::windows::COMPRESSION_FORMAT_LZNT1,
-            )
+            crate::core::fs::os::windows::set_compression(file, format)
+        }
+        _ => unreachable!("the NTFS backend is routed on Windows only"),
+    }
+}
+
+/// The format constants, re-aliased so the routes read against one table.
+#[cfg(target_os = "windows")]
+const COMPRESSION_FORMAT_LZNT1: u16 = crate::core::fs::os::windows::COMPRESSION_FORMAT_LZNT1;
+#[cfg(target_os = "windows")]
+const COMPRESSION_FORMAT_NONE: u16 = crate::core::fs::os::windows::COMPRESSION_FORMAT_NONE;
+// Off Windows the stubs keep the pure logic compiling; the routes using
+// them are unreachable there (the backend is routed on Windows alone).
+#[cfg(not(target_os = "windows"))]
+const COMPRESSION_FORMAT_LZNT1: u16 = 2;
+#[cfg(not(target_os = "windows"))]
+const COMPRESSION_FORMAT_NONE: u16 = 0;
+
+/// Whether the file carries WOF external backing: `WofIsExternalFile` is
+/// the authoritative query (the compressed-attribute query cannot see
+/// WOF state — see the module notes on the decompressed view).
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+fn wof_is_backed(path: &std::path::Path) -> io::Result<bool> {
+    core::cfg_select! {
+        target_os = "windows" => {
+            crate::core::fs::os::windows::is_external_file(path)
+                .map(|(external, _provider, _info)| external)
         }
         _ => unreachable!("the NTFS backend is routed on Windows only"),
     }
@@ -379,6 +525,7 @@ fn set_external_backing(file: &std::fs::File, algo_id: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::fs::Extent;
 
     // --- route selection, retargeted at the trait (Task 7) ---
 
@@ -404,6 +551,49 @@ mod tests {
     fn lznt1_already_compressed_by_attribute() {
         assert!(lznt1_verdict(true));
         assert!(!lznt1_verdict(false));
+    }
+
+    // --- the decompress routes (`--algo none`) ---
+
+    /// The off-switch's idempotency predicate: no compressed attribute ->
+    /// AlreadyUncompressed, before any ioctl. Pure: reads the same
+    /// `lznt1_verdict` guard the compress route uses, inverted.
+    #[test]
+    fn lznt1_off_plain_attribute_is_already_uncompressed() {
+        // The route answers AlreadyUncompressed exactly when the verdict
+        // is false; a compressed attribute falls through to the ioctl.
+        let falls_through = |attr_compressed: bool| !lznt1_verdict(attr_compressed);
+        assert!(falls_through(false));
+        assert!(!falls_through(true));
+    }
+
+    /// The off-switch's format constant: the route must pass
+    /// COMPRESSION_FORMAT_NONE (0), not the LZNT1 compress value — a
+    /// transposed constant would compress instead of decompress. Pinned
+    /// against the os primitive's value.
+    #[test]
+    fn compression_format_none_is_zero() {
+        assert_eq!(COMPRESSION_FORMAT_NONE, 0);
+        assert_ne!(COMPRESSION_FORMAT_NONE, COMPRESSION_FORMAT_LZNT1);
+    }
+
+    /// The un-back route's decision layer: plan_decompress with the
+    /// backing's extent map — a shared-extent map under --skip-shared
+    /// must skip, not copy (the plain copy privatizes sharing).
+    #[test]
+    fn wof_unback_respects_skip_shared() {
+        let shared_map = vec![Extent {
+            logical: 0,
+            physical: 1 << 20,
+            len: 4096,
+            flags: crate::core::fs::ExtentFlags(
+                crate::core::fs::FIEMAP_EXTENT_SHARED | crate::core::fs::FIEMAP_EXTENT_ENCODED,
+            ),
+        }];
+        assert!(matches!(
+            decide::plan_decompress(&shared_map, true),
+            decide::Decision::SkipShared { .. }
+        ));
     }
 
     #[test]

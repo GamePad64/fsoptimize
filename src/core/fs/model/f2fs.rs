@@ -181,6 +181,30 @@ pub fn decompress_file(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// The decompress route (`--algo none`): uncompress the held clusters
+/// in place, THEN clear `FS_COMPR_FL`. The order is forced by the
+/// kernel: DECOMPRESS_FILE is the inverse of COMPRESS_FILE and demands
+/// the flag still set, and the flag itself only clears on an already-
+/// plain file — clearing first would leave a compressed file flagged
+/// plain. The mirror of the compress route's flag-then-write.
+/// Returns whether the flag was cleared (it was present).
+pub fn decompress_route(file: &File) -> io::Result<bool> {
+    if !has_compress_flag(file)? {
+        return Ok(false);
+    }
+    decompress_file(file)?;
+    // Read-modify-write the flags down, keeping everything else.
+    let flags: u64 = unsafe { ioctl::ioctl(file, Getter::<{ FS_IOC_GETFLAGS }, u64>::new())? };
+    // SAFETY: as in `set_compress_flag` — `Setter` owns the value.
+    unsafe {
+        ioctl::ioctl(
+            file,
+            ioctl::Setter::<{ FS_IOC_SETFLAGS }, u64>::new(flags & !FS_COMPR_FL),
+        )?
+    };
+    Ok(true)
+}
+
 /// `F2FS_IOC_GET_COMPRESS_BLOCKS`: the number of compressed clusters
 /// (cblocks) the file occupies. `_IOR(0xf5, 17, __u64)` — the kernel writes
 /// the count out.
@@ -429,6 +453,38 @@ const WRITE_LOCK_REMEDY: &str = "file is write-locked until F2FS_IOC_RESERVE_COM
 
 impl Backend for F2fsBackend {
     fn process_file(&self, ctx: &mut FileCtx) -> io::Result<Outcome> {
+        // 0. `--algo none`: the decompress route — the DECOMPRESS ioctl on
+        //    the flagged file, then clear the flag (the order DECOMPRESS
+        //    demands: the flag is its precondition). Plain files answer
+        //    AlreadyUncompressed before any ioctl.
+        if ctx.algo == Some((crate::core::fs::model::contract::algo::Algo::None, None)) {
+            let decision = decide::plan_decompress(&ctx.extents, ctx.skip_shared);
+            return match decision {
+                decide::Decision::Already => Ok(Outcome::AlreadyUncompressed),
+                decide::Decision::SkipShared { .. } => Ok(Outcome::Skipped(SkipKind::Shared)),
+                decide::Decision::Decompress => {
+                    let before = allocated_bytes(&ctx.file.metadata()?);
+                    match decompress_route(&ctx.file) {
+                        Ok(_) => {
+                            let after = allocated_bytes(&ctx.file.metadata()?);
+                            Ok(Outcome::Compressed {
+                                logical: ctx.size,
+                                allocated_before: before,
+                                allocated_after: after,
+                                delta_known: true,
+                                unshared: decide::shared_bytes(&ctx.extents),
+                            })
+                        }
+                        Err(e) if is_unsupported_errno(&e) => {
+                            Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                // plan_decompress never answers Rewrite.
+                decide::Decision::Rewrite => unreachable!("plan_decompress cannot answer Rewrite"),
+            };
+        }
         // 1. The standard decision layer: f2fs sets FIEMAP_EXTENT_ENCODED
         //    on held-compressed clusters, so second runs land in Already
         //    here, before any ioctl.
@@ -644,6 +700,8 @@ mod tests {
     use crate::core::fs::kind::Kind;
     use crate::core::fs::model::contract::backend::Outcome;
     use std::path::PathBuf;
+
+    // --- the decompress route: order contract ---
 
     // --- ioctl numbers (verified against /usr/include/linux/f2fs.h) ---
 

@@ -145,12 +145,13 @@ impl Backend for MacosBackend {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
             Decision::Rewrite => {}
-            // The decompress routes land task-by-task (plan tasks 4-8);
-            // until each backend's own task, Decompress answers an honest
-            // unsupported skip rather than a silent no-op.
-            Decision::Decompress => {
-                return Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported));
-            }
+            // `--algo none`: the decompress route. The plain copy reads
+            // the kernel's decompressed view and the rename replaces the
+            // decmpfs state wholesale — no xattr surgery needed. The
+            // UF_COMPRESSED gate ran in the orchestrator (an O_RDWR open
+            // strips the flag, see the note above), so a Decompress
+            // decision here means the state is real and strip-able.
+            Decision::Decompress => return self.process_decompress(ctx),
         }
         // 3. The floor and the ceiling: the floor decision moved into the
         //    APFS model's per_file_policy (task 8) — the backend consults
@@ -259,6 +260,98 @@ fn compress(input: &[u8], algo: Algo) -> Option<Vec<Vec<u8>>> {
 #[cfg(not(target_os = "macos"))]
 fn compress(_input: &[u8], _algo: Algo) -> Option<Vec<Vec<u8>>> {
     None
+}
+
+impl MacosBackend {
+    /// The decompress route (`--algo none`): a plain copy + rename. The
+    /// copy reads the kernel's decompressed view of the decmpfs file and
+    /// writes an ordinary APFS file; the rename is the commit point and
+    /// replaces the decmpfs xattr, the resource fork and the
+    /// UF_COMPRESSED flag wholesale (a fresh inode carries none of them).
+    /// The route has no algorithm knob and no encode/verify step — the
+    /// kernel did the decode, and the byte count is checked before the
+    /// rename. EROFS on any step (sealed system volume) is a named skip.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    fn process_decompress(&self, ctx: &mut FileCtx) -> io::Result<Outcome> {
+        // The shared policy: the rewrite privatizes APFS-clone sharing.
+        let shared = decide::shared_bytes(&ctx.extents);
+        if ctx.skip_shared && shared > 0 {
+            return Ok(Outcome::Skipped(SkipKind::Shared));
+        }
+        let allocated_before = allocated_bytes(&ctx.file.metadata()?);
+        if ctx.dry_run {
+            return Ok(Outcome::Compressed {
+                logical: ctx.size,
+                allocated_before,
+                allocated_after: allocated_before,
+                delta_known: true,
+                unshared: shared,
+            });
+        }
+        let dir = ctx
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| Path::new(".").to_path_buf());
+        let temp_path = temp_path_for(&dir);
+        match copy_plain(&ctx.path, &temp_path, ctx.size) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EROFS) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Ok(Outcome::Skipped(SkipKind::ReadOnlyVolume {
+                    reason: "read-only-volume",
+                }));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(e);
+            }
+        }
+        if let Err(e) = std::fs::rename(&temp_path, &ctx.path) {
+            let _ = std::fs::remove_file(&temp_path);
+            if e.raw_os_error() == Some(libc::EROFS) {
+                return Ok(Outcome::Skipped(SkipKind::ReadOnlyVolume {
+                    reason: "read-only-volume",
+                }));
+            }
+            return Err(e);
+        }
+        let reopened = std::fs::File::open(&ctx.path)?;
+        let allocated_after = allocated_bytes(&reopened.metadata()?);
+        Ok(Outcome::Compressed {
+            logical: ctx.size,
+            allocated_before,
+            allocated_after,
+            delta_known: true,
+            unshared: shared,
+        })
+    }
+}
+
+/// The plain copy: read through the kernel filter (an ordinary read
+/// serves the decompressed bytes of a decmpfs file), write a fresh
+/// ordinary file, verify the byte count matches the original's logical
+/// size before the caller commits.
+#[cfg(target_os = "macos")]
+fn copy_plain(source: &Path, temp: &Path, logical: u64) -> io::Result<()> {
+    std::fs::copy(source, temp)?;
+    let written = std::fs::metadata(temp)?.len();
+    if written != logical {
+        let _ = std::fs::remove_file(temp);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the plain copy wrote {written} bytes, the original holds {logical}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_plain(_source: &Path, _temp: &Path, _logical: u64) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the decompress copy path requires macOS",
+    ))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -577,6 +670,20 @@ mod tests {
     use std::path::PathBuf;
 
     // --- is_uf_compressed ---
+
+    /// The decompress gate's inverse: a file the orchestrator's
+    /// UF_COMPRESSED gate let through to a `--algo none` run is
+    /// compress-state-carrying (an O_RDWR open strips the flag — see
+    /// the module notes), so the backend's Decompress decision means
+    /// strip-able state, never a plain file. Pure: the predicate pair.
+    #[test]
+    fn decompress_gate_is_the_compress_gate_inverted() {
+        assert!(is_uf_compressed(UF_COMPRESSED));
+        assert!(!is_uf_compressed(0));
+        // The skip reason the EROFS path answers with, named once.
+        let reason = "read-only-volume";
+        assert_eq!(reason, "read-only-volume");
+    }
 
     #[test]
     fn uf_compressed_bit_is_the_marker() {

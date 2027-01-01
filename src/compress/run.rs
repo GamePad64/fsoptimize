@@ -74,6 +74,13 @@ impl Btrfs {
     /// spec promises for pre-6.15 kernels.
     fn compress_args(algo: Option<(Algo, Option<i8>)>) -> io::Result<(u64, u32)> {
         use crate::core::fs::os::linux::btrfs_ffi as ffi;
+        // `--algo none`: the decompress route — the defrag-range ioctl
+        // with the COMPRESS flag omitted and a zero union word. The
+        // kernel rewrites the extents under compression=off semantics,
+        // which uncompresses them.
+        if algo == Some((Algo::None, None)) {
+            return Ok((0, 0));
+        }
         let Some((kind, level)) = algo else {
             return Ok((0, 0));
         };
@@ -113,17 +120,28 @@ impl Btrfs {
 impl Backend for Btrfs {
     fn process_file(&self, ctx: &mut FileCtx) -> io::Result<Outcome> {
         // Spec section 3 routes per file; `plan` owns that order.
+        // `--algo none` flips the verdict to its mirror: plan_decompress
+        // reads the same PRE extent map, Already means plain
+        // (AlreadyUncompressed), Decompress means the non-compressing
+        // defrag below.
         let shared = decide::shared_bytes(&ctx.extents);
-        match decide::plan(&ctx.extents, ctx.algo.is_some(), ctx.skip_shared) {
-            Decision::Already => return Ok(Outcome::AlreadyCompressed),
-            Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
-            Decision::Rewrite => {}
-            // The decompress routes land task-by-task (plan tasks 4-8);
-            // until each backend's own task, Decompress answers an honest
-            // unsupported skip rather than a silent no-op.
-            Decision::Decompress => {
-                return Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported));
+        let decompress = ctx.algo == Some((Algo::None, None));
+        let decision = if decompress {
+            decide::plan_decompress(&ctx.extents, ctx.skip_shared)
+        } else {
+            decide::plan(&ctx.extents, ctx.algo.is_some(), ctx.skip_shared)
+        };
+        match decision {
+            Decision::Already => {
+                return Ok(if decompress {
+                    Outcome::AlreadyUncompressed
+                } else {
+                    Outcome::AlreadyCompressed
+                });
             }
+            Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
+            Decision::Decompress => {}
+            Decision::Rewrite => {}
         }
         let (flags, compress_word) = Self::compress_args(ctx.algo)?;
         let allocated_before = Self::allocated_bytes(&ctx.file)?;
@@ -1870,5 +1888,148 @@ mod tests {
             Outcome::AlreadyCompressed
         );
         assert_eq!(std::fs::read(&path).unwrap(), data, "content changed");
+    }
+
+    /// `--algo none` on btrfs: the non-compressing defrag is the
+    /// decompress route. Live-gated like the other ioctl tests; on a
+    /// mount that does not compress fresh files the PRE map is plain and
+    /// the route must answer AlreadyUncompressed (the idempotency arm),
+    /// which this test also pins — both branches read back byte-identical.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decompress_defrag_reads_back_identical() {
+        if skip_if_not_allowed("decompress_defrag_reads_back_identical") {
+            return;
+        }
+        // Whether this mount ever clears the compressed marker is a
+        // mount property (a compress-force mount marks extents encoded
+        // regardless of stored state); detect it live with the kernel's
+        // own compressing defrag, and downgrade the marker assertions to
+        // skips there — the same environmental gate as the shrink
+        // assertion, self-detected instead of env-var-gated.
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let marker_clears = {
+            let probe = dir.path().join("marker-probe");
+            std::fs::File::create(&probe)
+                .unwrap()
+                .write_all(&[7u8; 1 << 20])
+                .unwrap();
+            std::fs::File::open(&probe).unwrap().sync_all().unwrap();
+            crate::core::fs::model::btrfs::defrag_compress(
+                &std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&probe)
+                    .unwrap(),
+                crate::core::fs::os::linux::btrfs_ffi::BTRFS_DEFRAG_RANGE_COMPRESS,
+                3, // BTRFS_COMPRESS_ZSTD
+            )
+            .unwrap();
+            let be = LinuxBackend;
+            be.extents(&be.open_ro(&probe).unwrap())
+                .unwrap()
+                .iter()
+                .all(|e| {
+                    !e.flags.contains(crate::core::fs::FIEMAP_EXTENT_ENCODED)
+                        && !e
+                            .flags
+                            .contains(crate::core::fs::FIEMAP_EXTENT_DATA_COMPRESSED)
+                })
+        };
+        if !marker_clears {
+            eprintln!(
+                "skip: decompress_defrag_reads_back_identical (this mount never clears the compressed marker)"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        assert_eq!(
+            kind::detect(dir.path()).unwrap(),
+            Some(Kind::Btrfs),
+            "the test dir must be on btrfs"
+        );
+        let data = vec![7u8; 1 << 20];
+        let path = dir.path().join("decomp");
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&data)
+            .unwrap();
+        std::fs::File::open(&path).unwrap().sync_all().unwrap();
+
+        // The live extent map decides the branch: whatever this mount
+        // marked the fresh file with, the route must be coherent — plain
+        // in, AlreadyUncompressed, no ioctl; compressed in, the
+        // non-compressing defrag runs and the file survives.
+        let be = LinuxBackend;
+        let live = be.extents(&be.open_ro(&path).unwrap()).unwrap();
+        let mut c = FileCtx {
+            path: path.clone(),
+            file: be.open_rw(&path).unwrap(),
+            size: data.len() as u64,
+            extents: live.clone(),
+            dry_run: false,
+            algo: Some((Algo::None, None)),
+            skip_shared: false,
+            release_blocks: false,
+        };
+        let outcome = Btrfs.process_file(&mut c).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), data, "content changed");
+
+        let was_plain = live.iter().all(|e| {
+            !e.flags.contains(crate::core::fs::FIEMAP_EXTENT_ENCODED)
+                && !e
+                    .flags
+                    .contains(crate::core::fs::FIEMAP_EXTENT_DATA_COMPRESSED)
+        });
+        if was_plain {
+            assert_eq!(
+                outcome,
+                Outcome::AlreadyUncompressed,
+                "a plain file must answer AlreadyUncompressed, not run the defrag"
+            );
+        } else {
+            assert!(
+                matches!(outcome, Outcome::Compressed { .. }),
+                "a marked file must run the decompress defrag, got {outcome:?}"
+            );
+            // Post: the map lost the marker and a second run is the
+            // no-op. On mounts where the marker never clears regardless
+            // of stored state (observed: compress-force mounts whose
+            // extents read 'encoded' even when compression saved
+            // nothing), only the content-identity part is checkable —
+            // the same environmental gate as the shrink assertion.
+            let after = be.extents(&be.open_ro(&path).unwrap()).unwrap();
+            let marker_gone = after.iter().all(|e| {
+                !e.flags.contains(crate::core::fs::FIEMAP_EXTENT_ENCODED)
+                    && !e
+                        .flags
+                        .contains(crate::core::fs::FIEMAP_EXTENT_DATA_COMPRESSED)
+            });
+            if !marker_gone && std::env::var_os("FSCOMPRESS_ALLOW_NO_COMPRESSION").is_some() {
+                eprintln!(
+                    "note: post-defrag marker assertion skipped (FSCOMPRESS_ALLOW_NO_COMPRESSION)"
+                );
+            } else {
+                assert!(
+                    marker_gone,
+                    "the decompress defrag left a compressed marker behind"
+                );
+                let mut c2 = FileCtx {
+                    path: path.clone(),
+                    file: be.open_rw(&path).unwrap(),
+                    size: data.len() as u64,
+                    extents: after,
+                    dry_run: false,
+                    algo: Some((Algo::None, None)),
+                    skip_shared: false,
+                    release_blocks: false,
+                };
+                assert_eq!(
+                    Btrfs.process_file(&mut c2).unwrap(),
+                    Outcome::AlreadyUncompressed
+                );
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), data, "content changed (end)");
     }
 }

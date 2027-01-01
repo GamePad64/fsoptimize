@@ -163,6 +163,12 @@ pub enum ConfigError {
     BlockSizeNotPowerOfTwo(u32),
     #[error("--min-match ({min_match}) must be at least --block-size ({block_size})")]
     MinMatchTooSmall { min_match: u64, block_size: u32 },
+    /// `--release-blocks` releases f2fs's held clusters after compressing;
+    /// `--algo none` uncompresses. The pair is contradictory.
+    #[error(
+        "--release-blocks and --algo none are contradictory: one releases compressed clusters, the other uncompresses"
+    )]
+    ReleaseBlocksConflictsWithNone,
 }
 
 impl Config {
@@ -248,6 +254,9 @@ impl Config {
                 min_match: self.min_match,
                 block_size: self.block_size,
             });
+        }
+        if self.release_blocks && self.algo == Some((Algo::None, None)) {
+            return Err(ConfigError::ReleaseBlocksConflictsWithNone);
         }
         Ok(())
     }
@@ -450,6 +459,27 @@ mod tests {
         // `release-blocks-unsupported` off f2fs).
         assert!(!parse(&["--compress", "/data"]).release_blocks);
         assert!(parse(&["--compress", "--release-blocks", "/data"]).release_blocks);
+    }
+
+    #[test]
+    fn release_blocks_conflicts_with_algo_none() {
+        // --release-blocks releases f2fs's HELD clusters after compressing;
+        // --algo none uncompresses. Together they are contradictory.
+        assert!(
+            cli(&["--compress", "--algo", "none", "--release-blocks", "/data"]).is_err(),
+            "--algo none and --release-blocks must be a parse-time conflict"
+        );
+        // Without --algo none the pair stays legal.
+        assert!(
+            cli(&[
+                "--compress",
+                "--algo",
+                "zstd:15",
+                "--release-blocks",
+                "/data"
+            ])
+            .is_ok()
+        );
     }
 
     #[test]
