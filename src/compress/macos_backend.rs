@@ -738,9 +738,12 @@ mod tests {
 
     // --- live harness (gated: FSCOMPRESS_MACOS_TEST_DIR) ---
 
-    #[allow(dead_code)] // the live harness needs FSCOMPRESS_MACOS_TEST_DIR set
+    #[allow(dead_code)] // the live harness resolves per environment
     fn test_dir() -> Option<PathBuf> {
-        std::env::var_os("FSCOMPRESS_MACOS_TEST_DIR").map(PathBuf::from)
+        // The volume matrix first: a fresh APFS hdiutil image (no root
+        // needed on macOS). The explicit env dir stays as the override.
+        crate::testsupport::fs_dir("apfs", 256, None, Some("FSCOMPRESS_MACOS"))
+            .or_else(|| std::env::var_os("FSCOMPRESS_MACOS_TEST_DIR").map(PathBuf::from))
     }
 
     #[cfg(target_os = "macos")]

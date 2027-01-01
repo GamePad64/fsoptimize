@@ -38,6 +38,19 @@ impl fmt::Debug for TempVolume {
 
 impl Drop for TempVolume {
     fn drop(&mut self) {
+        // macOS images detach through hdiutil (no umount/loop device of
+        // their own); the Linux path stays umount + losetup -d.
+        #[cfg(target_os = "macos")]
+        if self.mounted {
+            if !dmg_detach(&self.image) {
+                eprintln!(
+                    "WARNING: failed to detach dmg {}; it stays mounted until reboot",
+                    self.image.display()
+                );
+            }
+            let _ = std::fs::remove_file(&self.image);
+            return;
+        }
         if self.mounted {
             let ok = linux_umount(&self.mount);
             if !ok {
@@ -128,27 +141,42 @@ fn linux_detach(dev: &str) -> bool {
 /// Whether the volume matrix can run here: a root helper and the mkfs
 /// binary for `fs` both present.
 pub fn available(fs: &str) -> bool {
-    if !cfg!(target_os = "linux") {
-        return false;
+    match () {
+        // macOS: hdiutil images, no root needed.
+        () if cfg!(target_os = "macos") => {
+            #[cfg(target_os = "macos")]
+            {
+                dmg_available(fs)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        }
+        // Windows: the VHD harness lives in the cfg(windows) child module;
+        // from this unix-gated parent the answer is simply no.
+        () if cfg!(target_os = "windows") => false,
+        () => {
+            if root_cmd().is_none() {
+                return false;
+            }
+            let mkfs = match fs {
+                "btrfs" => "mkfs.btrfs",
+                "ext4" => "mkfs.ext4",
+                "f2fs" => "mkfs.f2fs",
+                "xfs" => "mkfs.xfs",
+                "vfat" => "mkfs.vfat",
+                "ntfs" => "mkfs.ntfs",
+                _ => return false,
+            };
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!("command -v {mkfs}"))
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
     }
-    if root_cmd().is_none() {
-        return false;
-    }
-    let mkfs = match fs {
-        "btrfs" => "mkfs.btrfs",
-        "ext4" => "mkfs.ext4",
-        "f2fs" => "mkfs.f2fs",
-        "xfs" => "mkfs.xfs",
-        "vfat" => "mkfs.vfat",
-        "ntfs" => "mkfs.ntfs",
-        _ => return false,
-    };
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {mkfs}"))
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 /// Creates, formats, and mounts a loop-backed volume of `size_mib`.
@@ -254,9 +282,10 @@ pub fn fs_dir(
     mount_opts: Option<&str>,
     prefix: Option<&str>,
 ) -> Option<PathBuf> {
-    // 1. The loop matrix: create the real volume.
+    // 1. The volume matrix: create the real volume (loop on Linux,
+    //    hdiutil image on macOS).
     if loop_matrix_enabled() && available(fs) {
-        return match volume(fs, size_mib, mount_opts) {
+        return match make_volume(fs, size_mib, mount_opts) {
             Ok(v) => {
                 // Leak the volume deliberately: tests run in one process;
                 // dropping early would unmount under a still-running
@@ -282,3 +311,114 @@ pub fn fs_dir(
     };
     std::env::var_os(env_name).map(PathBuf::from)
 }
+
+/// The platform's volume factory behind [`fs_dir`]: loop+mkfs on Linux,
+/// `hdiutil` image on macOS. (Windows VHDs live in the cfg(windows)
+/// child module; this unix-only parent routes to them through the
+/// windows build's own `available` override.)
+#[allow(unused_variables)] // mount_opts is Linux-only
+fn make_volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<TempVolume> {
+    #[cfg(target_os = "macos")]
+    {
+        dmg_volume(fs, size_mib)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        volume(fs, size_mib, mount_opts)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The macOS route: `hdiutil` disk images (APFS, HFS+, exFAT). No root
+// needed — an ordinary user can create and attach images; the mount
+// appears under /Volumes.
+// ---------------------------------------------------------------------------
+
+/// Whether the macOS image matrix can run here: hdiutil present (always
+/// true on a real macOS host).
+#[cfg(target_os = "macos")]
+pub fn dmg_available(fs: &str) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    matches!(fs, "apfs" | "hfs" | "exfat")
+}
+
+/// Creates, formats, and attaches a `hdiutil` disk image of `fs`.
+/// Returns the volume's mount point (under /Volumes); the caller leaks
+/// or drops `TempVolume` like the Linux fixture — Drop detaches.
+#[cfg(target_os = "macos")]
+pub fn dmg_volume(fs: &str, size_mib: u64) -> io::Result<TempVolume> {
+    let fs_name = match fs {
+        "apfs" => "APFS",
+        "hfs" => "HFS+",
+        "exfat" => "ExFAT",
+        other => return Err(io::Error::other(format!("no dmg fixture for {other}"))),
+    };
+    let image = std::env::temp_dir().join(format!("fsopt-test-{}-{}.dmg", fs, std::process::id()));
+    let create = Command::new("hdiutil")
+        .args([
+            "create",
+            "-size",
+            &format!("{size_mib}m"),
+            "-fs",
+            fs_name,
+            "-volname",
+            &format!("fsopt-{fs}"),
+            "-quiet",
+            &image.to_string_lossy(),
+        ])
+        .output()?;
+    if !create.status.success() {
+        let _ = std::fs::remove_file(&image);
+        return Err(io::Error::other(format!(
+            "hdiutil create failed: {}",
+            String::from_utf8_lossy(&create.stderr)
+        )));
+    }
+    let attach = Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-quiet", &image.to_string_lossy()])
+        .output()?;
+    if !attach.status.success() {
+        let _ = std::fs::remove_file(&image);
+        return Err(io::Error::other(format!(
+            "hdiutil attach failed: {}",
+            String::from_utf8_lossy(&attach.stderr)
+        )));
+    }
+    // The mount point: hdiutil mounts under /Volumes/fsopt-<fs>; find it
+    // from the attach output's last line (the documented stable shape).
+    let out = String::from_utf8_lossy(&attach.stdout);
+    let mount = out
+        .lines()
+        .filter_map(|l| l.split('\t').next_back())
+        .find(|p| p.starts_with("/Volumes/"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/Volumes/fsopt-{fs}")));
+    Ok(TempVolume {
+        mount,
+        loop_dev: None,
+        image,
+        mounted: true,
+    })
+}
+
+/// The macOS Drop arm: `hdiutil detach` instead of umount+losetup -d.
+#[cfg(target_os = "macos")]
+fn dmg_detach(image: &Path) -> bool {
+    Command::new("hdiutil")
+        .args(["detach", "-force", &image.to_string_lossy()])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// The Windows route: VHD disk images (`diskpart` create vdisk + attach;
+// `New-VHD` needs the Hyper-V module, which not every runner has).
+// Filesystems: NTFS always; ReFS/exFAT best-effort (format decides).
+// Declared in the `windows` child module (this file is `#![cfg(unix)]`).
+// ---------------------------------------------------------------------------
+
+#[cfg(all(windows, test))]
+pub mod windows_vhd;
