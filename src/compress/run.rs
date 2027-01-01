@@ -229,17 +229,46 @@ struct NtfsSwapBackend;
 #[cfg(target_os = "linux")]
 impl Backend for NtfsSwapBackend {
     fn process_file(&self, ctx: &mut FileCtx) -> io::Result<Outcome> {
+        // `--algo none`: the decompress route. The same copy-swap, minus
+        // the attribute-set callback — the plain copy overwrites the
+        // compressed state. The probe is not consulted: it answers
+        // whether compress-on-write helps, and this route needs no
+        // compress-on-write.
+        let decompress = ctx.algo == Some((Algo::None, None));
+        if decompress {
+            let decision = decide::plan_decompress(&ctx.extents, ctx.skip_shared);
+            return match decision {
+                decide::Decision::Already => Ok(Outcome::AlreadyUncompressed),
+                decide::Decision::SkipShared { .. } => Ok(Outcome::Skipped(SkipKind::Shared)),
+                decide::Decision::Decompress => {
+                    let allocated_before = allocated_bytes(&ctx.file.metadata()?);
+                    let ranges = decide::data_ranges(&ctx.extents);
+                    crate::core::fs::os::linux::swap::swap_rewrite_with(
+                        &ctx.path,
+                        &ranges,
+                        ctx.dry_run,
+                        None,
+                    )?;
+                    let allocated_after = allocated_bytes(&ctx.file.metadata()?);
+                    Ok(Outcome::Compressed {
+                        logical: ctx.size,
+                        allocated_before,
+                        allocated_after,
+                        // The metric gotcha is the compress route's; a
+                        // plain rewrite moves st_blocks normally.
+                        delta_known: true,
+                        unshared: decide::shared_bytes(&ctx.extents),
+                    })
+                }
+                decide::Decision::Rewrite => unreachable!("plan_decompress cannot answer Rewrite"),
+            };
+        }
         // Decision first (Already/SkipShared identical to SwapRewriteBackend).
         match decide::plan(&ctx.extents, ctx.algo.is_some(), ctx.skip_shared) {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
             Decision::Rewrite => {}
-            // The decompress routes land task-by-task (plan tasks 4-8);
-            // until each backend's own task, Decompress answers an honest
-            // unsupported skip rather than a silent no-op.
-            Decision::Decompress => {
-                return Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported));
-            }
+            Decision::Decompress => unreachable!("handled above"),
         }
         // ntfs3 metric gotcha (spec §2 fact 4): `st_blocks` stays constant
         // across a compressed rewrite on ntfs3, so allocated_before is

@@ -25,8 +25,8 @@ approximated.
 | Tool | Linux | macOS | Windows |
 |---|---|---|---|
 | fsdedup | btrfs, XFS, bcachefs via `FIDEDUPERANGE`; ZFS when its kernel ships it | APFS: whole-file clones — `clonefile(2)`, identical files only; other volumes refuse | **ReFS only**, via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`; other volumes refuse at startup |
-| fsparse | `fallocate(PUNCH_HOLE)` on filesystems that punch — btrfs, XFS, ext4, f2fs | `fcntl(F_PUNCHHOLE)` — APFS, HFS+ | `FSCTL_SET_ZERO_DATA` on sparse-capable volumes (NTFS, ReFS) |
-| fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite), NTFS (ntfs3 ≥ 6.15, `--algo lznt1` via copy-swap), f2fs (`--algo lz4\|zstd\|lzo`; user-mode ioctl or fs-mode copy-swap; `--release-blocks` for real savings — write-locks until RESERVE) | APFS: `--algo lzfse\|zlib` via decmpfs (undocumented Apple format, see KNOWN-ISSUES) | NTFS: `--algo lznt1` (`FSCTL_SET_COMPRESSION`, in-place) or `--algo xpress4k\|xpress8k\|xpress16k\|lzx` (WOF, `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses); ReFS/exFAT/FAT skipped loudly |
+| fsparse | `fallocate(PUNCH_HOLE)` on filesystems that punch — btrfs, XFS, ext4, f2fs; `--materialize` un-sparse via `fallocate(mode=0)` (one call; **ENOSPC warning**: materializing a file with large holes allocates the space they represent — check `--dry-run` first) | `fcntl(F_PUNCHHOLE)` — APFS, HFS+ (`--materialize` deferred: the punch flags are set-only, un-sparse needs a rewrite) | `FSCTL_SET_ZERO_DATA` on sparse-capable volumes (NTFS, ReFS) (`--materialize` deferred, same set-only reason) |
+| fscompress | btrfs (in-place ioctl), ZFS, bcachefs (crash-safe rewrite), NTFS (ntfs3 ≥ 6.15, `--algo lznt1` via copy-swap), f2fs (`--algo lz4\|zstd\|lzo`; user-mode ioctl or fs-mode copy-swap; `--release-blocks` for real savings — write-locks until RESERVE). Decompress (`--algo none`): btrfs (non-compressing defrag), f2fs (`F2FS_IOC_DECOMPRESS_FILE` then flag clear), ntfs3 (flag-less copy-swap); **ZFS/bcachefs: no** — decompression is a dataset-level property there, skipped loudly | APFS: `--algo lzfse\|zlib` via decmpfs (undocumented Apple format, see KNOWN-ISSUES); `--algo none` strips the state via plain copy+rename (read-only/sealed volumes skip loudly) | NTFS: `--algo lznt1` (`FSCTL_SET_COMPRESSION`, in-place) or `--algo xpress4k\|xpress8k\|xpress16k\|lzx` (WOF, `FSCTL_SET_EXTERNAL_BACKING` — the kernel compresses); `--algo none` switches LZNT1 off in place and un-backs WOF files via plain rewrite; ReFS/exFAT/FAT skipped loudly |
 | fsoptimize | all three phases | all three phases; dedup is whole-file clones, compress is decmpfs | sparse phase only; the dedup phase follows the ReFS rule below |
 
 **Sparse and compression compete, not overlap.** On zero runs, compression
@@ -101,6 +101,31 @@ notes (`task-5-report.md`).
 `clonefile` and fscompress decmpfs — are built (see the matrix above and
 KNOWN-ISSUES). The per-OS behavior above is v1; see the design doc's
 wave-2 section for scope.
+
+## Undoing: decompression and materialization
+
+The tool also runs in reverse. `fscompress --algo none` removes the
+filesystem's compression from a file — the mirror of the compress pass,
+with the same walker, reports, and skip semantics (a file without the
+compressed marker answers "already uncompressed", the way a compressed
+file answers "already compressed" in the forward pass). Per filesystem:
+btrfs uncompresses via a non-compressing defrag (note: the extents stay
+marked per the mount's policy, and on a `compress-force` mount the next
+write re-compresses — set the per-file `compression=no` property for a
+persistent undo), f2fs runs `F2FS_IOC_DECOMPRESS_FILE` then clears the
+flag, ntfs3 rewrites without the compressed attribute, APFS strips the
+decmpfs state with a plain copy+rename, NTFS switches the LZNT1
+attribute off in place and un-backs WOF files by plain rewrite (external
+backing is set-only — there is no un-back ioctl). ZFS and bcachefs skip
+loudly: their compression is a dataset-level property.
+
+`fsparse --materialize` is the sparse phase's inverse: it allocates the
+punched holes back into real space (Linux: one `fallocate(mode=0)` per
+file). It runs alone — the punch parameters and the other phases refuse
+the combination at parse time. Mind the direction of the trade: a file
+with 100 GiB of logical holes will ask the disk for 100 GiB when
+materialized; `--dry-run` reports the exact bytes first, and ENOSPC
+fails the file untouched.
 
 ## How it works
 

@@ -16,6 +16,7 @@ use crate::core::walk::{self, WalkEntry, WalkParams, WalkStream};
 use rayon::prelude::*;
 
 use crate::sparse::cache::Cache;
+use crate::sparse::materialize;
 use crate::sparse::probe::{PunchSupport, filesystem_name};
 use crate::sparse::process::{self, Ctx, FileOutcome, RealPunch};
 
@@ -114,6 +115,11 @@ pub struct Engine<'a> {
     /// filesystem block size, per device.
     pub min_hole_size: Option<u64>,
     pub dry_run: bool,
+    /// Un-sparse mode (`--materialize`): allocate the holes instead of
+    /// punching zero runs. Linux: one fallocate(mode=0) per file; the
+    /// report's `bytes_released` reads as the bytes the run would
+    /// allocate (the hole sum) under a dry run.
+    pub materialize: bool,
     pub cache: Option<&'a Cache>,
     /// This run's cache epoch (bumped once per run, alongside `cache`).
     /// A dry run passes `None`: it stamps nothing.
@@ -269,6 +275,18 @@ fn process_entry(
         min_hole_size: engine.min_hole_size.unwrap_or(block_size),
         dry_run: engine.dry_run,
     };
+    // `--materialize`: the un-sparse direction. No cache (the punch
+    // cache's rows answer "where are the zero runs", not "where are the
+    // holes"), no epoch, no punch — the file is opened, its extent map
+    // taken, the hole sum is the dry-run figure or the fallocate target.
+    #[cfg(target_os = "linux")]
+    if engine.materialize {
+        return materialize_entry(engine, &entry.path);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if engine.materialize {
+        let _ = engine;
+    }
     // The epoch travels as-is: `None` under a dry run (nothing is stamped)
     // and every cache write in the pipeline requires both halves present.
     // No placeholder, or a mistake could stamp a fake epoch.
@@ -296,6 +314,59 @@ fn skip_reason(e: &io::Error) -> SkipReason {
         SkipReason::UnsupportedFs
     } else {
         SkipReason::IoError
+    }
+}
+
+/// The `--materialize` per-file path: the extent map decides, the hole
+/// sum is the dry-run figure, `fallocate(mode=0)` (Linux) is the act.
+/// The counters reuse the punch vocabulary: `runs` counts the file,
+/// `bytes_released` reads as the bytes allocated (or to be allocated).
+/// The `--materialize` per-file path. Linux-only in this build: the
+/// fallocate route. Windows/macOS materialize through a rewrite layered
+/// on the compress phase's copy-swap (their punch flags are set-only) —
+/// deferred until their phases grow the flag.
+#[cfg(target_os = "linux")]
+fn materialize_entry(engine: &Engine, path: &std::path::Path) -> Result<FileOutcome, SkipReason> {
+    use crate::core::fs::FsBackend as _;
+    let backend = crate::core::fs::os::linux::LinuxBackend;
+    let handle = backend.open_rw(path).map_err(|e| {
+        tracing::warn!(path = %path.display(), error = %e, "cannot open for materialize");
+        skip_reason(&e)
+    })?;
+    let extents = backend.extents(&handle).map_err(|e| {
+        tracing::warn!(path = %path.display(), error = %e, "cannot read extents");
+        skip_reason(&e)
+    })?;
+    let size = handle.metadata().map_err(|e| skip_reason(&e))?.len();
+    let needed = materialize::required_bytes(size, &extents);
+    if needed == 0 {
+        // Fully dense: nothing to allocate.
+        return Ok(FileOutcome {
+            runs: 0,
+            bytes_released: 0,
+            bytes_read: size,
+            warm: false,
+        });
+    }
+    if engine.dry_run {
+        return Ok(FileOutcome {
+            runs: 1,
+            bytes_released: needed,
+            bytes_read: 0,
+            warm: false,
+        });
+    }
+    match materialize::materialize_range(&handle, size) {
+        Ok(()) => Ok(FileOutcome {
+            runs: 1,
+            bytes_released: needed,
+            bytes_read: 0,
+            warm: false,
+        }),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "materialize failed; skipping");
+            Err(skip_reason(&e))
+        }
     }
 }
 
@@ -419,6 +490,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: false,
+            materialize: false,
             cache: None,
             epoch: None,
             punch_support: &punch,
@@ -458,6 +530,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: true,
+            materialize: false,
             cache: None,
             epoch: None,
             punch_support: &punch,
@@ -479,6 +552,86 @@ mod tests {
     }
 
     #[test]
+    fn materialize_reallocates_the_punched_hole() {
+        if skip_if_punch_not_allowed("materialize_reallocates_the_punched_hole") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(test_dir()).unwrap();
+        let punch = PunchSupport::new();
+        if !punch.supported(&dir.path()).unwrap_or(false) {
+            eprintln!("skip: materialize_reallocates_the_punched_hole (no punch support)");
+            return;
+        }
+        // Punch first: the file loses its 128K middle.
+        let (path, data) = one_hole_file(dir.path(), "m");
+        {
+            let f = File::options().read(true).write(true).open(&path).unwrap();
+            crate::sparse::punch::punch_range(&f, 64 * KIB, 128 * KIB).expect("a real punch");
+            f.sync_all().unwrap();
+        }
+        let punched = std::fs::metadata(&path).unwrap().st_blocks();
+        assert!(
+            punched < 512,
+            "the punch must have released blocks (st_blocks 512 expected full): {punched}"
+        );
+
+        // Dry-run materialize: reports the bytes it would allocate, writes
+        // nothing.
+        let engine = Engine {
+            paths: &[dir.path().to_path_buf()],
+            excludes: &[],
+            one_file_system: false,
+            min_hole_size: None,
+            dry_run: true,
+            materialize: true,
+            cache: None,
+            epoch: None,
+            punch_support: &punch,
+            hashfile_ids: Vec::new(),
+            progress: &(),
+            jobs: 2,
+            stop: stop_flag(false),
+        };
+        let summary = run(&engine).expect("the dry run succeeds");
+        assert_eq!(summary.bytes_released, 128 * KIB, "the hole sum");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().st_blocks(),
+            punched,
+            "a dry run allocates nothing"
+        );
+
+        // The real materialize: st_blocks returns to the full file.
+        let engine = Engine {
+            paths: &[dir.path().to_path_buf()],
+            excludes: &[],
+            one_file_system: false,
+            min_hole_size: None,
+            dry_run: false,
+            materialize: true,
+            cache: None,
+            epoch: None,
+            punch_support: &punch,
+            hashfile_ids: Vec::new(),
+            progress: &(),
+            jobs: 2,
+            stop: stop_flag(false),
+        };
+        let summary = run(&engine).expect("the materialize succeeds");
+        assert_eq!(summary.processed, 1);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().st_blocks(),
+            512,
+            "the file is fully allocated again (256K in 512-byte sectors)"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), data, "content unchanged");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            data.len() as u64,
+            "size unchanged"
+        );
+    }
+
+    #[test]
     fn a_stop_pre_set_interrupts_with_zero_punches() {
         // The plan's deterministic 130 case: with the stop flag already
         // up, the walk processes nothing, punches nothing, and reports an
@@ -493,6 +646,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: false,
+            materialize: false,
             cache: None,
             epoch: None,
             punch_support: &punch,
@@ -528,6 +682,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: false,
+            materialize: false,
             cache: None,
             epoch: None,
             punch_support: &punch,
@@ -567,6 +722,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: false,
+            materialize: false,
             cache: Some(&cache),
             epoch: Some(epoch1),
             punch_support: &punch,
@@ -586,6 +742,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: false,
+            materialize: false,
             cache: Some(&cache),
             epoch: Some(epoch2),
             punch_support: &punch,
@@ -630,6 +787,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: false,
+            materialize: false,
             cache: Some(&cache),
             epoch: Some(e2),
             punch_support: &punch,
@@ -653,6 +811,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: false,
+            materialize: false,
             cache: Some(&cache),
             epoch: Some(e3),
             punch_support: &punch,
@@ -710,6 +869,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: true,
+            materialize: false,
             cache: Some(&cache),
             epoch: Some(e1 + 1), // the shape the old main() handed over
             punch_support: &punch,
@@ -766,6 +926,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: true,
+            materialize: false,
             cache: Some(&cache),
             epoch: None, // a dry run never bumps the epoch
             punch_support: &punch,
@@ -821,6 +982,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: false,
+            materialize: false,
             cache: None,
             epoch: None,
             punch_support: &unsupported,
@@ -855,6 +1017,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: false,
+            materialize: false,
             cache: None,
             epoch: None,
             punch_support: &punch,
@@ -928,6 +1091,7 @@ mod tests {
             one_file_system: false,
             min_hole_size: Some(4096),
             dry_run: false,
+            materialize: false,
             cache: Some(&cache),
             epoch: Some(e1),
             punch_support: &punch,

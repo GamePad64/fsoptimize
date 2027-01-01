@@ -68,6 +68,16 @@ pub struct Args {
     #[arg(long)]
     pub release_blocks: bool,
 
+    /// Sparse phase's inverse: materialize punched holes back into real
+    /// allocated space (un-sparse). Linux: one `fallocate(mode=0)` per
+    /// file; Windows/macOS: a plain rewrite. Incompatible with the punch
+    /// parameters and with the spend-side phases (`--compress`,
+    /// `--dedup`) — this is the recover direction, it runs alone.
+    /// Beware: materializing a file whose holes are large allocates the
+    /// disk space they represent — check `--dry-run` first.
+    #[arg(long)]
+    pub materialize: bool,
+
     /// Dedup phase: ignore matches shorter than this, e.g. 64K
     #[arg(long, value_name = "SZ", default_value = "64K")]
     pub min_match: String,
@@ -130,6 +140,8 @@ pub struct Config {
     /// Compress phase: release f2fs's held clusters after compressing
     /// (see the flag's doc above for the write-lock caveat).
     pub release_blocks: bool,
+    /// Sparse phase's inverse: un-sparse, materialize the holes.
+    pub materialize: bool,
     pub min_match: u64,
     pub block_size: u32,
     pub anchor_rate: u32,
@@ -169,6 +181,10 @@ pub enum ConfigError {
         "--release-blocks and --algo none are contradictory: one releases compressed clusters, the other uncompresses"
     )]
     ReleaseBlocksConflictsWithNone,
+    /// `--materialize` is the recover direction; it runs alone — the
+    /// punch parameters and the spend-side phases do not compose with it.
+    #[error("--materialize runs alone: it conflicts with --min-hole-size, --compress and --dedup")]
+    MaterializeConflicts,
 }
 
 impl Config {
@@ -217,6 +233,7 @@ impl Config {
             algo,
             skip_shared: args.skip_shared,
             release_blocks: args.release_blocks,
+            materialize: args.materialize,
             min_match,
             block_size,
             anchor_rate: args.anchor_rate,
@@ -257,6 +274,13 @@ impl Config {
         }
         if self.release_blocks && self.algo == Some((Algo::None, None)) {
             return Err(ConfigError::ReleaseBlocksConflictsWithNone);
+        }
+        if self.materialize
+            && (self.min_hole_size.is_some()
+                || self.phases.contains(&Phase::Compress)
+                || self.phases.contains(&Phase::Dedup))
+        {
+            return Err(ConfigError::MaterializeConflicts);
         }
         Ok(())
     }
@@ -480,6 +504,34 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn materialize_conflicts_are_parse_time_errors() {
+        // The punch parameters make no sense for un-sparse...
+        assert!(
+            cli(&[
+                "--sparse",
+                "--materialize",
+                "--min-hole-size",
+                "4K",
+                "/data"
+            ])
+            .is_err(),
+            "--materialize with --min-hole-size must be a parse-time conflict"
+        );
+        // ...and the other phases are spend-side; undo is recover-side.
+        assert!(
+            cli(&["--sparse", "--materialize", "--compress", "/data"]).is_err(),
+            "--materialize with --compress must be a parse-time conflict"
+        );
+        assert!(
+            cli(&["--sparse", "--materialize", "--dedup", "/data"]).is_err(),
+            "--materialize with --dedup must be a parse-time conflict"
+        );
+        // Alone with the sparse phase it parses.
+        let cfg = parse(&["--sparse", "--materialize", "/data"]);
+        assert!(cfg.materialize);
     }
 
     #[test]

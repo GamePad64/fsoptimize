@@ -194,6 +194,7 @@ impl PhaseDriver for RealDriver {
             one_file_system: cfg.one_file_system,
             min_hole_size: cfg.min_hole_size,
             dry_run: cfg.dry_run,
+            materialize: cfg.materialize,
             cache: cache.as_ref(),
             epoch,
             punch_support: &punch_support,

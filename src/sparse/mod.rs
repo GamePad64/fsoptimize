@@ -6,6 +6,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod materialize;
 pub mod probe;
 pub mod process;
 pub mod punch;
