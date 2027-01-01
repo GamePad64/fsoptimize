@@ -285,7 +285,7 @@ mod tests {
     /// is btrfs with working unprivileged dedup, so by default the tests
     /// must run and fail for real if something is wrong.
     fn skip_if_dedup_not_allowed(test: &str) -> bool {
-        if std::env::var_os("FSDEDUP_ALLOW_NO_DEDUP").is_some() {
+        if crate::testsupport::live_fs_skipped("FSDEDUP_ALLOW_NO_DEDUP", "btrfs") {
             eprintln!(
                 "skip: {test} (FSDEDUP_ALLOW_NO_DEDUP is set; this filesystem is assumed to lack dedup support)"
             );

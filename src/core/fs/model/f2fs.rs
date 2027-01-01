@@ -807,10 +807,19 @@ mod tests {
         assert!(!probe_verdict(false, 0).supported);
     }
 
-    // --- live harness (gated: FSCOMPRESS_F2FS_TEST_DIR) ---
+    // --- live harness (loop matrix first, then FSCOMPRESS_F2FS_TEST_DIR) ---
 
     fn test_dir() -> Option<PathBuf> {
-        std::env::var_os("FSCOMPRESS_F2FS_TEST_DIR").map(PathBuf::from)
+        // The loop volume carries f2fs's compression mount options —
+        // without compress_algorithm the probe would honestly answer
+        // unsupported, which is not the case these tests are about.
+        crate::testsupport::fs_dir(
+            "f2fs",
+            256,
+            Some("compress_algorithm=lz4,compress_mode=user"),
+            None,
+        )
+        .or_else(|| std::env::var_os("FSCOMPRESS_F2FS_TEST_DIR").map(PathBuf::from))
     }
 
     fn extents_of(path: &Path) -> Vec<crate::core::fs::Extent> {

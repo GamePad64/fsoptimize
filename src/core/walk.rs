@@ -165,9 +165,13 @@ mod tests {
     use std::io::Write;
 
     fn test_root() -> std::path::PathBuf {
-        std::env::var("FSDEDUP_TEST_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        crate::testsupport::fs_dir("btrfs", 256, None, Some("FSDEDUP"))
+            .or_else(|| {
+                std::env::var("FSDEDUP_TEST_DIR")
+                    .map(std::path::PathBuf::from)
+                    .ok()
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
 
     fn write(dir: &std::path::Path, name: &str, len: usize) -> std::path::PathBuf {

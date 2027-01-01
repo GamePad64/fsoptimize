@@ -157,9 +157,13 @@ mod tests {
 
     #[test]
     fn probe_reports_dedup_support_and_block_size() {
-        let dir = std::env::var("FSDEDUP_TEST_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let dir = crate::testsupport::fs_dir("btrfs", 256, None, Some("FSDEDUP"))
+            .or_else(|| {
+                std::env::var("FSDEDUP_TEST_DIR")
+                    .map(std::path::PathBuf::from)
+                    .ok()
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
         let caps = probe(&dir).expect("the probe must not return an error");
 
         assert!(caps.block_size > 0);
@@ -176,9 +180,14 @@ mod tests {
 
     #[test]
     fn probe_does_not_leave_files_behind() {
-        let dir =
-            tempfile::tempdir_in(std::env::var("FSDEDUP_TEST_DIR").unwrap_or_else(|_| ".".into()))
-                .unwrap();
+        let base = crate::testsupport::fs_dir("btrfs", 256, None, Some("FSDEDUP"))
+            .or_else(|| {
+                std::env::var("FSDEDUP_TEST_DIR")
+                    .map(std::path::PathBuf::from)
+                    .ok()
+            })
+            .unwrap_or_else(|| ".".into());
+        let dir = tempfile::tempdir_in(base).unwrap();
         let _ = probe(dir.path()).unwrap();
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(left.is_empty(), "the probe left debris behind: {left:?}");

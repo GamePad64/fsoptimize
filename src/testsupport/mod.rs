@@ -216,3 +216,69 @@ fn mount_point(fs: &str) -> io::Result<PathBuf> {
 pub fn loop_matrix_enabled() -> bool {
     std::env::var_os("FSOPTIMIZE_LOOP_MATRIX").is_some()
 }
+
+/// Whether a live-FS test may run: either the host's own filesystem
+/// serves (no ALLOW gate set), or the loop matrix will provision a real
+/// volume. The skip fires only when the allow-gate is set AND the loop
+/// fixture cannot run — so CI with the matrix on executes the test
+/// against the loop volume instead of skipping it.
+pub fn live_fs_skipped(allow_var: &str, fs: &str) -> bool {
+    if std::env::var_os(allow_var).is_none() {
+        return false;
+    }
+    if loop_matrix_enabled() && available(fs) {
+        eprintln!("run: {allow_var} is set but the loop matrix can provision {fs}; running");
+        return false;
+    }
+    true
+}
+
+/// The live-test directory for filesystem `fs`, resolved in one place
+/// for every model's live tests. Order of preference:
+///
+/// 1. The loop matrix (`FSOPTIMIZE_LOOP_MATRIX=1`, root + mkfs present):
+///    a fresh loop-backed volume of that filesystem — tests run against
+///    the real kernel driver no matter what the host's own filesystem
+///    is, and the volume is torn down on drop.
+/// 2. The explicit env dir (`{PREFIX}_{FS-UPPER}_TEST_DIR`): a
+///    developer-provided already-mounted volume (the pre-loop-matrix
+///    convention, still honored).
+/// 3. `None`: the caller skips the live test — the loud, honest skip.
+///
+/// `prefix` is the env family ("FSCOMPRESS", "FSDEDUP"); the btrfs
+/// tests' bare `FSCOMPRESS_TEST_DIR` stays as the legacy spelling for
+/// `fs = "btrfs"`, prefix `None`.
+pub fn fs_dir(
+    fs: &str,
+    size_mib: u64,
+    mount_opts: Option<&str>,
+    prefix: Option<&str>,
+) -> Option<PathBuf> {
+    // 1. The loop matrix: create the real volume.
+    if loop_matrix_enabled() && available(fs) {
+        return match volume(fs, size_mib, mount_opts) {
+            Ok(v) => {
+                // Leak the volume deliberately: tests run in one process;
+                // dropping early would unmount under a still-running
+                // test. The OS reclaims images in /tmp; the loop device
+                // is detached at process exit by the runner's cleanup
+                // (losetup -D) — and leaked loops with no mount are
+                // harmless.
+                let mount = v.mount.clone();
+                std::mem::forget(v);
+                Some(mount)
+            }
+            Err(e) => {
+                eprintln!("warn: loop volume for {fs} failed to set up: {e}; falling back");
+                None
+            }
+        };
+    }
+    // 2. The explicit env dir.
+    let env_name = match (prefix, fs) {
+        (Some(p), f) => format!("{}_{}_TEST_DIR", p, f.to_uppercase()),
+        (None, "btrfs") => "FSCOMPRESS_TEST_DIR".to_string(),
+        (None, f) => format!("FSCOMPRESS_{}_TEST_DIR", f.to_uppercase()),
+    };
+    std::env::var_os(env_name).map(PathBuf::from)
+}

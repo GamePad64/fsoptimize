@@ -106,8 +106,11 @@ mod tests {
     use crate::core::fs::{FsBackend, os::linux::LinuxBackend};
 
     fn test_dir() -> PathBuf {
-        std::env::var_os("FSCOMPRESS_TEST_DIR")
-            .map(PathBuf::from)
+        // The loop matrix first (a fresh real btrfs volume), then the
+        // explicit env dir, then the host's own filesystem (the original
+        // convention: the repo lives on btrfs on the dev machine).
+        crate::testsupport::fs_dir("btrfs", 256, None, None)
+            .or_else(|| std::env::var_os("FSCOMPRESS_TEST_DIR").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
@@ -117,7 +120,7 @@ mod tests {
     /// CI runners (ext4) skip them via the same env gate the tool-side
     /// tests use (`FSCOMPRESS_ALLOW_NO_BTRFS`, set in build.yml).
     fn skip_if_not_allowed(test: &str) -> bool {
-        if std::env::var_os("FSCOMPRESS_ALLOW_NO_BTRFS").is_some() {
+        if crate::testsupport::live_fs_skipped("FSCOMPRESS_ALLOW_NO_BTRFS", "btrfs") {
             eprintln!(
                 "skip: {test} (FSCOMPRESS_ALLOW_NO_BTRFS is set; this machine is assumed to lack btrfs)"
             );
@@ -219,7 +222,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn share_range_shares_identical_files_through_the_trait() {
-        if std::env::var_os("FSDEDUP_ALLOW_NO_DEDUP").is_some() {
+        if crate::testsupport::live_fs_skipped("FSDEDUP_ALLOW_NO_DEDUP", "btrfs") {
             eprintln!(
                 "skip: share_range_shares_identical_files_through_the_trait (FSDEDUP_ALLOW_NO_DEDUP is set)"
             );
@@ -246,7 +249,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn share_range_reports_different_content_as_an_error() {
-        if std::env::var_os("FSDEDUP_ALLOW_NO_DEDUP").is_some() {
+        if crate::testsupport::live_fs_skipped("FSDEDUP_ALLOW_NO_DEDUP", "btrfs") {
             eprintln!(
                 "skip: share_range_reports_different_content_as_an_error (FSDEDUP_ALLOW_NO_DEDUP is set)"
             );

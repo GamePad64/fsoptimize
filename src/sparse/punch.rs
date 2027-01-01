@@ -113,7 +113,7 @@ mod tests {
     /// them all on any regression in that code (fsdedup's
     /// `FSDEDUP_ALLOW_NO_DEDUP` rationale, spec §6 / KNOWN-ISSUES).
     fn skip_if_punch_not_allowed(test: &str) -> bool {
-        if std::env::var_os("FSPARSE_ALLOW_NO_PUNCH").is_some() {
+        if crate::testsupport::live_fs_skipped("FSPARSE_ALLOW_NO_PUNCH", "btrfs") {
             eprintln!(
                 "skip: {test} (FSPARSE_ALLOW_NO_PUNCH is set; this \
                  filesystem is assumed to lack punch support)"

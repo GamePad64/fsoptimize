@@ -149,8 +149,11 @@ mod tests {
     /// when the tests run on a machine whose cwd is not on btrfs.
     #[cfg(target_os = "linux")]
     fn test_dir() -> PathBuf {
-        std::env::var_os("FSCOMPRESS_TEST_DIR")
-            .map(PathBuf::from)
+        // The loop matrix first (a fresh real btrfs volume), then the
+        // explicit env dir, then the host's own filesystem (the original
+        // convention: the repo lives on btrfs on the dev machine).
+        crate::testsupport::fs_dir("btrfs", 256, None, None)
+            .or_else(|| std::env::var_os("FSCOMPRESS_TEST_DIR").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
@@ -160,7 +163,7 @@ mod tests {
     /// default the tests must run and fail for real if something is wrong.
     #[cfg(target_os = "linux")]
     fn skip_if_not_allowed(test: &str) -> bool {
-        if std::env::var_os("FSCOMPRESS_ALLOW_NO_BTRFS").is_some() {
+        if crate::testsupport::live_fs_skipped("FSCOMPRESS_ALLOW_NO_BTRFS", "btrfs") {
             eprintln!(
                 "skip: {test} (FSCOMPRESS_ALLOW_NO_BTRFS is set; this machine is assumed to lack btrfs)"
             );
