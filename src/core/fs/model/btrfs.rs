@@ -113,6 +113,20 @@ mod tests {
 
     // --- route selection, retargeted at the trait (Task 3) ---
 
+    /// The live btrfs tests need a real btrfs mount under `test_dir`;
+    /// CI runners (ext4) skip them via the same env gate the tool-side
+    /// tests use (`FSCOMPRESS_ALLOW_NO_BTRFS`, set in build.yml).
+    fn skip_if_not_allowed(test: &str) -> bool {
+        if std::env::var_os("FSCOMPRESS_ALLOW_NO_BTRFS").is_some() {
+            eprintln!(
+                "skip: {test} (FSCOMPRESS_ALLOW_NO_BTRFS is set; this machine is assumed to lack btrfs)"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     #[test]
     fn btrfs_compress_route_is_defrag() {
         assert!(matches!(
@@ -152,6 +166,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_plain_defrag_reporting_eopnotsupp_is_an_error_not_a_refusal() {
+        if skip_if_not_allowed("a_plain_defrag_reporting_eopnotsupp_is_an_error_not_a_refusal") {
+            return;
+        }
         // flags without the COMPRESS bit: an EOPNOTSUPP there means
         // something else, so it must propagate as an error.
         let dir = tempfile::tempdir_in(test_dir()).unwrap();
@@ -175,6 +192,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn detect_routes_btrfs_to_the_btrfs_model() {
+        if skip_if_not_allowed("detect_routes_btrfs_to_the_btrfs_model") {
+            return;
+        }
         let dir = tempfile::tempdir_in(test_dir()).unwrap();
         assert_eq!(
             kind::detect(dir.path()).unwrap(),

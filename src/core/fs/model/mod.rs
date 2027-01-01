@@ -124,15 +124,16 @@ pub fn detect(path: &Path) -> DetectedFs {
 mod tests {
     #[test]
     fn detect_unknown_fs_is_unsupported_everywhere() {
-        // tmpdir on the test host's FS. If the host FS maps to a Kind
-        // other than btrfs, the compress/share axes are still None: no
-        // other FS model is wired yet.
+        // tmpdir on the test host's FS. If the host FS maps to no Kind at
+        // all, every axis is None — the unknown-fs contract. Known kinds
+        // (btrfs here, NTFS/APFS on their native runners) route their
+        // models, so the assertion is scoped to the unknown case.
         let dir = tempfile::tempdir().unwrap();
         let d = super::detect(dir.path());
-        if d.kind != Some(crate::core::fs::kind::Kind::Btrfs) {
+        if d.kind.is_none() {
             assert!(d.compress.is_none());
             assert!(d.share.is_none());
+            assert!(d.sparse.is_none());
         }
-        assert!(d.sparse.is_none());
     }
 }

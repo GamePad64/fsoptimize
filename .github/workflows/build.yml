@@ -71,9 +71,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq btrfs-progs f2fs-tools xfsprogs e2fsprogs dosfstools ntfs-3g
 
+      - name: Install cargo-nextest
+        if: ${{ !matrix.cross }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       - name: Tests (host target only)
         if: ${{ !matrix.cross }}
-        run: cargo test --release
+        run: cargo nextest run --release
         env:
           FSCOMPRESS_ALLOW_NO_COMPRESSION: "1"
           FSCOMPRESS_ALLOW_NO_BTRFS: "1"
