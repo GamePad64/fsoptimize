@@ -279,10 +279,9 @@ mod tests {
 /// back from the data, the dry run's no-write promise, and the stop flag.
 /// The environment gates follow the family's convention (fscompress's
 /// suite): skip only explicitly, and honor the appliance's own gates.
-// The end-to-end suite drives the real Linux phases (FIEMAP, fallocate,
-// the btrfs ioctls); on other targets there is nothing live to compose
-// yet, so the module is built where the machinery is.
-#[cfg(all(test, target_os = "linux"))]
+// Volume fixtures for every platform: loop devices (Linux), hdiutil
+// images (macOS), VHDs (Windows) — the module self-gates by its own
+// `#![cfg(unix)]`/child-module cfgs, so it compiles everywhere tests do.
 #[cfg(test)]
 mod testsupport;
 

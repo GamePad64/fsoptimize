@@ -188,7 +188,20 @@ pub fn volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<T
     let Some(root) = root_cmd() else {
         return Err(io::Error::other("no root helper (sudo -n/pkexec)"));
     };
-    let image = std::env::temp_dir().join(format!("fsopt-test-{}-{}.img", fs, std::process::id()));
+    // Unique per call (pid + counter): the CI walk runs tests in
+    // parallel, and a fixed per-fs mount point made concurrent volumes
+    // share (and delete under) each other's tempdirs — the
+    // PermissionDenied/NotFound pair the first matrix run produced.
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static VOLUME_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = VOLUME_SEQ.fetch_add(1, Relaxed);
+    let image = std::env::temp_dir().join(format!(
+        "fsopt-test-{}-{}-{}.img",
+        fs,
+        std::process::id(),
+        seq
+    ));
+    let mnt = std::env::temp_dir().join(format!("fsopt-mnt-{}-{}-{}", fs, std::process::id(), seq));
     // The inner script must keep its own $()/$L expansion: single-quote
     // it for the outer sh so the unprivileged shell does not expand
     // $(losetup …) before sudo runs it.
@@ -196,11 +209,11 @@ pub fn volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<T
     // empty stderr told us only WHICH command vanished — the markers
     // answer it in the next run's output.
     let inner = format!(
-        "set -x; truncate -s {size_mib}M '{img}' && {mkfs} '{img}' && L=$(losetup --find --show '{img}') && mkdir -p '{mnt}' && mount -t {fs} \"$L\" '{mnt}' {opts} && chmod 777 '{mnt}' && echo \"$L\"",
+        "set -x; truncate -s {size_mib}M '{img}' && {mkfs} '{img}' && L=$(losetup --find --show '{img}') && mkdir -p '{mnt}' && mount -t {fs} \"$L\" '{mnt}' {opts} && chmod 777 '{mnt}' && echo \"{mnt}\\t\\$L\"",
         size_mib = size_mib,
         img = image.display(),
         mkfs = mkfs(fs)?,
-        mnt = mount_point(fs)?.display(),
+        mnt = mnt.display(),
         opts = mount_opts.map(|o| format!("-o {o}")).unwrap_or_default(),
     );
     // root may be "sudo -n" (two words): split into program + args and
@@ -223,20 +236,19 @@ pub fn volume(fs: &str, size_mib: u64, mount_opts: Option<&str>) -> io::Result<T
             String::from_utf8_lossy(&out.stdout),
         )));
     }
-    let loop_dev = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // The script echoes "<mount>\t<loopdev>" — split on the tab.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (mount, loop_dev) = match stdout.trim().split_once('\t') {
+        Some((m, l)) => (PathBuf::from(m), l.to_string()),
+        // The pre-tab-echo shape (older scripts): derive both.
+        None => (mnt, stdout.trim().to_string()),
+    };
     Ok(TempVolume {
-        mount: mount_point(fs)?,
+        mount,
         loop_dev: Some(loop_dev),
         image,
         mounted: true,
     })
-}
-
-/// Stable per-fs mount point under the system temp dir.
-fn mount_point(fs: &str) -> io::Result<PathBuf> {
-    let p = std::env::temp_dir().join(format!("fsopt-mnt-{fs}"));
-    std::fs::create_dir_all(&p)?;
-    Ok(p)
 }
 
 /// The loop-matrix opt-in gate: loop volumes are created only when this
