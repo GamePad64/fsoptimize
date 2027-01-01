@@ -413,6 +413,15 @@ mod tests {
     #[test]
     fn algo_parsing_delegates_to_fscompress() {
         assert_eq!(
+            parse(&["--algo", "none", "/data"]).algo,
+            Some((Algo::None, None)),
+            "--algo none is the decompress request, accepted like any algorithm"
+        );
+        assert!(
+            cli(&["--algo", "none:5", "/data"]).is_err(),
+            "none takes no level"
+        );
+        assert_eq!(
             parse(&["--algo", "zstd:-1", "/data"]).algo,
             Some((Algo::Zstd, Some(-1)))
         );

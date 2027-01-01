@@ -182,6 +182,12 @@ impl NtfsBackend {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
             Decision::Rewrite => {}
+            // The decompress routes land task-by-task (plan tasks 4-8);
+            // until each backend's own task, Decompress answers an honest
+            // unsupported skip rather than a silent no-op.
+            Decision::Decompress => {
+                return Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported));
+            }
         }
 
         // 3. The on-disk size is the metric, before the ioctl so the
@@ -235,6 +241,12 @@ impl NtfsBackend {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
             Decision::Rewrite => {}
+            // The decompress routes land task-by-task (plan tasks 4-8);
+            // until each backend's own task, Decompress answers an honest
+            // unsupported skip rather than a silent no-op.
+            Decision::Decompress => {
+                return Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported));
+            }
         }
 
         // 2. The allocation is the metric, before the ioctl (see the

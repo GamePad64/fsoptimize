@@ -145,6 +145,12 @@ impl Backend for MacosBackend {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
             Decision::Rewrite => {}
+            // The decompress routes land task-by-task (plan tasks 4-8);
+            // until each backend's own task, Decompress answers an honest
+            // unsupported skip rather than a silent no-op.
+            Decision::Decompress => {
+                return Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported));
+            }
         }
         // 3. The floor and the ceiling: the floor decision moved into the
         //    APFS model's per_file_policy (task 8) — the backend consults

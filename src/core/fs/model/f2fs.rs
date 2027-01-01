@@ -436,6 +436,12 @@ impl Backend for F2fsBackend {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
             Decision::Rewrite => {}
+            // The decompress routes land task-by-task (plan tasks 4-8);
+            // until each backend's own task, Decompress answers an honest
+            // unsupported skip rather than a silent no-op.
+            Decision::Decompress => {
+                return Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported));
+            }
         }
         // 2. The volume probe (cached per st_dev). The mode it records
         //    (user vs fs) is diagnostic only — both routes share the

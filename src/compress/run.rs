@@ -118,6 +118,12 @@ impl Backend for Btrfs {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
             Decision::Rewrite => {}
+            // The decompress routes land task-by-task (plan tasks 4-8);
+            // until each backend's own task, Decompress answers an honest
+            // unsupported skip rather than a silent no-op.
+            Decision::Decompress => {
+                return Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported));
+            }
         }
         let (flags, compress_word) = Self::compress_args(ctx.algo)?;
         let allocated_before = Self::allocated_bytes(&ctx.file)?;
@@ -157,6 +163,12 @@ impl Backend for SwapRewriteBackend {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
             Decision::Rewrite => {}
+            // The decompress routes land task-by-task (plan tasks 4-8);
+            // until each backend's own task, Decompress answers an honest
+            // unsupported skip rather than a silent no-op.
+            Decision::Decompress => {
+                return Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported));
+            }
         }
         let allocated_before = allocated_bytes(&ctx.file.metadata()?);
         let ranges = decide::data_ranges(&ctx.extents);
@@ -204,6 +216,12 @@ impl Backend for NtfsSwapBackend {
             Decision::Already => return Ok(Outcome::AlreadyCompressed),
             Decision::SkipShared { .. } => return Ok(Outcome::Skipped(SkipKind::Shared)),
             Decision::Rewrite => {}
+            // The decompress routes land task-by-task (plan tasks 4-8);
+            // until each backend's own task, Decompress answers an honest
+            // unsupported skip rather than a silent no-op.
+            Decision::Decompress => {
+                return Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported));
+            }
         }
         // ntfs3 metric gotcha (spec §2 fact 4): `st_blocks` stays constant
         // across a compressed rewrite on ntfs3, so allocated_before is
@@ -325,6 +343,29 @@ fn backend_for(kind: Kind) -> &'static dyn Backend {
 /// matter).
 fn algo_rejection(kind: Kind, algo: &Algo, level: Option<i8>) -> Option<(&'static str, SkipKind)> {
     let _ = level;
+    // `--algo none` is the decompress request. Its acceptance table is
+    // the decompress route table, not the compression one: btrfs (defrag
+    // without the compress flag), f2fs (F2FS_IOC_DECOMPRESS_FILE), NTFS
+    // on Windows (the LZNT1 off-switch and the WOF un-backing rewrite)
+    // and ntfs3 (flag-less copy-swap) and APFS (strip the decmpfs state)
+    // all have inverse routes; ZFS and bcachefs do not — their
+    // compression is a dataset-level property and the decompress would be
+    // a dataset rewrite, out of scope.
+    if algo == &Algo::None {
+        return match kind {
+            Kind::Zfs | Kind::Bcachefs => Some((
+                "algo-rejected-decompress-dataset-property",
+                SkipKind::AlgoRejected {
+                    reason: "algo-rejected-decompress-dataset-property",
+                    remedy: match kind {
+                        Kind::Zfs => "zfs set compression=off <dataset>, then rewrite the files",
+                        _ => "bcachefs set-fs-option compress=off, then rewrite the files",
+                    },
+                },
+            )),
+            _ => None,
+        };
+    }
     match kind {
         Kind::Zfs => Some((
             crate::core::fs::model::contract::algo::rejected_reason("zfs", algo),
@@ -454,6 +495,9 @@ enum Counted {
         unshared: u64,
     },
     Already,
+    /// The decompress pass's mirror of `Already`: no compressed marker,
+    /// nothing to undo.
+    AlreadyUncompressed,
     Skipped {
         reason: &'static str,
         shared_bytes: u64,
@@ -666,6 +710,11 @@ fn process_one(cfg: &Config, entry: &WalkEntry) -> Counted {
             unshared,
         },
         Ok(Outcome::AlreadyCompressed) => Counted::Already,
+        Ok(Outcome::AlreadyUncompressed) => Counted::AlreadyUncompressed,
+        Ok(Outcome::Skipped(SkipKind::DecompressionUnsupported)) => {
+            skip("decompression-unsupported")
+        }
+        Ok(Outcome::Skipped(SkipKind::ReadOnlyVolume { reason })) => skip(reason),
         // The decision's payload was dropped on the way through the
         // backend (the outcome carries no bytes) — recompute from the PRE
         // extent map, which is still in hand.
@@ -750,6 +799,7 @@ impl Stats {
                 }
             }
             Counted::Already => self.already += 1,
+            Counted::AlreadyUncompressed => self.already += 1,
             Counted::Skipped {
                 reason,
                 shared_bytes,

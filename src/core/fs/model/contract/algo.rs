@@ -84,6 +84,10 @@ pub fn rejected_reason(template: &'static str, algo: &Algo) -> &'static str {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Algo {
+    /// `--algo none`: remove the filesystem's compression from the file —
+    /// the inverse pass. No dialect mapper answers for it; the backends
+    /// special-case it as the decompress request.
+    None,
     Zstd,
     Zlib,
     Lzo,
@@ -159,6 +163,7 @@ impl Algo {
     /// The `--algo` spelling, for report keys and messages.
     pub fn name(self) -> &'static str {
         match self {
+            Algo::None => "none",
             Algo::Zstd => "zstd",
             Algo::Zlib => "zlib",
             Algo::Lzo => "lzo",
@@ -181,7 +186,8 @@ impl Algo {
             Algo::Zstd => Some(-15..=15),
             Algo::Zlib => Some(1..=9),
             Algo::Lz4 => Some(3..=16),
-            Algo::Lzo
+            Algo::None
+            | Algo::Lzo
             | Algo::Lznt1
             | Algo::Xpress4k
             | Algo::Xpress8k
@@ -199,7 +205,8 @@ impl Algo {
             Algo::Zstd => Some(BTRFS_COMPRESS_ZSTD),
             Algo::Zlib => Some(BTRFS_COMPRESS_ZLIB),
             Algo::Lzo => Some(BTRFS_COMPRESS_LZO),
-            Algo::Lz4
+            Algo::None
+            | Algo::Lz4
             | Algo::Lznt1
             | Algo::Xpress4k
             | Algo::Xpress8k
@@ -216,7 +223,8 @@ impl Algo {
             Algo::Lz4 => Some(F2FS_COMPRESS_LZ4),
             Algo::Zstd => Some(F2FS_COMPRESS_ZSTD),
             Algo::Lzo => Some(F2FS_COMPRESS_LZO),
-            Algo::Zlib
+            Algo::None
+            | Algo::Zlib
             | Algo::Lznt1
             | Algo::Xpress4k
             | Algo::Xpress8k
@@ -236,7 +244,13 @@ impl Algo {
             Algo::Xpress8k => Some(WOF_ALGO_XPRESS8K),
             Algo::Xpress16k => Some(WOF_ALGO_XPRESS16K),
             Algo::Lzx => Some(WOF_ALGO_LZX),
-            Algo::Lznt1 | Algo::Zstd | Algo::Zlib | Algo::Lzo | Algo::Lz4 | Algo::Lzfse => None,
+            Algo::None
+            | Algo::Lznt1
+            | Algo::Zstd
+            | Algo::Zlib
+            | Algo::Lzo
+            | Algo::Lz4
+            | Algo::Lzfse => None,
         }
     }
 
@@ -247,7 +261,8 @@ impl Algo {
         match self {
             Algo::Lzfse => Some(DECMPFS_TYPE_LZFSE_RESOURCE_FORK),
             Algo::Zlib => Some(DECMPFS_TYPE_ZLIB_XATTR),
-            Algo::Zstd
+            Algo::None
+            | Algo::Zstd
             | Algo::Lzo
             | Algo::Lz4
             | Algo::Lznt1
@@ -286,6 +301,7 @@ impl std::str::FromStr for Algo {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
+            "none" => Ok(Algo::None),
             "zstd" => Ok(Algo::Zstd),
             "zlib" => Ok(Algo::Zlib),
             "lzo" => Ok(Algo::Lzo),
@@ -332,6 +348,28 @@ pub fn parse_algo(s: &str) -> Result<(Algo, Option<i8>), AlgoError> {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
+    #[test]
+    fn none_parses_and_takes_no_level() {
+        assert_eq!(Algo::from_str("none").unwrap(), Algo::None);
+        assert_eq!(Algo::None.name(), "none");
+        assert_eq!(parse_algo("none").unwrap(), (Algo::None, None));
+        assert!(matches!(
+            parse_algo("none:5"),
+            Err(AlgoError::LevelNotAllowed { .. })
+        ));
+    }
+
+    #[test]
+    fn none_has_no_dialect_mapping() {
+        assert_eq!(Algo::None.level_range(), None);
+        assert_eq!(Algo::None.btrfs_compress_type(), None);
+        assert_eq!(Algo::None.f2fs_algorithm_id(), None);
+        assert_eq!(Algo::None.wof_provider_algorithm(), None);
+        assert_eq!(Algo::None.decmpfs_type(), None);
+    }
+
     use super::*;
 
     // --- parse_algo: the name[:level] contract ---

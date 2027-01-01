@@ -38,6 +38,11 @@ pub enum Decision {
         /// Total shared extent length in the PRE state.
         shared_bytes: u64,
     },
+    /// The decompress pass (`--algo none`) found the filesystem's
+    /// compressed marker: the stored representation should be rewritten
+    /// plain. The mirror of [`Decision::Rewrite`] — same routes, inverse
+    /// goal.
+    Decompress,
 }
 
 /// Extents that carry no data block of their own: inline tails live in
@@ -112,6 +117,29 @@ pub fn plan(extents: &[Extent], algo_set: bool, skip_shared: bool) -> Decision {
     Decision::Rewrite
 }
 
+/// The decompress pass's decision (`--algo none`): the mirror of
+/// [`plan`]. `compressed_marker` answers whether the PRE state carries
+/// the filesystem's compressed marker (any data extent ENCODED or
+/// DATA_COMPRESSED — the same predicate compress uses for Already). With
+/// the marker the file wants the plain rewrite ([`Decision::Decompress`],
+/// after the shared-extent policy); without it there is nothing to undo
+/// ([`Decision::Already`]). `skip_shared` applies identically: the
+/// decompress rewrite is a rewrite, it privatizes shared data the same
+/// way.
+pub fn plan_decompress(extents: &[Extent], skip_shared: bool) -> Decision {
+    let compressed = extents.iter().copied().any(|e| is_compressed(&e));
+    if !compressed {
+        return Decision::Already;
+    }
+    let shared = shared_bytes(extents);
+    if skip_shared && shared > 0 {
+        return Decision::SkipShared {
+            shared_bytes: shared,
+        };
+    }
+    Decision::Decompress
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +165,42 @@ mod tests {
     use crate::core::fs::ExtentFlags;
 
     /// The brief's table: extent map in, decision out.
+    #[test]
+    fn decompress_decision_mirrors_compress() {
+        // Marker present -> decompress wanted.
+        assert_eq!(
+            plan_decompress(&[ext(4096, ENCODED | LAST)], true),
+            Decision::Decompress
+        );
+        // Dedicated bit also counts as the marker.
+        assert_eq!(
+            plan_decompress(&[ext(4096, COMPRESSED_BIT | LAST)], true),
+            Decision::Decompress
+        );
+        // No marker anywhere -> nothing to do.
+        assert_eq!(plan_decompress(&[ext(4096, LAST)], true), Decision::Already);
+        // Mixed: any compressed extent means there is something to undo.
+        assert_eq!(
+            plan_decompress(&[ext(4096, COMPRESSED_BIT), ext(4096, LAST)], true),
+            Decision::Decompress
+        );
+        // Shared extents + --skip-shared: skip, with the total.
+        assert_eq!(
+            plan_decompress(&[ext(4096, ENCODED | SHARED), ext(8192, LAST)], true),
+            Decision::SkipShared { shared_bytes: 4096 }
+        );
+        // Shared extents without --skip-shared: proceed.
+        assert_eq!(
+            plan_decompress(&[ext(4096, ENCODED | SHARED), ext(8192, LAST)], false),
+            Decision::Decompress
+        );
+        // Inline tails carry no data: covered, not a decompress reason.
+        assert_eq!(
+            plan_decompress(&[ext(4096, INLINE), ext(4096, LAST)], true),
+            Decision::Already
+        );
+    }
+
     #[test]
     fn table_of_extent_maps() {
         let cases: &[(&str, Vec<Extent>, bool, Decision)] = &[

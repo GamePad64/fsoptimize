@@ -50,6 +50,16 @@ pub enum SkipKind {
     /// (libcompression answers 0 on "would have grown"): nothing to
     /// store. The temporary is deleted and the file untouched.
     CompressionGrew,
+    /// The decompress pass (`--algo none`): the filesystem refused the
+    /// inverse operation — the mirror of [`SkipKind::CompressionUnsupported`]
+    /// (e.g. the filesystem has no decompress ioctl, or the route is a
+    /// dataset-level property the tool cannot flip per file). A skip with
+    /// a name, not an error.
+    DecompressionUnsupported,
+    /// The decompress pass on a read-only volume (macOS sealed system
+    /// volume, mounted read-only): the state cannot be stripped. `reason`
+    /// is the report key.
+    ReadOnlyVolume { reason: &'static str },
     /// `--algo zlib` on the macOS route compressed a file whose payload
     /// cannot fit the inline decmpfs xattr (3786 bytes) — zlib is
     /// inline-only, so the file skips and the remedy names `--algo
@@ -101,6 +111,10 @@ pub enum Outcome {
     /// 2.5, as amended: skipped regardless of the requested algorithm —
     /// algorithm conversion is out of scope for v1).
     AlreadyCompressed,
+    /// The decompress pass found no compressed marker: the file is
+    /// already plain, a second `--algo none` run lands here (the mirror
+    /// of [`Outcome::AlreadyCompressed`]).
+    AlreadyUncompressed,
     Skipped(SkipKind),
 }
 
