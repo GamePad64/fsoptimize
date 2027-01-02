@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: titon/setup-rust@v1
       # release-plz `release` cannot run tag-triggered: it treats an existing
       # <pkg>-v<version> tag as "already published" and skips the publish
       # silently (release.rs:675). The human makes the tag; this job only
