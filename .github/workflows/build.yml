@@ -44,6 +44,7 @@ jobs:
         with:
           inherit-toolchain: true
           targets: ${{ matrix.target }}
+          bins: cargo-nextest
 
       - name: Install cross-compilation linker (Linux cross targets)
         if: matrix.cross
@@ -102,6 +103,5 @@ jobs:
         with:
           inherit-toolchain: true
           components: clippy, rustfmt
-          bins: cargo-nextest
       - run: cargo fmt --all --check
       - run: cargo clippy -- -D clippy::all -D warnings -A clippy::pedantic
