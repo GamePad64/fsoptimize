@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: titon/setup-rust@v1
         with:
           targets: ${{ matrix.target }}
 
@@ -103,7 +103,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: titon/setup-rust@v1
         with:
           components: clippy, rustfmt
       - run: cargo fmt --all --check
