@@ -322,11 +322,32 @@ allowlist. Whatever a volume cannot do is skipped loudly, each report
 naming the reason (`unsupported-fs`, `compression-unsupported`,
 `dedup unsupported`), never approximated.
 
-| Capability | Linux | macOS | Windows |
+Per filesystem, per OS:
+
+| Filesystem | Linux | macOS | Windows |
 |---|---|---|---|
-| Dedup | btrfs, XFS, bcachefs via `FIDEDUPERANGE`; ZFS when its kernel ships it | APFS whole-file clones via `clonefile(2)`; other volumes refuse | ReFS only, via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`; other volumes refuse at startup |
-| Sparse | `fallocate(PUNCH_HOLE)` where the fs punches — btrfs, XFS, ext4, f2fs | `fcntl(F_PUNCHHOLE)` on APFS, HFS+ (`--materialize` deferred there: the punch flags are set-only) | `FSCTL_SET_ZERO_DATA` on NTFS, ReFS (`--materialize` deferred, same reason) |
-| Compress | btrfs (in-place ioctl), ZFS and bcachefs (crash-safe rewrite), f2fs (`lz4\|zstd\|lzo`, `--release-blocks`), ntfs3 ≥ 6.15 (`lznt1`) | APFS via decmpfs (`lzfse\|zlib`); reverse-engineered format, see KNOWN-ISSUES | NTFS: `lznt1` in place, or WOF (`xpress4k`/`xpress8k`/`xpress16k`/`lzx`, the kernel compresses); ReFS/exFAT/FAT skip loudly |
+| btrfs | sparse, compress (`zstd\|zlib\|lzo`, in-place ioctl), dedup (`FIDEDUPERANGE`) | skipped loudly | skipped loudly |
+| XFS | sparse, dedup; no compress mechanism | skipped loudly | skipped loudly |
+| ext4 | sparse only; no compress, no dedup | — | — |
+| f2fs | sparse, compress (`lz4\|zstd\|lzo`, `--release-blocks`); no dedup | — | — |
+| bcachefs | sparse, compress (crash-safe rewrite), dedup | skipped loudly | skipped loudly |
+| ZFS | sparse, compress (crash-safe rewrite, property-driven); dedup when the kernel ships `FIDEDUPERANGE` | skipped loudly | skipped loudly |
+| APFS | — | sparse (`F_PUNCHHOLE`), compress (`lzfse\|zlib` via decmpfs), dedup (whole-file `clonefile(2)`) | — |
+| HFS+ | — | sparse; no compress, no dedup | — |
+| NTFS | sparse, compress (`lznt1` via ntfs3 ≥ 6.15); no dedup | unsupported | sparse (`FSCTL_SET_SPARSE` + `SET_ZERO_DATA`), compress (`lznt1` in place, or WOF `xpress4k`/`xpress8k`/`xpress16k`/`lzx`); no dedup |
+| ReFS | — | — | sparse, dedup (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`); no per-file compress |
+| exFAT, FAT | unsupported everywhere | unsupported everywhere | skipped loudly |
+
+Notes the table compresses: XFS and bcachefs dedup paths have not been
+live-tested (the capability probe is empirical, not an allowlist, so they
+are expected to work); released OpenZFS has no `FIDEDUPERANGE` yet — it
+exists on master only, as of writing — so the probe reports today's ZFS as
+unsupported and skips it cleanly, and a release that ships it works with no
+code change. Sparse is decided per device by a real punch attempt on a
+transient scratch file, not by this table: ext4 and XFS punch in practice,
+whatever their row implies. "—" means the filesystem does not exist on
+that platform; "skipped loudly" means it exists there and the run reports
+the skip with a reason instead of approximating.
 
 Released OpenZFS has no `FIDEDUPERANGE` yet (it exists on master only, as
 of writing), so the probe reports today's ZFS as unsupported and skips it
