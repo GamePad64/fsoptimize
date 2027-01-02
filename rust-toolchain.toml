@@ -1,0 +1,6 @@
+# Single source of truth for the toolchain used by CI (titon/setup-rust with
+# inherit-toolchain) and rustup locally. Keep in sync with `rust-version` in
+# Cargo.toml (the MSRV).
+[toolchain]
+channel = "stable"
+profile = "minimal"

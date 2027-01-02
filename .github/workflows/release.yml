@@ -11,6 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: titon/setup-rust@v1
+        with:
+          inherit-toolchain: true
       # release-plz `release` cannot run tag-triggered: it treats an existing
       # <pkg>-v<version> tag as "already published" and skips the publish
       # silently (release.rs:675). The human makes the tag; this job only
